@@ -1,6 +1,7 @@
 """Context handoff packer (pack_handoff) and <verb>_<entity> symbol queryability linter."""
 from __future__ import annotations
 
+import os
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -39,6 +40,78 @@ _EXEMPT_CLASS_METHODS = {
 }
 
 
+def _find_git_root_nearby(root_abs: str) -> Optional[str]:
+    cur = root_abs
+    for _ in range(6):
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _detect_dirty_git_files(root: Optional[str]) -> List[str]:
+    """Detect modified/untracked non-sensitive files strictly inside `root` via read-only git status (skipped in --sandbox)."""
+    if not root or os.environ.get("CODEMODE_SANDBOX") == "1":
+        return []
+    root_abs = os.path.realpath(os.path.abspath(root))
+    git_root = _find_git_root_nearby(root_abs)
+    if not git_root:
+        return []
+    sub_prefix = os.path.relpath(root_abs, git_root).replace("\\", "/")
+    if sub_prefix in (".", ""):
+        sub_prefix = ""
+    elif sub_prefix.startswith(".."):
+        return []
+    else:
+        sub_prefix = sub_prefix.rstrip("/") + "/"
+
+    from .cache import _has_git_component, is_sensitive_path
+    import subprocess
+
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "status", "--porcelain=v1", "--untracked-files=normal", "--", "."],
+            cwd=root_abs,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.5,
+        )
+        if proc.returncode != 0:
+            return []
+    except Exception:
+        return []
+    dirty: List[str] = []
+    seen = set()
+    for ln in proc.stdout.splitlines():
+        if len(ln) < 4:
+            continue
+        raw_p = ln[3:].strip()
+        if " -> " in raw_p:
+            raw_p = raw_p.split(" -> ", 1)[1].strip()
+        raw_p = raw_p.strip('"').replace("\\", "/")
+        if sub_prefix:
+            if not raw_p.startswith(sub_prefix):
+                continue
+            raw_p = raw_p[len(sub_prefix):]
+        if not raw_p or raw_p in seen or _has_git_component(raw_p) or is_sensitive_path(raw_p):
+            continue
+        seen.add(raw_p)
+        dirty.append(raw_p)
+        if len(dirty) >= 12:
+            break
+    return dirty
+
+
 def pack_handoff(
     doc: IRDocument,
     task: str,
@@ -46,6 +119,7 @@ def pack_handoff(
     root: Optional[str] = None,
     inline_top: int = 2,
     max_body_lines: int = 35,
+    include_dirty: bool = True,
 ) -> str:
     """Pack a minimal self-contained ASCII handoff bundle for a subagent or post-/compact resume.
 
@@ -65,12 +139,17 @@ def pack_handoff(
         if w.lower() not in _STOP_TASK_WORDS
     ]
 
+    dirty_files = _detect_dirty_git_files(root) if include_dirty else []
+    dirty_set = {p.lower() for p in dirty_files}
+
     header = "@proj %s | stack:%s | profile:%s\n@handoff %s" % (
         doc.project_name,
         ",".join(doc.stack) or "generic",
         doc.profile or "core",
         clean_task[:140],
     )
+    if dirty_files:
+        header += "\n@dirty %s" % ", ".join(dirty_files[:8])
 
     # 1. Immutable rules & active bugs always included first
     mem_must = [format_memory_line(m) for m in doc.memory if m.tag in ("RULE", "BUG")]
@@ -104,7 +183,8 @@ def pack_handoff(
             sym_scores[s.sym_id] = score
             if score > best_sym:
                 best_sym = score
-        file_scores[f.rel_path] = f_kw * 2 + best_sym + min(f.hotness, 10)
+        dirty_boost = 10 if f.rel_path.replace("\\", "/").lower() in dirty_set else 0
+        file_scores[f.rel_path] = f_kw * 2 + best_sym + min(f.hotness, 10) + dirty_boost
 
     # Boost 1-hop neighborhood around direct keyword hits
     neighbor_ids = set(direct_hits)

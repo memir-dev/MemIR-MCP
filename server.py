@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""CodeModeAgy MCP server v1.2.1 — zero-dependency split-privilege MCP, MemIR RepoMap & persistent Python REPL.
+"""CodeModeAgy MCP server v1.3.0 — zero-dependency split-privilege MCP, MemIR RepoMap & persistent Python REPL.
 
 Provides three tools for AI coding agents (Antigravity, Claude Code, Cursor, etc.):
   - cm_read  : static read-only (zero exec, Plan Mode safe) search/outline/slices/diff/map
@@ -8,7 +8,7 @@ Provides three tools for AI coding agents (Antigravity, Claude Code, Cursor, etc
   - py_exec  : execute Python in a named persistent session (thread-safe, multi-session,
                auto-reloads edited local .py modules, partial stdout + stack on timeout,
                ANSI-stripped shared-budget Smart Overflow <= 8800B -> _last_out/_last_err,
-               25 preloaded helpers including MemIR RepoMap, atomic apply_edits & auto-.venv)
+               27 preloaded helpers including MemIR v2 RepoMap, atomic apply_edits & auto-.venv)
   - py_reset : reset one session or all sessions ('*')
 
 Protocol: MCP stdio, JSON-RPC 2.0 (one JSON message per line).
@@ -32,10 +32,11 @@ WORKER_PATH = os.path.join(BASE, "worker.py")
 PYTHON = sys.executable
 MAX_CHARS = 50000
 DEFAULT_MAX_CHARS = 8800
+SLICE_MAX_CHARS = 24000
 MAX_SESSIONS = 16
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 SERVER_NAME = "CodeModeAgy"
-SERVER_VERSION = "1.2.1"
+SERVER_VERSION = "1.3.0"
 DEFAULT_PROTOCOL = "2025-06-18"
 VALID_SERVER_MODES = ("split", "readonly", "minimal")
 
@@ -648,7 +649,7 @@ CM_READ_TOOL = {
     "description": (
         "Static READ-ONLY tool (0 exec/writes; Plan Mode safe). "
         "op: search (pattern/patterns), outline (paths), slices (ranges ['f:1-40'] or ['mod:Class.fn']), "
-        "diff (rev,paths,staged,stat_only), map (ASCII MemIR; pattern=query|callers:<sym>|stale|lint|memory|delta|handoff:<task>)."
+        "diff (rev,paths,staged,stat_only), map (ASCII MemIR; pattern=query|callers:<sym>|impact:<sym>|stale|lint|memory|delta|handoff:<task>)."
     ),
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "inputSchema": {
@@ -664,6 +665,7 @@ CM_READ_TOOL = {
             },
             "paths": {"type": "array", "items": {"type": "string"}, "description": "Dirs, files, or globs."},
             "ranges": {"type": "array", "items": {"type": "string"}, "description": "Slices e.g. ['a.py:1-40'] or ['mod:fn']."},
+            "slices": {"type": "array", "items": {"type": "string"}},
             "rev": {"type": "string", "description": "Git rev (HEAD)."},
             "staged": {"type": "boolean"},
             "stat_only": {"type": "boolean"},
@@ -898,10 +900,13 @@ def do_cm_read(args):
     elif not isinstance(paths, list):
         paths = []
     raw_ranges = args.get("ranges")
+    if not raw_ranges and args.get("slices") is not None:
+        raw_ranges = args.get("slices")
     if isinstance(raw_ranges, str):
         raw_ranges = [raw_ranges]
     elif not isinstance(raw_ranges, list):
         raw_ranges = []
+    effective_cap = min(max_chars, SLICE_MAX_CHARS) if op == "slices" else min(max_chars, DEFAULT_MAX_CHARS)
 
     inferred_note = None
     if cwd:
@@ -923,8 +928,8 @@ def do_cm_read(args):
             txt = inferred_note + "\n" + txt
         elif not cwd and "[missing file]" in txt:
             txt = txt + "\n[hint: cwd was omitted (defaulted to '%s'); pass cwd='<workspace_path>' explicitly]" % work_dir
-        if len(txt.encode("utf-8", "replace")) > max_chars:
-            txt = cm_helpers.slice_utf8_bytes(txt, max_chars)
+        if len(txt.encode("utf-8", "replace")) > effective_cap:
+            txt = cm_helpers.slice_utf8_bytes(txt, effective_cap)
         return text_result(txt, False)
 
     try:
@@ -1109,13 +1114,20 @@ def do_cm_read(args):
                     if s_item:
                         _classify_slice_str(s_item)
             if not specs and not symbol_targets:
-                return text_result("op='slices' requires 'ranges' (e.g. ['src/a.py:1-40'] or ['mod:Class.fn']) or 'paths'.", True)
+                return text_result("op='slices' requires 'ranges' (or 'slices' alias, e.g. ['src/a.py:1-40'] or ['mod:Class.fn']) or 'paths'.", True)
             chunks = []
-            cap = min(max_chars, DEFAULT_MAX_CHARS)
+            cap = effective_cap
+            sym_max_lines = max(120, min(400, cap // 45)) if cap > DEFAULT_MAX_CHARS else 120
+            if specs and symbol_targets:
+                spec_cap = max(400, cap // 2)
+                sym_cap = max(400, cap - spec_cap)
+            else:
+                spec_cap = cap
+                sym_cap = cap
             if specs:
-                chunks.append(cm_helpers.read_slices(specs, root=work_dir, max_chars=cap, enforce_root=True))
+                chunks.append(cm_helpers.read_slices(specs, root=work_dir, max_chars=spec_cap, enforce_root=True))
             if symbol_targets:
-                chunks.append(cm_helpers.slice_symbol(symbol_targets, root=work_dir, max_chars=cap))
+                chunks.append(cm_helpers.slice_symbol(symbol_targets, root=work_dir, max_lines=sym_max_lines, max_chars=sym_cap))
             return _finish("\n\n".join(chunks))
 
         if op == "map":
@@ -1145,6 +1157,8 @@ def do_cm_read(args):
                 out = cm_helpers.pack_handoff(task=pat[8:].strip(), root=work_dir, max_chars=min(cap, 6000))
             elif low_pat.startswith("callers:"):
                 out = cm_helpers.find_symbol_callers(target=pat[8:].strip(), root=work_dir, max_chars=cap)
+            elif low_pat.startswith("impact:"):
+                out = cm_helpers.find_symbol_impact(target=pat[7:].strip(), root=work_dir, max_chars=cap)
             else:
                 out = cm_helpers.repo_map(
                     root=work_dir,
@@ -1222,7 +1236,7 @@ def handle_request(req, default_session=None):
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
-                    "CodeModeAgy v1.2.1 (%s%s mode): use cm_read (static read-only, zero exec) for map/search/outline/slices/diff "
+                    "CodeModeAgy v1.3.0 (%s%s mode): use cm_read (static read-only, zero exec) for map/search/outline/slices/diff "
                     "and Plan Mode; use py_exec for multi-file apply_edits + verify, .venv run_checks, and stateful RAM analysis "
                     "(keep 1-2 small <=800-line reads on built-in read_file). Output enforces a shared 8800B inline cap."
                     % (SERVER_MODE, "+sandbox" if SANDBOX_MODE else "")

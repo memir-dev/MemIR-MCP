@@ -39,6 +39,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     pcal.add_argument("target")
     pcal.add_argument("--max-chars", type=int, default=memir.DEFAULT_MAX_CHARS)
 
+    pimp = sub.add_parser("impact", help="Compute 2-hop blast radius (Hop 1/2 callers, routes & tests)")
+    pimp.add_argument("target")
+    pimp.add_argument("--max-chars", type=int, default=memir.DEFAULT_MAX_CHARS)
+
     pst = sub.add_parser("stale", help="List stale or undocumented symbols ranked by hotness")
     pst.add_argument("--max-chars", type=int, default=memir.DEFAULT_MAX_CHARS)
     pst.add_argument("paths", nargs="*")
@@ -59,6 +63,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     psnap = sub.add_parser("snapshot", help="Save LOD 0 baseline snapshot to .memir/snapshot.json")
     psnap.add_argument("--label", default=None)
     psnap.add_argument("--dry-run", action="store_true")
+
+    pidx = sub.add_parser("index", help="Build/refresh incremental Tier-1 structural disk index (.memir/index.json)")
+    pidx.add_argument("--dry-run", action="store_true")
 
     pd = sub.add_parser("delta", help="Show LOD 2 delta (~ + -) since last snapshot")
     pd.add_argument("--max-chars", type=int, default=memir.DEFAULT_MAX_CHARS)
@@ -104,6 +111,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(memir.find_callers(cwd, args.target, max_chars=args.max_chars))
         return 0
 
+    if args.cmd == "impact":
+        print(memir.find_impact(cwd, args.target, max_chars=args.max_chars))
+        return 0
+
     if args.cmd == "stale":
         print(memir.check_stale(cwd, paths=args.paths or None, max_chars=args.max_chars))
         return 0
@@ -128,6 +139,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "snapshot":
         ir_text = memir.repo_map(cwd, lod=0)
         res = memir.save_snapshot(cwd, ir_text, label=args.label, dry_run=args.dry_run)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "index":
+        res = memir.refresh_index(cwd, dry_run=args.dry_run)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 

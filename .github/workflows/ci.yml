@@ -37,6 +37,9 @@ jobs:
       - name: Run MemIR v1.1 unit, translator & MCP test suite
         run: python -u tests/test_memir.py
 
+      - name: Run MemIR v2.0 & CodeModeAgy v1.3 ergonomics test suite
+        run: python -u tests/test_memir_v2.py
+
       - name: Run Remote Streamable HTTP & Sandbox MCP test suite
         run: python -u tests/test_http_mcp.py
 

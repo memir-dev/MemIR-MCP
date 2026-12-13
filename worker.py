@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Persistent Python worker for CodeModeAgy v1.2.1.
+"""Persistent Python worker for CodeModeAgy v1.3.0.
 
 Features:
   - Preserves variables, imports, and functions across calls
@@ -869,10 +869,24 @@ def execute_and_send(code, cwd=None, max_chars=DEFAULT_MAX_CHARS, timeout=60, se
             "has_value": has_value,
         }
         if not state_note:
-            uv = sum(1 for k in STATE if not k.startswith("_") and k not in _BUILTIN_NAMES)
-            if _EXEC_SEQ >= 25 and uv >= 12 and (_EXEC_SEQ - _DRIFT_LAST_NOTIFIED) >= 25:
-                _DRIFT_LAST_NOTIFIED = _EXEC_SEQ
-                state_note = "[state note] session has %d user vars across %d calls — pass reset=True to clear stale RAM." % (uv, _EXEC_SEQ)
+            try:
+                entries = cm_helpers._user_ram_entries()
+                uv = len(entries)
+                total_ram = sum(sz for sz, _, _ in entries)
+                high_ram = total_ram >= 32 * 1024 * 1024 and (_EXEC_SEQ - _DRIFT_LAST_NOTIFIED) >= 5
+                high_count = _EXEC_SEQ >= 25 and uv >= 12 and (_EXEC_SEQ - _DRIFT_LAST_NOTIFIED) >= 25
+                if high_ram or high_count:
+                    _DRIFT_LAST_NOTIFIED = _EXEC_SEQ
+                    top3 = entries[:3]
+                    heavy_str = ", ".join("%s(%s %s)" % (nm, tn, cm_helpers._fmt_bytes(sz)) for sz, nm, tn in top3)
+                    drop_args = ", ".join(repr(nm) for _, nm, _ in top3)
+                    state_note = (
+                        "[state note] session has %d user vars (~%s) across %d calls — heaviest: %s. "
+                        "Use drop_vars(%s), drop_vars(keep=[...]), or reset=True."
+                        % (uv, cm_helpers._fmt_bytes(total_ram), _EXEC_SEQ, heavy_str, drop_args)
+                    )
+            except Exception:
+                pass
         if state_note:
             result["state_note"] = state_note
         if reloaded:

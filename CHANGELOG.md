@@ -5,6 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
 
+## [1.3.0] - 2026-12-13
+
+### Added
+- **MemIR v2.0 deep multi-language extractors (`memir/extractor.py`):**
+  - Luau/Roblox: `M.Foo = function(...)`, `local Foo = function(...)`, `export type ... = { ... }`, dot-path `require(ReplicatedStorage.Shared.X)` and `WaitForChild`/`FindFirstChild` import aliases, section banners (`-- === SECTION ===`), and `init.luau` barrel re-exports.
+  - Dedicated Go (`func (r *Receiver) Method`, structs, aliased imports), Rust (`impl` methods, `pub async fn`, structs, `use ... as` aliases), and enhanced TypeScript (`export type`, typed arrows/methods, import clauses, `export * from` barrel re-exports).
+- **Alias-aware call-graph & 2-hop blast radius (`impact:<sym>`):** Resolves aliased imports and 1-hop barrel re-exports even when >4 files define identically named methods (`Init`, `Apply`, `Update`), adds same-directory package fallback, and introduces `cm_read(op="map", pattern="impact:<sym>")`, `ir_read(op="impact")`, `find_symbol_impact()`, and `python -m memir impact <sym>` returning Hop-1 direct callers, Hop-2 transitive callers, affected routes, and related test files (`[static heuristic]`).
+- **Large-File Section Map (`>= 800`-line files):** Targeting 1–3 files containing a 3,000–5,000-line monolith via `cm_read(op="map", paths=["BigFile.luau"])` renders a compact table of contents (`S L1-450 ... | top: ...`) + hottest symbols + exact `slices` tip within `8.8 KB`.
+- **Incremental Tier-1 structural disk index (`.memir/index.json`):** Opt-in via `ir_write(op="index")`, `python -m memir index`, or `cm_helpers.refresh_memir_index()`. Read paths (`cm_read`/`ir_read`) only *read* the index if present (zero disk writes, symlink/secret/size guarded, fail-safe on corrupt entries), speeding up cold-RAM 200+ file scans by ~1.74× in local 7-run median benchmarks.
+- **Real-world ergonomics & RAM hygiene (from 266-file Luau field testing):**
+  - `cm_read(op="slices")` now accepts `slices` as an alias for `ranges`, allows opt-in `max_chars` up to `24,000 B` (default remains `8,800 B` zero-spill), and uses **water-filling budget allocation** so short slices never starve long slices.
+  - `apply_edits()` automatically merges duplicate `path` entries in order into combined `hunks` (still blocking ambiguous `create` + `hunk` mixes).
+  - New `drop_vars(*names, keep=[...])` preloaded helper + buffer-aware `_approx_size()` (`ndarray`/`PIL.Image`-aware without external deps) + top-3 heaviest vars reported in `worker.py` `[state note]`.
+- **Handoff v2 (`@dirty`):** `pack_handoff()` detects non-sensitive modified/untracked files inside the target workspace via read-only `git status -- .` (skipped in `--sandbox`) and boosts them in the handoff pack.
+- `tests/test_memir_v2.py` (9-group suite covering all v1.3.0 / MemIR v2.0 features + ReDoS/hostile-object/subdirectory-isolation audit regressions; added to CI).
+
 ## [1.2.1] - 2026-12-12
 
 ### Added
@@ -68,6 +84,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - First public release: split-privilege `cm_read` (static, zero-exec) + persistent `py_exec` REPL, `--readonly`/`--minimal` modes, mega-diff top dirs, Python/Luau outline signatures, `files:`/`count:` search, Swarm worktree isolation with a 16-session LRU pool, and the self-contained plugin sandbox CLI.
 
+[1.3.0]: https://github.com/memir-dev/CodeModeAgy/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/memir-dev/CodeModeAgy/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/memir-dev/CodeModeAgy/compare/4504cba...v1.2.0
 [1.1.2]: https://github.com/memir-dev/CodeModeAgy/compare/0a5676b...4504cba

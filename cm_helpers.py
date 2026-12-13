@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Zero-dependency helper library for CodeModeAgy v1.2.1.
+"""Zero-dependency helper library for CodeModeAgy v1.3.0.
 
 Preloaded into persistent `py_exec` sessions by `worker.py` (and runnable via CLI):
   - Search & navigation : find_files, grep, fuzzy_files, git, batch_search, tree (.gitignore-aware)
@@ -14,6 +14,7 @@ import collections
 import concurrent.futures
 import difflib
 import fnmatch
+import gc
 import json
 import os
 import re
@@ -1189,18 +1190,54 @@ def tree(root=".", max_depth=3, limit=200):
 
 
 def _approx_size(obj, depth=0):
-    """Shallow-bounded memory estimate in bytes without external deps."""
-    size = sys.getsizeof(obj)
+    """Shallow-bounded memory estimate in bytes (fail-safe on hostile objects; aware of numpy/PIL buffers)."""
+    try:
+        base_sz = sys.getsizeof(obj)
+    except Exception:
+        base_sz = 64
+    # Fast buffer-aware checks (avoid importing numpy/PIL; fail-safe on custom __getattr__/properties)
+    try:
+        nbytes = getattr(obj, "nbytes", None)
+        if isinstance(nbytes, int) and not isinstance(nbytes, bool) and nbytes >= 0:
+            return base_sz + nbytes
+    except Exception:
+        pass
+    try:
+        if hasattr(obj, "size") and hasattr(obj, "mode") and hasattr(obj, "getbands"):
+            sz_pair = obj.size
+            if isinstance(sz_pair, (tuple, list)) and len(sz_pair) == 2:
+                w, h = sz_pair
+                bands = len(obj.getbands())
+                if isinstance(w, int) and isinstance(h, int) and w >= 0 and h >= 0 and bands > 0:
+                    return base_sz + (w * h * bands)
+    except Exception:
+        pass
+    if isinstance(obj, memoryview):
+        try:
+            return base_sz + len(obj)
+        except Exception:
+            return base_sz
+    if isinstance(obj, (bytes, bytearray)):
+        return base_sz
+    size = base_sz
     if depth >= 2:
         return size
     if isinstance(obj, dict):
-        for k, v in list(obj.items())[:200]:
+        try:
+            items = list(obj.items())[:200]
+        except Exception:
+            return size
+        for k, v in items:
             size += _approx_size(k, depth + 1) + _approx_size(v, depth + 1)
     elif isinstance(obj, (list, tuple, set)):
-        sample = list(obj)[:200]
+        try:
+            total_len = len(obj)
+            sample = list(obj)[:200]
+        except Exception:
+            return size
         if sample:
             avg = sum(_approx_size(x, depth + 1) for x in sample) / len(sample)
-            size += int(avg * len(obj))
+            size += int(avg * total_len)
     return size
 
 
@@ -1212,21 +1249,80 @@ def _fmt_bytes(n):
     return "%.2f MB" % (n / (1024.0 * 1024.0))
 
 
-def state():
-    """Return a summary of user variables kept in RAM and estimated size."""
-    rows = []
-    total = 0
-    for k, v in sorted(_STATE_REF.items()):
+def _user_ram_entries():
+    """Return list of (size_bytes, name, type_name) sorted descending by size."""
+    entries = []
+    for k, v in _STATE_REF.items():
         if k.startswith("__") or k.startswith("_cm_") or k in _BUILTIN_NAMES_REF:
             continue
-        sz = _approx_size(v)
-        total += sz
-        rows.append((k, type(v).__name__, _fmt_bytes(sz)))
-    if not rows:
+        entries.append((_approx_size(v), k, type(v).__name__))
+    entries.sort(key=lambda item: (-item[0], item[1]))
+    return entries
+
+
+def drop_vars(*names, keep=None):
+    """Drop selected user variables from session RAM (or drop all except `keep=[...]`) and run gc.collect()."""
+    keep_set = set()
+    if keep is not None:
+        if isinstance(keep, str):
+            keep_set.add(keep)
+        else:
+            keep_set.update(str(k) for k in keep)
+
+    targets = []
+    if names:
+        for n in names:
+            if isinstance(n, (list, tuple, set)):
+                targets.extend(str(x) for x in n)
+            else:
+                targets.append(str(n))
+        to_drop = [
+            k for k in targets
+            if k in _STATE_REF and not k.startswith("__") and not k.startswith("_cm_") and k not in _BUILTIN_NAMES_REF and k not in keep_set
+        ]
+    else:
+        to_drop = [
+            k for k in list(_STATE_REF.keys())
+            if not k.startswith("__") and not k.startswith("_cm_") and k not in _BUILTIN_NAMES_REF and k not in keep_set
+        ]
+
+    freed = 0
+    dropped = []
+    for k in to_drop:
+        if k in _STATE_REF:
+            val = _STATE_REF.pop(k)
+            try:
+                freed += _approx_size(val)
+            except Exception:
+                pass
+            dropped.append(k)
+    if dropped:
+        try:
+            gc.collect()
+        except Exception:
+            pass
+    rem = _user_ram_entries()
+    rem_total = sum(sz for sz, _, _ in rem)
+    if not dropped:
+        return "No matching user variables dropped (%d remaining, ~%s)." % (len(rem), _fmt_bytes(rem_total))
+    return "Dropped %d var(s) (~%s freed): %s. Remaining: %d var(s) (~%s)." % (
+        len(dropped),
+        _fmt_bytes(freed),
+        ", ".join(dropped[:10]) + ("..." if len(dropped) > 10 else ""),
+        len(rem),
+        _fmt_bytes(rem_total),
+    )
+
+
+def state():
+    """Return a summary of user variables kept in RAM and estimated size."""
+    entries = _user_ram_entries()
+    if not entries:
         return "Session RAM: empty (0 user variables)."
-    lines = ["Session RAM: %d var(s), ~%s total" % (len(rows), _fmt_bytes(total))]
-    for name, tname, sz_str in rows:
-        lines.append("  - %s (%s): ~%s" % (name, tname, sz_str))
+    total = sum(sz for sz, _, _ in entries)
+    lines = ["Session RAM: %d var(s), ~%s total" % (len(entries), _fmt_bytes(total))]
+    for sz, name, tname in entries:
+        lines.append("  - %s (%s): ~%s" % (name, tname, _fmt_bytes(sz)))
     return "\n".join(lines)
 
 
@@ -2255,9 +2351,33 @@ def outline(paths, root=".", max_chars=7500, enforce_root=False):
     return out
 
 
+def _waterfill_budgets(lengths, total_budget, min_share=300):
+    """Allocate `total_budget` across items via water-filling: short items get exact length, remainder flows to long items."""
+    n = len(lengths)
+    if n == 0:
+        return []
+    alloc = [0] * n
+    remaining_idx = list(range(n))
+    remaining_budget = max(min_share * n, int(total_budget))
+    while remaining_idx:
+        fair = max(min_share, remaining_budget // len(remaining_idx))
+        settled = [i for i in remaining_idx if lengths[i] <= fair]
+        if not settled:
+            per = max(min_share, remaining_budget // len(remaining_idx))
+            for i in remaining_idx:
+                alloc[i] = per
+            break
+        for i in settled:
+            alloc[i] = lengths[i]
+            remaining_budget = max(0, remaining_budget - lengths[i])
+        remaining_idx = [i for i in remaining_idx if i not in settled]
+    return alloc
+
+
 def read_slices(specs, root=".", include_outline=False, max_chars=7500, enforce_root=False):
     """Read targeted [start, end] line slices (optionally with outlines) across files in 1 call (.git & symlink guarded).
 
+    Uses water-filling budget allocation so short slices never starve long slices in multi-thousand-line files.
     Each spec can be:
       - dict: {"path": "a.py", "ranges": [(1, 30), (80, 110)], "outline": True}
       - tuple: ("a.py", 1, 30)
@@ -2267,8 +2387,7 @@ def read_slices(specs, root=".", include_outline=False, max_chars=7500, enforce_
     root_abs = os.path.abspath(root)
     disp_base = _pick_display_base(root_abs)
     items = list(specs)[:25]
-    per_budget = max(300, (int(max_chars) - 200) // max(1, len(items)))
-    blocks = []
+    raw_entries = []  # list of (disp, ranges, block_text)
 
     for spec in items:
         if isinstance(spec, (list, tuple)) and len(spec) >= 3:
@@ -2286,43 +2405,61 @@ def read_slices(specs, root=".", include_outline=False, max_chars=7500, enforce_
 
         full, err = _validate_safe_read_path(p, root_abs, enforce_root=enforce_root)
         if err or not full:
-            blocks.append("=== %s ===\n%s" % (str(p).replace("\\", "/"), err or "[error]"))
+            raw_entries.append((str(p).replace("\\", "/"), [], "=== %s ===\n%s" % (str(p).replace("\\", "/"), err or "[error]")))
             continue
         disp = _format_output_path(full, disp_base)
         if not os.path.isfile(full):
-            blocks.append("=== %s ===\n[missing file]" % disp)
+            raw_entries.append((disp, [], "=== %s ===\n[missing file]" % disp))
             continue
         try:
             with open(full, "rb") as fh:
                 raw = fh.read(4 * 1024 * 1024)
             if b"\x00" in raw[:4096]:
-                blocks.append("=== %s ===\n[binary file]" % disp)
+                raw_entries.append((disp, [], "=== %s ===\n[binary file]" % disp))
                 continue
             lines = raw.decode("utf-8-sig", errors="replace").splitlines()
         except OSError as exc:
-            blocks.append("=== %s ===\n[error: %s]" % (disp, exc))
+            raw_entries.append((disp, [], "=== %s ===\n[error: %s]" % (disp, exc)))
             continue
 
         parts = ["=== %s (%d lines) ===" % (disp, len(lines))]
         if want_out:
-            parts.append(outline([full], root=root_abs, max_chars=min(1200, per_budget // 2)))
+            parts.append(outline([full], root=root_abs, max_chars=min(1200, max(300, int(max_chars) // 4))))
+        valid_ranges = []
         for rng in ranges:
             s = max(1, int(rng[0]))
             e = min(len(lines), int(rng[1]))
             if s > len(lines) or e < s:
                 parts.append("[range L%d-L%d out of bounds (total %d)]" % (s, e, len(lines)))
                 continue
+            valid_ranges.append((s, e))
             parts.append("--- L%d-L%d ---" % (s, e))
             for idx in range(s, e + 1):
                 parts.append("%d: %s" % (idx, lines[idx - 1]))
-        block = "\n".join(parts)
-        if len(block) > per_budget:
-            block = head_tail_fold(block, per_budget, label="slice capped")
-        blocks.append(block)
+        raw_entries.append((disp, valid_ranges, "\n".join(parts)))
+
+    usable = max(350, int(max_chars) - 40 * len(raw_entries))
+    lengths = [len(b.encode("utf-8", "replace")) for _, _, b in raw_entries]
+    budgets = _waterfill_budgets(lengths, usable, min_share=300)
+
+    blocks = []
+    for (disp, valid_ranges, block), alloc in zip(raw_entries, budgets):
+        if len(block.encode("utf-8", "replace")) > alloc:
+            folded = head_tail_fold(block, max(280, alloc - 70), label="slice capped")
+            if valid_ranges:
+                lo_s = valid_ranges[0][0]
+                hi_e = valid_ranges[-1][1]
+                mid_s = lo_s + max(1, (hi_e - lo_s) // 3)
+                mid_e = hi_e - max(1, (hi_e - lo_s) // 3)
+                if mid_e >= mid_s:
+                    folded += "\n[tip: pass max_chars=24000 or narrow slice e.g. %s:%d-%d]" % (disp, mid_s, mid_e)
+            blocks.append(folded)
+        else:
+            blocks.append(block)
 
     out = "\n\n".join(blocks)
-    if len(out) > max_chars:
-        out = slice_utf8_bytes(out, max_chars) + "\n... [read_slices capped]"
+    if len(out.encode("utf-8", "replace")) > max_chars:
+        out = slice_utf8_bytes(out, max_chars, suffix="\n... [read_slices capped]")
     return out
 
 
@@ -2841,6 +2978,57 @@ def _get_undo_stack():
     return stack
 
 
+def _extract_raw_hunks_for_merge(spec, rel_path):
+    """Extract normalized hunks list from a non-create edit spec for duplicate-path auto-merging."""
+    _, hunks_val = _pick_alias(spec, _HUNKS_ALIASES, "hunks", rel_path)
+    has_inline_target = any(k in spec and spec[k] is not None for k in _TARGET_ALIASES)
+    create_val = spec.get("create")
+    if create_val is None and not hunks_val and not has_inline_target and "content" in spec:
+        create_val = spec.get("content")
+    if create_val is not None:
+        return None  # indicates create/overwrite spec
+    if hunks_val is not None:
+        if not isinstance(hunks_val, (list, tuple)) or not hunks_val:
+            raise ValueError("%s: 'hunks' must be a non-empty list." % rel_path)
+        return list(hunks_val)
+    if has_inline_target:
+        return [spec]
+    raise ValueError("%s: edit entry requires 'hunks' or 'old'/'new'. %s" % (rel_path, _EDIT_USAGE_HINT))
+
+
+def _merge_duplicate_path_edits(edits, cwd_abs, allow_out):
+    """Auto-merge multiple hunk entries targeting the same file in order (rejects mixing create with hunks)."""
+    merged = []  # list of (orig_idx, spec_dict)
+    by_key = {}  # normcase(real_target) -> index in merged
+    errors = []
+    for idx, spec in enumerate(edits):
+        if not isinstance(spec, dict):
+            errors.append((idx, "Each edit entry must be a dict or (path, old, new) tuple. " + _EDIT_USAGE_HINT))
+            continue
+        try:
+            _, raw_path = _pick_alias(spec, _PATH_ALIASES, "path", "file edit")
+            _, real_target, rel_path = _resolve_safe_write_path(raw_path, cwd_abs, allow_out)
+        except Exception as exc:
+            errors.append((idx, str(exc)))
+            continue
+        key = os.path.normcase(real_target)
+        if key not in by_key:
+            by_key[key] = len(merged)
+            merged.append((idx, spec, rel_path))
+        else:
+            prev_pos = by_key[key]
+            prev_idx, prev_spec, prev_rel = merged[prev_pos]
+            try:
+                prev_hunks = _extract_raw_hunks_for_merge(prev_spec, prev_rel)
+                cur_hunks = _extract_raw_hunks_for_merge(spec, rel_path)
+                if prev_hunks is None or cur_hunks is None:
+                    raise ValueError("Cannot combine 'create' with another edit on the same file: %s" % rel_path)
+                merged[prev_pos] = (prev_idx, {"path": raw_path, "hunks": prev_hunks + cur_hunks}, prev_rel)
+            except Exception as exc:
+                errors.append((idx, str(exc)))
+    return [(i, sp) for i, sp, _ in merged], errors
+
+
 def apply_edits(
     edits,
     cwd=None,
@@ -2852,21 +3040,21 @@ def apply_edits(
     allow_outside_cwd=False,
 ):
     """Atomic multi-hunk & multi-file edit helper with forgiving schema aliases (`old`/`new`,
-    `target`/`replacement`, flat or `hunks`), workspace boundary, CRLF/BOM preservation,
-    drift + indent auto-recovery, compact diff, and optional inline verify command.
+    `target`/`replacement`, flat or `hunks`), duplicate-path auto-merge, workspace boundary,
+    CRLF/BOM preservation, drift + indent auto-recovery, compact diff, and optional inline verify command.
     """
     edits = _normalize_edits_batch(edits)
-    if len(edits) > 50:
-        raise ValueError("apply_edits() supports at most 50 files per call (got %d)." % len(edits))
-
     cwd_abs = os.path.abspath(cwd) if cwd else os.getcwd()
     allow_out = bool(allow_outside_cwd) or (os.environ.get("CODE_MODE_ALLOW_OUTSIDE_CWD") == "1")
 
+    merged_edits, errors = _merge_duplicate_path_edits(edits, cwd_abs, allow_out)
+    if len(merged_edits) > 50:
+        raise ValueError("apply_edits() supports at most 50 files per call (got %d)." % len(merged_edits))
+
     plans = []
-    errors = []
     seen_targets = set()
 
-    for idx, spec in enumerate(edits):
+    for idx, spec in merged_edits:
         try:
             plan = _plan_single_file_edit(spec, cwd_abs, allow_out, want_diff=bool(diff))
             key = os.path.normcase(plan["real_target"])
@@ -3435,6 +3623,11 @@ def find_symbol_callers(target, root=".", max_chars=7800):
     return _load_memir_module().find_callers(root=root, target=str(target), max_chars=max_chars)
 
 
+def find_symbol_impact(target, root=".", max_chars=7800):
+    """Compute 2-hop blast radius (Hop 1/2 callers, affected routes & test files) for target."""
+    return _load_memir_module().find_impact(root=root, target=str(target), max_chars=max_chars)
+
+
 def update_map_summaries(summaries=None, file_summaries=None, root=".", prune=True, dry_run=False):
     """Update Tier-2 .memir/cache.json summaries atomically keyed by live body_sha1."""
     return _load_memir_module().update_map_summaries(
@@ -3473,6 +3666,11 @@ def render_memir_delta(root=".", max_chars=7800):
     return _load_memir_module().render_delta(root=root, max_chars=max_chars)
 
 
+def refresh_memir_index(root=".", dry_run=False):
+    """Explicitly build/refresh incremental Tier-1 structural disk index (.memir/index.json)."""
+    return _load_memir_module().refresh_index(root=root, dry_run=dry_run)
+
+
 def compile_ir(ir_input, target_dir, root=".", adapter=None, dry_run=True, options=None):
     """[Experimental, not preloaded] Compile MemIR via TranslatorAdapter (dry_run=True default; preserves user code).
 
@@ -3503,10 +3701,12 @@ def get_helpers():
         "read_json": read_json,
         "tree": tree,
         "state": state,
+        "drop_vars": drop_vars,
         "strip_ansi": strip_ansi,
         "repo_map": repo_map,
         "slice_symbol": slice_symbol,
         "find_symbol_callers": find_symbol_callers,
+        "find_symbol_impact": find_symbol_impact,
         "update_map_summaries": update_map_summaries,
         "pack_handoff": pack_handoff,
         "lint_symbol_names": lint_symbol_names,
@@ -3607,7 +3807,7 @@ def _main_cli(argv):
 
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "CodeModeAgy CLI v1.2.1 (Swarm / subagent / Terminal Sandbox fallback):\n"
+            "CodeModeAgy CLI v1.3.0 (Swarm / subagent / Terminal Sandbox fallback):\n"
             "  python cm_helpers.py [--cwd DIR] outline <file1> [file2 ...]\n"
             "  python cm_helpers.py [--cwd DIR] search  '<q1>' ['<q2>' ...] | --stdin  (prefixes: files:|count:|text:|glob:|fuzzy:|git:|regex:)\n"
             "  python cm_helpers.py [--cwd DIR] slices  '<json_specs>' | path:1-40 ... | --stdin\n"
@@ -3773,6 +3973,7 @@ def _main_cli(argv):
         query = None
         handoff_task = None
         callers_sym = None
+        impact_sym = None
         paths = []
         j = 0
         while j < len(rest):
@@ -3784,6 +3985,9 @@ def _main_cli(argv):
                 j += 2
             elif tok == "--callers" and j + 1 < len(rest):
                 callers_sym = rest[j + 1]
+                j += 2
+            elif tok == "--impact" and j + 1 < len(rest):
+                impact_sym = rest[j + 1]
                 j += 2
             elif tok == "--handoff" and j + 1 < len(rest):
                 handoff_task = rest[j + 1]
@@ -3797,6 +4001,8 @@ def _main_cli(argv):
             print(lint_symbol_names(paths=paths or None))
         elif callers_sym is not None:
             print(find_symbol_callers(target=callers_sym))
+        elif impact_sym is not None:
+            print(find_symbol_impact(target=impact_sym))
         elif handoff_task is not None:
             print(pack_handoff(task=handoff_task))
         else:

@@ -6,12 +6,12 @@
 
 [![CI](https://github.com/memir-dev/CodeModeAgy/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/CodeModeAgy/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#cài-đặt-nhanh)
-[![Version 1.2.1](https://img.shields.io/badge/version-1.2.1-2ea44f)](#3-mcp-tool--25-helper-nạp-sẵn)
+[![Version 1.3.0](https://img.shields.io/badge/version-1.3.0-2ea44f)](#3-mcp-tool--27-helper-nạp-sẵn)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#bảo-mật--biên-thực-thi)
 [![Privacy Policy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[English](README.md) · Tiếng Việt · [Cài đặt nhanh](#cài-đặt-nhanh) · [Bên trong có gì](#bên-trong-có-gì-lõi-tùy-chọn-và-thử-nghiệm) · [Benchmark](BENCHMARKS.md) · [Tool & MemIR](#3-mcp-tool--25-helper-nạp-sẵn) · [Swarm & CLI](#hỗ-trợ-swarm--terminal-sandbox-cli) · [Quyền riêng tư](PRIVACY.md) · [Bảo mật](SECURITY.md) · [FAQ](#câu-hỏi-thường-gặp-faq)
+[English](README.md) · Tiếng Việt · [Cài đặt nhanh](#cài-đặt-nhanh) · [Bên trong có gì](#bên-trong-có-gì-lõi-tùy-chọn-và-thử-nghiệm) · [Benchmark](BENCHMARKS.md) · [Tool & MemIR](#3-mcp-tool--27-helper-nạp-sẵn) · [Swarm & CLI](#hỗ-trợ-swarm--terminal-sandbox-cli) · [Quyền riêng tư](PRIVACY.md) · [Bảo mật](SECURITY.md) · [FAQ](#câu-hỏi-thường-gặp-faq)
 
 </div>
 
@@ -34,7 +34,7 @@ Một [MCP](https://modelcontextprotocol.io/) server cục bộ kết hợp **b�
 
 | Tầng | Thành phần | Bật mặc định? | Độ ổn định |
 |---|---|---|---|
-| **Lõi** | `cm_read` (search / outline / slices / diff / MemIR `map`, `callers:`, `handoff:`) · `py_exec` + `py_reset` với 25 helper nạp sẵn · chặn file bí mật · `--readonly` · `--workspace-root` | Có (stdio) | Ổn định — CI chạy trên Windows, Ubuntu, macOS |
+| **Lõi** | `cm_read` (search / outline / slices tới `24 KB` opt-in / diff / MemIR v2 `map`, `callers:`, `impact:`, `handoff:`) · `py_exec` + `py_reset` với 27 helper nạp sẵn (`apply_edits` tự gộp trùng path, `drop_vars`, ...) · chặn file bí mật · `--readonly` · `--workspace-root` | Có (stdio) | Ổn định — CI chạy trên Windows, Ubuntu, macOS |
 | **Tùy chọn** | `--sandbox` / `--guard` (**hàng rào** CPython trong tiến trình cho `py_exec`, không phải sandbox cấp OS) · `--http` (kết nối từ xa Streamable HTTP) · MemIR server/CLI độc lập (`memir/server.py`, `python -m memir`) · bộ cài plugin Antigravity & hook `SessionStart` | Không — phải truyền cờ hoặc chạy riêng | Ổn định, nhưng hãy đọc đánh đổi trong [SECURITY.md](SECURITY.md) |
 | **Thử nghiệm** | Bộ dịch chọn lọc của MemIR (`ir_write(op="compile")`, `python -m memir compile`; adapter `data_api`, `scene_ci`) | Không — chỉ được nạp khi bạn gọi `compile` | Có thể thay đổi hoặc bị gỡ; không nằm trong luật điều hướng agent |
 
@@ -156,7 +156,7 @@ python install_antigravity.py --uninstall         # Gỡ sạch (tự sao lưu c
   1–2 file nhỏ đã biết đường dẫn (<= 800 dòng) ──► Built-in read_file (song song, 0 ms local allowlist)
   Repo vừa/lớn (>= 15 file) / callers / handoff──► cm_read(op="map") (chỉ đọc tĩnh, MemIR ASCII call-tree)
   >= 2 tìm kiếm / outline / cắt lát / diff     ──► cm_read(op="search"|"outline"|"slices"|"diff") (0 exec)
-  >= 2 sửa + verify / check .venv / xử lý RAM  ──► py_exec (25 helper, RAM sống, auto .venv)
+  >= 2 sửa + verify / check .venv / xử lý RAM  ──► py_exec (27 helper, RAM sống, auto .venv)
   Swarm worker song song (share / branch)      ──► py_exec(session="<worker>", cwd="<worktree>") hoặc tự wt_*
   Subagent / Terminal Sandbox (không có MCP)   ──► python ~/.gemini/config/plugins/code-mode/cm_helpers.py <cmd>
 ```
@@ -164,24 +164,24 @@ python install_antigravity.py --uninstall         # Gỡ sạch (tự sao lưu c
 | Thành phần | Đường dẫn | Vai trò |
 |---|---|---|
 | **MCP Stdio Server** | [server.py](server.py) | JSON-RPC 2.0 đa luồng (`cm_read` + `py_exec`/`py_reset`; `--split` / `--readonly` / `--minimal`), pool 16 phiên LRU |
-| **Lõi MemIR v1.1** | [memir/](memir/) · [memir/server.py](memir/server.py) | RepoMap thuần ASCII, call-graph, hash cache & bộ nhớ phiên `.memir/`, `pack_handoff`, MCP & CLI độc lập *(bộ dịch thử nghiệm nằm ở [memir/translators/](memir/translators/) và chỉ nạp khi cần)* |
+| **Lõi MemIR v2.0** | [memir/](memir/) · [memir/server.py](memir/server.py) | RepoMap thuần ASCII (Luau/Go/Rust/TS/Python sâu), call-graph hiểu alias & `impact:` 2-hop, bản đồ section file lớn 3k–5k dòng, `.memir/index.json` tăng tốc cold-start, `pack_handoff` v2 (`@dirty`), MCP & CLI độc lập *(bộ dịch thử nghiệm nằm ở [memir/translators/](memir/translators/) và chỉ nạp khi cần)* |
 | **Worker REPL Sống** | [worker.py](worker.py) | Python REPL riêng từng phiên, ngân sách chung `8,800 B` (`_last_out`/`_last_err`), tự hot-reload `.py` cục bộ + `cm_helpers.py`, bắt stack khi timeout |
-| **25 Helper + CLI** | [cm_helpers.py](cm_helpers.py) | Toàn bộ 25 helper nạp sẵn + CLI khép kín (`map`, `outline`, `search`, `slices`, `edits`, `checks`, `diff`) |
+| **27 Helper + CLI** | [cm_helpers.py](cm_helpers.py) | Toàn bộ 27 helper nạp sẵn (gồm `drop_vars`, `find_symbol_impact`, `apply_edits` tự gộp trùng path) + CLI khép kín (`map`, `outline`, `search`, `slices`, `edits`, `checks`, `diff`) |
 | **Hook & Luật định tuyến** | [session_start.py](session_start.py) · [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) | Snapshot `SessionStart` `<= 1.5 KB` không khóa pipe + bộ luật điều hướng hybrid gọn (`~5.9 KB`) |
 
 ---
 
-## 3 MCP Tool & 25 Helper nạp sẵn
+## 3 MCP Tool & 27 Helper nạp sẵn
 
 | Tác vụ | Tool nên dùng | Điểm nổi bật |
 |---|---|---|
-| **Bản đồ call-tree, `callers:<sym>`, `handoff:<task>`, `stale`/`lint`/`memory`** | **`cm_read(op="map")`** (`1,171 B`, chỉ đọc) | Bản đồ MemIR thuần ASCII (`<= 8.8 KB`), `0` ghi đĩa, `0` exec, `callers:` sạch docstring/comment |
-| **`>= 2` tìm kiếm, outline, cắt lát `file:fn`/dòng, hoặc `git diff` chia quota** | **`cm_read`** (`readOnlyHint: true`) | Đường dẫn tương đối gọn + dòng tổng `# [N files]`, cắt nhanh `file.ext:fn` không quét cả repo, hiện đủ 100% file trên mega-diff 140+ file |
-| **`>= 2` hunk/file trong 1 lượt, hoặc sửa + `verify`** | **`py_exec`**: `apply_edits`, `undo_edits` (`1,140 B`) | Cú pháp `old`/`new` linh hoạt, atomic trên RAM hoặc `best_effort=True`, giữ CRLF/BOM, tự căn indent |
+| **Bản đồ call-tree, `callers:<sym>`, `impact:<sym>`, `handoff:<task>`, `stale`/`lint`/`memory`** | **`cm_read(op="map")`** (`1,223 B`, chỉ đọc) | Bản đồ MemIR v2 thuần ASCII (`<= 8.8 KB`), truy vết tác động 2-hop (`impact:`), mục lục section file lớn (`>= 800L`), `0` ghi đĩa, `0` exec |
+| **`>= 2` tìm kiếm, outline, cắt lát `file:fn`/dòng, hoặc `git diff` chia quota** | **`cm_read`** (`readOnlyHint: true`) | Phân bổ ngân sách water-filling + mở trần `max_chars=24000` cho file 3k–5k dòng, hỗ trợ cả `ranges`/`slices`, cắt nhanh `file.ext:fn`, hiện đủ 100% file trên mega-diff |
+| **`>= 2` hunk/file trong 1 lượt, hoặc sửa + `verify`** | **`py_exec`**: `apply_edits`, `undo_edits` (`1,140 B`) | Tự gộp nhiều entry trùng `path`, cú pháp `old`/`new` linh hoạt, atomic trên RAM hoặc `best_effort=True`, giữ CRLF/BOM, tự căn indent |
 | **`>= 2` lệnh build/lint/test hoặc chạy gói trong `.venv`** | **`py_exec`**: `run_checks`, `use_venv`, `venv_exec` | Chạy song song, tự kích hoạt `.venv` gần nhất, diệt sạch cây tiến trình khi timeout |
-| **Xóa RAM cũ + chạy code mới trong 1 lượt** | **`py_exec(..., reset=True)`** / `py_reset` (`468 B`) | Dọn biến cũ không tốn thêm lượt gọi |
+| **Dọn RAM chọn lọc hoặc reset sạch trong 1 lượt** | **`drop_vars(...)`** / **`py_exec(..., reset=True)`** / `py_reset` (`490 B`) | Dọn biến nặng (`ndarray`/`PIL`) bằng `drop_vars('img')` hoặc `drop_vars(keep=['edits'])` không mất biến đang dùng |
 
-### Lõi MemIR v1.1 tích hợp sẵn (Chuẩn IR Dự Án thân thiện tokenizer)
+### Lõi MemIR v2.0 tích hợp sẵn (Chuẩn IR Dự Án thân thiện tokenizer)
 
 ```text
 @proj myapp | stack:py,sqlite | profile:web
@@ -300,7 +300,7 @@ python ~/.gemini/config/plugins/code-mode/cm_helpers.py --cwd /repo diff HEAD --
 <summary><b><code>cm_read + py_exec</code> khác gì so với MCP server thuần multi-tool tĩnh?</b></summary>
 
 - **Chỉ đọc (`cm_read`)** dùng JSON Schema tĩnh phẳng không `exec()` (`readOnlyHint: true`) giúp host auto-allow khám phá code trong khi hỏi duyệt `py_exec`, còn `--readonly` gỡ hẳn thực thi Python ở tầng MCP.
-- **Ghi & tính toán (`py_exec`)** gom 25 helper trong tổng `2,779 B` (~1.9× nhỏ hơn server 5 tool), tránh lỗi hỏng JSON lồng nhau ở chế độ Lazy và gộp tìm kiếm + sửa + verify `.venv` vào 1 lượt gọi. Nếu chính sách yêu cầu duyệt từng hunk trên `edit_file` gốc, hãy bật `--readonly`.
+- **Ghi & tính toán (`py_exec`)** gom 27 helper trong tổng `2,779 B` (~1.9× nhỏ hơn server 5 tool), tránh lỗi hỏng JSON lồng nhau ở chế độ Lazy và gộp tìm kiếm + sửa + verify `.venv` vào 1 lượt gọi. Nếu chính sách yêu cầu duyệt từng hunk trên `edit_file` gốc, hãy bật `--readonly`.
 
 </details>
 
@@ -325,6 +325,7 @@ Khi tổng MCP/skills vượt `customization_budget`, Antigravity evict tool `ea
 ```bash
 python -u test_client.py            # 42 nhóm test MCP JSON-RPC, Swarm, --sandbox, tự cô lập repo, .venv & CLI
 python -u tests/test_memir.py       # 11 nhóm test MemIR call-graph, cache, handoff, bộ dịch thử nghiệm & quyền riêng tư
+python -u tests/test_memir_v2.py    # 9 nhóm test MemIR v2.0 (Luau/Go/Rust/TS, impact, bản đồ file 4kL, disk index) & ergonomics
 python -u tests/test_http_mcp.py    # Bộ test Remote Streamable HTTP, Bearer auth, DNS-rebinding & HTTP sandbox
 python -u tests/test_sandbox_posix.py  # Chỉ POSIX: test hồi quy symlink + '..' của --sandbox (bỏ qua trên Windows)
 python -u tests/test_modes.py       # Test parse chế độ server / --sandbox / --guard

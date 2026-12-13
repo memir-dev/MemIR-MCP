@@ -69,13 +69,13 @@ IR_READ_TOOL = {
     "description": (
         "Static READ-ONLY MemIR tool (0 disk writes, 0 exec; Plan Mode safe). "
         "op: map (LOD 0/1 ASCII tree), slice (1 or comma/paths targets 'mod:Class.fn'), "
-        "callers (exact file:line sites), memory, handoff (target=task), stale, lint, delta (LOD 2)."
+        "callers (exact file:line sites), impact (2-hop blast radius), memory, handoff (target=task), stale, lint, delta (LOD 2)."
     ),
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "inputSchema": {
         "type": "object",
         "properties": {
-            "op": {"type": "string", "enum": ["map", "slice", "callers", "memory", "handoff", "stale", "lint", "delta"]},
+            "op": {"type": "string", "enum": ["map", "slice", "callers", "impact", "memory", "handoff", "stale", "lint", "delta"]},
             "cwd": {"type": "string", "description": "Workspace root dir."},
             "paths": {"type": "array", "items": {"type": "string"}, "description": "Subpaths or multi-slice targets."},
             "target": {"type": "string", "description": "Symbol ID(s), file:L1-L2, query, or handoff task."},
@@ -91,13 +91,13 @@ IR_WRITE_TOOL = {
     "name": "ir_write",
     "description": (
         "Atomic MemIR write tool (workspace-guarded, preserves hand-written code outside @memir:begin..end). "
-        "op: cache (JSON summaries), memory (delta +/~/-), snapshot, compile (experimental scaffold, dry_run=true default)."
+        "op: cache (JSON summaries), memory (delta +/~/-), snapshot, index (.memir/index.json), compile (experimental scaffold, dry_run=true default)."
     ),
     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "inputSchema": {
         "type": "object",
         "properties": {
-            "op": {"type": "string", "enum": ["cache", "memory", "compile", "snapshot"]},
+            "op": {"type": "string", "enum": ["cache", "memory", "snapshot", "index", "compile"]},
             "cwd": {"type": "string", "description": "Workspace root dir."},
             "payload": {"type": "string", "description": "JSON dict (cache/options), memory delta text, or MemIR text (compile)."},
             "adapter": {"type": "string", "description": "Experimental translator (data_api | scene_ci)."},
@@ -186,6 +186,10 @@ def do_ir_read(args: dict) -> dict:
             if not target:
                 return _text_result("op='callers' requires 'target' (symbol name or canonical ID).", True)
             return _text_result(memir.find_callers(work_dir, target, max_chars=max_chars))
+        if op == "impact":
+            if not target:
+                return _text_result("op='impact' requires 'target' (symbol name or canonical ID).", True)
+            return _text_result(memir.find_impact(work_dir, target, max_chars=max_chars))
         if op == "memory":
             items = memir.load_memory(work_dir)
             return _text_result(memir.render_memory(items).rstrip("\n"))
@@ -244,6 +248,11 @@ def do_ir_write(args: dict) -> dict:
                 dry_run = bool(args.get("dry_run", False))
                 ir_text = memir.repo_map(work_dir, lod=0, max_chars=DEFAULT_MAX_CHARS)
                 res = memir.save_snapshot(work_dir, ir_text, label=payload.strip() or None, dry_run=dry_run)
+                return _text_result(json.dumps(res, ensure_ascii=False))
+
+            if op == "index":
+                dry_run = bool(args.get("dry_run", False))
+                res = memir.refresh_index(work_dir, dry_run=dry_run)
                 return _text_result(json.dumps(res, ensure_ascii=False))
 
             if op == "compile":

@@ -271,15 +271,27 @@ def _extract_python(rel_path: str, text: str) -> IRFile:
     if mod_doc:
         irf.file_summary = telegraphic(mod_doc, max_words=12)
 
-    # Imports (top-level fast scan; avoids full-tree ast.walk)
+    # Imports + alias map + __init__.py barrel re-exports
+    is_pkg_init = os.path.basename(rel_path) == "__init__.py"
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 irf.imports.append(alias.name)
+                local_name = alias.asname or alias.name.split(".", 1)[0]
+                if local_name:
+                    irf.import_aliases[local_name] = alias.name
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             for alias in node.names:
-                irf.imports.append((mod + "." + alias.name).strip("."))
+                full_imp = (mod + "." + alias.name).strip(".")
+                irf.imports.append(full_imp)
+                if alias.name != "*":
+                    local_name = alias.asname or alias.name
+                    if local_name:
+                        irf.import_aliases[local_name] = full_imp
+            if is_pkg_init and mod:
+                irf.reexports.append(mod)
+    irf.sections = _extract_section_banners(lines, "python")
 
     # Env vars
     seen_env = set()
@@ -422,33 +434,85 @@ def _py_extract_routes_from_fn(fn: ast.AST, handler_key: str, rel_path: str, lin
 # ---------------------------------------------------------------------------
 _CALL_TOKEN_RE = re.compile(r"\b([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)?)\s*\(")
 _JS_IMPORT_RE = re.compile(r"""(?:import\s+.*?from\s+["']([^"']+)["']|require\(\s*["']([^"']+)["']\s*\))""")
+_JS_IMPORT_CLAUSE_RE = re.compile(r"""^\s*import\s+(.+?)\s+from\s+["']([^"']+)["']""")
+_JS_REQUIRE_ALIAS_RE = re.compile(r"""^\s*(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*require\(\s*["']([^"']+)["']\s*\)""")
+_JS_REEXPORT_RE = re.compile(r"""^\s*export\s+(?:\*|\{[^}]*\})\s+from\s+["']([^"']+)["']""")
 _JS_ENV_RE = re.compile(r"\bprocess\.env\.([A-Z][A-Z0-9_]+)\b")
-_JS_CLASS_RE = re.compile(r"^\s*(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_]\w*)(?:\s+extends\s+([A-Za-z_]\w*))?")
+_JS_CLASS_RE = re.compile(r"^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_]\w*)(?:\s+extends\s+([A-Za-z_]\w*))?")
 _JS_FUNC_RE = re.compile(
-    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)"
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*\(([^)]*)\)"
 )
 _JS_ARROW_RE = re.compile(
-    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>"
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)(?:\s*:\s*[^=]+|\s*)=\s*(?:async\s+)?(?:<[^>]*>\s*)?\(([^)]*)\)(?:\s*:\s*[^=]+|\s*)=>"
 )
 _JS_METHOD_RE = re.compile(
-    r"^\s{2,}(?:static\s+)?(?:async\s+)?(#?[A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{"
+    r"^\s{2,}(?:(?:public|private|protected|readonly|override|static|async)\s+)*(#?[A-Za-z_]\w*)(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*[^{]+|\s*)\{"
 )
-_JS_IFACE_RE = re.compile(r"^\s*(?:export\s+)?interface\s+([A-Za-z_]\w*)\s*\{")
+_JS_IFACE_RE = re.compile(r"^\s*(?:export\s+)?(?:interface\s+([A-Za-z_]\w*)(?:\s+extends\s+[^{]+|\s*)|type\s+([A-Za-z_]\w*)\s*=\s*)\{")
 _JS_ROUTE_RE = re.compile(
     r"""(?:\.(get|post|put|patch|delete)\(\s*["'](/[^"']+)["']|method\s*===\s*["'](GET|POST|PUT|PATCH|DELETE)["'].*?["'](/[^"']+)["'])""",
     re.I,
 )
-_JS_KEYWORDS = {"if", "for", "while", "switch", "catch", "function", "return", "new", "typeof", "class"}
+_JS_KEYWORDS = {"if", "for", "while", "switch", "catch", "function", "return", "new", "typeof", "class", "else", "do", "elseif"}
 
 _LUA_FUNC_RE = re.compile(
-    r"^\s*(?:local\s+)?function\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)?)\s*\(([^)]*)\)"
+    r"^\s*(?:local\s+)?function\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)?)\s*(?:<[^>]*>)?\s*\(([^)]*)\)"
 )
-_LUA_REQ_RE = re.compile(r"""require\(\s*([^)]+)\)""")
+_LUA_ASSIGN_FUNC_RE = re.compile(
+    r"^\s*(?:local\s+)?([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)?)\s*=\s*function\s*(?:<[^>]*>)?\s*\(([^)]*)\)"
+)
+_LUA_TYPE_RE = re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*=\s*\{")
+_LUA_REQ_ASSIGN_RE = re.compile(r"""^\s*(?:local\s+)?([A-Za-z_]\w*)\s*=\s*require\(\s*([^\n]+)\)""")
+_LUA_REQ_RE = re.compile(r"""require\(\s*([^\n]+)\)""")
+_LUA_CHILD_STR_RE = re.compile(r"""(?:WaitForChild|FindFirstChild)\(\s*["']([^"']+)["']\s*\)""")
+
+_GO_IMPORT_LINE_RE = re.compile(r"""^\s*(?:([A-Za-z_]\w*|\.)\s+)?["']([^"']+)["']""")
+_GO_FUNC_RE = re.compile(
+    r"^\s*func\s+(?:\(\s*[A-Za-z_]\w*\s+\*?([A-Za-z_]\w*)(?:\[[^\]]+\])?\s*\)\s+)?([A-Za-z_]\w*)(?:\[[^\]]+\])?\s*\(([^)]*)\)"
+)
+_GO_STRUCT_RE = re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+struct\s*\{")
+
+_RUST_USE_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);")
+_RUST_IMPL_RE = re.compile(
+    r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z_][\w:<>]*\s+for\s+)?([A-Za-z_]\w*)(?:<[^>]*>)?[^{]*\{"
+)
+_RUST_FN_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+\"[^\"]+\"\s+)?fn\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*\(([^)]*)\)"
+)
+_RUST_STRUCT_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*\{")
+
+_SECTION_BANNER_RE = re.compile(
+    r"^(?:--|#|//|/\*)\s*(?:[=\-*#~]{3,}\s+([^\n]+)|#?region\s+([^\n]+)|/\s+([^\n]+))$",
+    re.I,
+)
 
 _CLIKE_FUNC_RE = re.compile(
-    r"^\s*(?:pub\s+|public\s+|private\s+|protected\s+|static\s+|async\s+|export\s+)*"
-    r"(?:func\s+(?:\([^)]+\)\s*)?|fn\s+|(?:[A-Za-z_][\w<>:*&\[\]]*\s+))([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->\s*[\w<>:,\s]+\s*)?\{"
+    r"^\s*(?:pub\s+|public\s+|private\s+|protected\s+|internal\s+|override\s+|virtual\s+|static\s+|async\s+|export\s+)*"
+    r"(?:func\s+(?:\([^)]+\)\s*)?|fn\s+|(?:[A-Za-z_][\w<>:*&\[\]?]*\s+))([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->\s*[\w<>:,\s]+\s*)?\{"
 )
+
+
+def _extract_section_banners(lines: List[str], lang: str = "") -> List[Tuple[int, str]]:
+    """Detect explicit section banners (`-- === SECTION ===`, `# --- Title ---`, `// #region Foo`) in linear O(N) time."""
+    out: List[Tuple[int, str]] = []
+    for idx, ln in enumerate(lines):
+        if len(out) >= 64:
+            break
+        s = ln.strip()
+        if len(s) < 5 or s[0] not in ("-", "#", "/"):
+            continue
+        if s.endswith("*/"):
+            s = s[:-2].rstrip()
+        m = _SECTION_BANNER_RE.match(s)
+        if not m:
+            continue
+        raw_title = (m.group(1) or m.group(2) or m.group(3) or "").strip(" =-*#~:/\t")
+        if not raw_title or len(raw_title) < 2 or not any(ch.isalpha() for ch in raw_title):
+            continue
+        title = telegraphic(raw_title, max_words=8)[:48]
+        if title and (not out or idx + 1 - out[-1][0] >= 3):
+            out.append((idx + 1, title))
+    return out
 
 
 def _leading_doc_comment(lines: List[str], idx: int, lang: str = "") -> str:
@@ -536,6 +600,44 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
         imp = m.group(1) or m.group(2)
         if imp:
             irf.imports.append(imp)
+    for ln in lines:
+        im_c = _JS_IMPORT_CLAUSE_RE.match(ln)
+        if im_c:
+            clause, src = im_c.group(1).strip(), im_c.group(2).strip()
+            src_mod = src.rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            if clause.startswith("* as "):
+                al = clause[5:].strip().split()[0]
+                if al:
+                    irf.import_aliases[al] = src_mod
+            else:
+                # Default import before '{' or whole clause
+                if "{" in clause:
+                    before, rest = clause.split("{", 1)
+                    default_al = before.strip().rstrip(",").strip()
+                    if default_al and default_al.isidentifier():
+                        irf.import_aliases[default_al] = src_mod
+                    named = rest.split("}", 1)[0]
+                    for part in named.split(","):
+                        p = part.strip()
+                        if not p:
+                            continue
+                        if " as " in p:
+                            orig, al = [x.strip() for x in p.split(" as ", 1)]
+                            if al.isidentifier():
+                                irf.import_aliases[al] = "%s.%s" % (src_mod, orig)
+                        elif p.isidentifier():
+                            irf.import_aliases[p] = "%s.%s" % (src_mod, p)
+                elif clause.isidentifier():
+                    irf.import_aliases[clause] = src_mod
+        else:
+            req_m = _JS_REQUIRE_ALIAS_RE.match(ln)
+            if req_m:
+                src_mod = req_m.group(2).rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                irf.import_aliases[req_m.group(1)] = src_mod
+        rx = _JS_REEXPORT_RE.match(ln)
+        if rx:
+            irf.reexports.append(rx.group(1).strip())
+    irf.sections = _extract_section_banners(lines, lang)
     seen_env = set()
     for m in _JS_ENV_RE.finditer(text):
         v = m.group(1)
@@ -558,14 +660,14 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
             rpath = rm.group(2) or rm.group(4) or "/"
             irf.routes.append(IRRoute(method=meth, path=rpath, rel_path=rel_path, start_line=lineno, end_line=lineno))
 
-        # TypeScript interface -> T
+        # TypeScript interface / object type -> T
         im = _JS_IFACE_RE.match(ln)
         if im:
-            iname = im.group(1)
+            iname = im.group(1) or im.group(2)
             iend = _find_brace_end(lines, idx)
             flds: List[IRTableField] = []
             for fln in lines[idx + 1:iend - 1]:
-                fm = re.match(r"^\s*([A-Za-z_]\w*)\??\s*:\s*([^;,]+)", fln)
+                fm = re.match(r"^\s*(?:readonly\s+)?([A-Za-z_]\w*)\??\s*:\s*([^;,]+)", fln)
                 if fm:
                     flds.append(IRTableField(name=fm.group(1), type_name=fm.group(2).strip()[:24]))
             if flds:
@@ -634,15 +736,71 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
     return irf
 
 
+def _parse_lua_require_target(raw_expr: str) -> str:
+    """Normalize Roblox dot-path / WaitForChild / string require expressions to a clean module token."""
+    expr = raw_expr.strip()
+    if len(expr) >= 2 and expr[0] in ("'", '"') and expr[-1] == expr[0]:
+        return expr[1:-1].strip()
+    child_hits = _LUA_CHILD_STR_RE.findall(expr)
+    if child_hits:
+        return child_hits[-1]
+    # Dot-path e.g. ReplicatedStorage.Shared.Services.CombatService -> tail CombatService
+    cleaned = re.sub(r"\s+", "", expr).rstrip(")")
+    parts = [p for p in re.split(r"[.:/]", cleaned) if p and p not in ("script", "Parent", "game")]
+    return parts[-1] if parts else expr
+
+
 def _extract_lua(rel_path: str, text: str, lang: str) -> IRFile:
     lines = text.splitlines()
     irf = IRFile(rel_path=rel_path, mod_key="", lang=lang, file_sha1=_sha1_text(text), line_count=len(lines))
+    if lines and lines[0].lstrip().startswith("--"):
+        irf.file_summary = _leading_doc_comment(lines, min(3, len(lines)), lang=lang)
+    irf.sections = _extract_section_banners(lines, lang)
+
+    seen_imp = set()
+    is_barrel = os.path.basename(rel_path).lower() in ("init.luau", "init.lua")
+    for ln in lines:
+        ma = _LUA_REQ_ASSIGN_RE.match(ln)
+        if ma:
+            al, raw_req = ma.group(1), ma.group(2).strip()
+            mod_tok = _parse_lua_require_target(raw_req)
+            if mod_tok:
+                irf.import_aliases[al] = mod_tok
+                if mod_tok not in seen_imp:
+                    seen_imp.add(mod_tok)
+                    irf.imports.append(mod_tok)
+                if is_barrel:
+                    irf.reexports.append(mod_tok)
     for m in _LUA_REQ_RE.finditer(text):
-        irf.imports.append(m.group(1).strip())
+        raw_req = m.group(1).strip()
+        mod_tok = _parse_lua_require_target(raw_req)
+        if mod_tok and mod_tok not in seen_imp:
+            seen_imp.add(mod_tok)
+            irf.imports.append(mod_tok)
+            if is_barrel:
+                irf.reexports.append(mod_tok)
+
+    # Extract Luau `export type Foo = { field: Type, ... }` records
+    for idx, ln in enumerate(lines):
+        tm = _LUA_TYPE_RE.match(ln)
+        if tm:
+            tname = tm.group(1)
+            tend = _find_brace_end(lines, idx)
+            flds: List[IRTableField] = []
+            block_txt = "\n".join(lines[idx:tend])
+            inner_s = block_txt.find("{")
+            inner_e = block_txt.rfind("}")
+            if inner_s != -1 and inner_e > inner_s:
+                for raw_part in re.split(r"[,;\n]", block_txt[inner_s + 1:inner_e]):
+                    fm = re.match(r"^\s*([A-Za-z_]\w*)\??\s*:\s*([^,;\n}]+)", raw_part)
+                    if fm:
+                        flds.append(IRTableField(name=fm.group(1), type_name=fm.group(2).strip()[:24]))
+            if flds:
+                irf.tables.append(IRTable(name=tname, fields=flds[:12], rel_path=rel_path))
 
     decls: List[Tuple[int, str, str]] = []
     for idx, ln in enumerate(lines):
-        m = _LUA_FUNC_RE.match(ln)
+        m = _LUA_FUNC_RE.match(ln) or _LUA_ASSIGN_FUNC_RE.match(ln)
         if m:
             decls.append((idx, m.group(1), m.group(2).strip()))
 
@@ -683,6 +841,167 @@ def _extract_lua(rel_path: str, text: str, lang: str) -> IRFile:
             body_sha1=_sha1_lines(body),
             raw_calls=_extract_calls_from_lines(body[1:]),
         ))
+    return irf
+
+
+def _extract_go(rel_path: str, text: str) -> IRFile:
+    """Dedicated Go extractor: receiver methods, top-level funcs, struct types & import aliases."""
+    lines = text.splitlines()
+    irf = IRFile(rel_path=rel_path, mod_key="", lang="go", file_sha1=_sha1_text(text), line_count=len(lines))
+    if lines and lines[0].lstrip().startswith("//"):
+        irf.file_summary = _leading_doc_comment(lines, min(3, len(lines)), lang="go")
+    irf.sections = _extract_section_banners(lines, "go")
+
+    in_imp_block = False
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("import ("):
+            in_imp_block = True
+            continue
+        if in_imp_block:
+            if s.startswith(")"):
+                in_imp_block = False
+                continue
+            im = _GO_IMPORT_LINE_RE.match(ln)
+            if im:
+                pkg = im.group(2)
+                tail = pkg.rstrip("/").rsplit("/", 1)[-1]
+                al = im.group(1) or tail
+                irf.imports.append(pkg)
+                if al and al != "." and al != "_":
+                    irf.import_aliases[al] = tail
+            continue
+        if s.startswith("import "):
+            im = _GO_IMPORT_LINE_RE.match(s[7:])
+            if im:
+                pkg = im.group(2)
+                tail = pkg.rstrip("/").rsplit("/", 1)[-1]
+                al = im.group(1) or tail
+                irf.imports.append(pkg)
+                if al and al != "." and al != "_":
+                    irf.import_aliases[al] = tail
+            continue
+
+        sm = _GO_STRUCT_RE.match(ln)
+        if sm:
+            sname = sm.group(1)
+            send = _find_brace_end(lines, idx)
+            flds: List[IRTableField] = []
+            for fln in lines[idx + 1:send - 1]:
+                fs = fln.strip()
+                if not fs or fs.startswith("//"):
+                    continue
+                toks = fs.split()
+                if len(toks) >= 2 and toks[0][0].isalpha():
+                    flds.append(IRTableField(name=toks[0], type_name=toks[1][:24]))
+            if flds:
+                irf.tables.append(IRTable(name=sname, fields=flds[:12], rel_path=rel_path))
+            continue
+
+        fm = _GO_FUNC_RE.match(ln)
+        if fm:
+            recv, fname, fargs = fm.group(1), fm.group(2), fm.group(3).strip()
+            fend = _find_brace_end(lines, idx)
+            body = lines[idx:fend]
+            local_k = "%s.%s" % (recv, fname) if recv else fname
+            irf.symbols.append(IRSymbol(
+                sym_id="",
+                local_key=local_k,
+                kind="fn",
+                name=fname,
+                cls_name=recv,
+                rel_path=rel_path,
+                start_line=idx + 1,
+                end_line=fend,
+                args=fargs[:48],
+                docstring=_leading_doc_comment(lines, idx, lang="go"),
+                body_sha1=_sha1_lines(body),
+                raw_calls=_extract_calls_from_lines(body[1:]),
+            ))
+    return irf
+
+
+def _extract_rust(rel_path: str, text: str) -> IRFile:
+    """Dedicated Rust extractor: impl-scoped methods, pub/async fns, structs & use aliases."""
+    lines = text.splitlines()
+    irf = IRFile(rel_path=rel_path, mod_key="", lang="rust", file_sha1=_sha1_text(text), line_count=len(lines))
+    if lines and lines[0].lstrip().startswith("//"):
+        irf.file_summary = _leading_doc_comment(lines, min(3, len(lines)), lang="rust")
+    irf.sections = _extract_section_banners(lines, "rust")
+
+    cur_impl: Optional[str] = None
+    cur_impl_end = -1
+    for idx, ln in enumerate(lines):
+        lineno = idx + 1
+        if cur_impl and lineno > cur_impl_end:
+            cur_impl = None
+
+        um = _RUST_USE_RE.match(ln)
+        if um:
+            spec = um.group(1).strip()
+            irf.imports.append(spec.replace("::", "."))
+            if "{" in spec:
+                prefix, rest = spec.split("{", 1)
+                p_clean = prefix.strip(":").replace("::", ".")
+                for part in rest.split("}", 1)[0].split(","):
+                    p = part.strip()
+                    if not p:
+                        continue
+                    if " as " in p:
+                        orig, al = [x.strip() for x in p.split(" as ", 1)]
+                        if al.isidentifier():
+                            irf.import_aliases[al] = "%s.%s" % (p_clean, orig)
+                    elif p.isidentifier():
+                        irf.import_aliases[p] = "%s.%s" % (p_clean, p)
+            elif " as " in spec:
+                orig, al = [x.strip() for x in spec.split(" as ", 1)]
+                if al.isidentifier():
+                    irf.import_aliases[al] = orig.replace("::", ".")
+            else:
+                tail = spec.rsplit("::", 1)[-1]
+                if tail.isidentifier():
+                    irf.import_aliases[tail] = spec.replace("::", ".")
+            continue
+
+        sm = _RUST_STRUCT_RE.match(ln)
+        if sm:
+            sname = sm.group(1)
+            send = _find_brace_end(lines, idx)
+            flds: List[IRTableField] = []
+            for fln in lines[idx + 1:send - 1]:
+                fm = re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_]\w*)\s*:\s*([^,]+)", fln)
+                if fm:
+                    flds.append(IRTableField(name=fm.group(1), type_name=fm.group(2).strip()[:24]))
+            if flds:
+                irf.tables.append(IRTable(name=sname, fields=flds[:12], rel_path=rel_path))
+            continue
+
+        im = _RUST_IMPL_RE.match(ln)
+        if im:
+            cur_impl = im.group(1)
+            cur_impl_end = _find_brace_end(lines, idx)
+            continue
+
+        fnm = _RUST_FN_RE.match(ln)
+        if fnm:
+            fname, fargs = fnm.group(1), fnm.group(2).strip()
+            fend = _find_brace_end(lines, idx)
+            body = lines[idx:fend]
+            local_k = "%s.%s" % (cur_impl, fname) if cur_impl else fname
+            irf.symbols.append(IRSymbol(
+                sym_id="",
+                local_key=local_k,
+                kind="fn",
+                name=fname,
+                cls_name=cur_impl,
+                rel_path=rel_path,
+                start_line=lineno,
+                end_line=fend,
+                args=fargs[:48],
+                docstring=_leading_doc_comment(lines, idx, lang="rust"),
+                body_sha1=_sha1_lines(body),
+                raw_calls=_extract_calls_from_lines(body[1:]),
+            ))
     return irf
 
 
@@ -787,8 +1106,12 @@ def _extract_generic_lexical(rel_path: str, text: str, lang: str) -> IRFile:
     return irf
 
 
-def extract_file(root_abs: str, rel_path: str) -> Optional[IRFile]:
-    """Extract a single file using thread-safe RAM (mtime_ns, size) cache (symlink/junction & secret safe)."""
+def extract_file(
+    root_abs: str,
+    rel_path: str,
+    disk_index: Optional[Dict[str, Tuple[int, int, IRFile]]] = None,
+) -> Optional[IRFile]:
+    """Extract a single file using thread-safe RAM + optional read-only disk index (symlink/junction & secret safe)."""
     from .cache import _has_git_component, _is_subpath, _resolve_real_with_ancestors, is_sensitive_path
 
     root_real = os.path.realpath(os.path.abspath(root_abs))
@@ -815,6 +1138,13 @@ def extract_file(root_abs: str, rel_path: str) -> Optional[IRFile]:
         if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
             return _clone_ir_file(hit[2])
 
+    if disk_index is not None:
+        dhit = disk_index.get(rel_path)
+        if dhit is not None and dhit[0] == st.st_mtime_ns and dhit[1] == st.st_size:
+            with _CACHE_LOCK:
+                _PARSE_CACHE[key] = (st.st_mtime_ns, st.st_size, dhit[2])
+            return _clone_ir_file(dhit[2])
+
     try:
         with open(full, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
@@ -833,10 +1163,15 @@ def extract_file(root_abs: str, rel_path: str) -> Optional[IRFile]:
             parsed = _extract_js_ts(rel_path, text, lang)
         elif lang in ("luau", "lua"):
             parsed = _extract_lua(rel_path, text, lang)
+        elif lang == "go":
+            parsed = _extract_go(rel_path, text)
+        elif lang == "rust":
+            parsed = _extract_rust(rel_path, text)
         elif lang in ("sql", "prisma"):
             parsed = _extract_sql_prisma(rel_path, text, lang)
         else:
             parsed = _extract_generic_lexical(rel_path, text, lang)
+            parsed.sections = _extract_section_banners(text.splitlines(), lang)
 
     with _CACHE_LOCK:
         _PARSE_CACHE[key] = (st.st_mtime_ns, st.st_size, parsed)
@@ -853,6 +1188,9 @@ def _clone_ir_file(f: IRFile) -> IRFile:
         line_count=f.line_count,
         file_summary=f.file_summary,
         imports=list(f.imports),
+        import_aliases=dict(f.import_aliases),
+        reexports=list(f.reexports),
+        sections=list(f.sections),
         symbols=[
             IRSymbol(
                 sym_id=s.sym_id,

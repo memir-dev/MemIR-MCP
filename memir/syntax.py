@@ -157,6 +157,9 @@ class IRFile:
     line_count: int
     file_summary: str = ""
     imports: List[str] = field(default_factory=list)
+    import_aliases: Dict[str, str] = field(default_factory=dict)
+    reexports: List[str] = field(default_factory=list)
+    sections: List[Tuple[int, str]] = field(default_factory=list)
     symbols: List[IRSymbol] = field(default_factory=list)
     routes: List[IRRoute] = field(default_factory=list)
     tables: List[IRTable] = field(default_factory=list)
@@ -471,6 +474,93 @@ def render_ir(
         for el in top_envs[:8]:
             out.append(el)
         return out
+
+    # Large-File Section Map: when targeting 1-3 files containing >= 800-line file(s)
+    # without a narrow query, emit structured section buckets + top hot symbols + slice hints
+    # so 3,000-5,000-line files become an instant navigable table of contents.
+    def _build_large_file_section_lines(f: IRFile) -> List[str]:
+        sec_lines: List[str] = [format_file_header(f)]
+        buckets: List[Tuple[int, int, str]] = []
+        extra_buckets = 0
+        if len(f.sections) >= 2:
+            if f.sections[0][0] > 1:
+                buckets.append((1, f.sections[0][0] - 1, "preamble"))
+            for i_s, (sln, stitle) in enumerate(f.sections):
+                if len(buckets) >= 24:
+                    extra_buckets = len(f.sections) - i_s
+                    break
+                send = (f.sections[i_s + 1][0] - 1) if (i_s + 1 < len(f.sections)) else f.line_count
+                if send >= sln:
+                    buckets.append((sln, send, stitle))
+        else:
+            step = 450 if f.line_count >= 1600 else 300
+            total_buckets = (max(0, f.line_count) + step - 1) // step if f.line_count > 0 else 0
+            cur = 1
+            while cur <= f.line_count and len(buckets) < 24:
+                end = min(f.line_count, cur + step - 1)
+                buckets.append((cur, end, ""))
+                cur = end + 1
+            extra_buckets = max(0, total_buckets - len(buckets))
+        for bs, be, title in buckets:
+            bsym = [s for s in f.symbols if bs <= s.start_line <= be]
+            if not bsym and not title:
+                continue
+            top_s = sorted(bsym, key=lambda s: (-s.hotness, s.start_line))[:4]
+            top_txt = ", ".join("%s(L%d)" % (s.local_key, s.start_line) for s in top_s)
+            t_tag = (" %s" % title) if title else ""
+            if top_txt:
+                sec_lines.append("  S L%d-%d (%d sym)%s | top: %s" % (bs, be, len(bsym), t_tag, top_txt))
+            else:
+                sec_lines.append("  S L%d-%d (0 sym)%s" % (bs, be, t_tag))
+        if extra_buckets > 0:
+            sec_lines.append("  # +%d more sections" % extra_buckets)
+        sec_lines.append(
+            "  # tip: cm_read(op='slices', ranges=['%s:1-%d'], max_chars=24000)"
+            % (f.rel_path, min(f.line_count, buckets[0][1] if buckets else 400))
+        )
+        return sec_lines
+
+    has_large_target = (
+        bool(filter_paths)
+        and not files_only
+        and not query
+        and 1 <= len(selected_files) <= 3
+        and any(f.line_count >= 800 for f in selected_files)
+    )
+    if has_large_target:
+        lf_lines: List[str] = []
+        used_lf = 0
+        for f in selected_files:
+            if f.line_count >= 800:
+                chunk_l = _build_large_file_section_lines(f)
+            else:
+                chunk_l = [format_file_header(f)] + [format_symbol_line(s) for s in f.symbols[:12]]
+            for ln in chunk_l:
+                need = len(ln.encode("utf-8")) + 1
+                if used_lf + need <= body_budget - 80:
+                    lf_lines.append(ln)
+                    used_lf += need
+        # Spend remaining budget on the hottest symbols across the targeted large file(s)
+        hot_pool = sorted(
+            [s for f in selected_files for s in f.symbols],
+            key=lambda s: (-s.hotness, s.start_line),
+        )
+        if hot_pool and used_lf + 120 <= body_budget:
+            hdr_hot = "# hot symbols:"
+            lf_lines.append(hdr_hot)
+            used_lf += len(hdr_hot) + 1
+            for s in hot_pool:
+                sl = format_symbol_line(s)
+                need = len(sl.encode("utf-8")) + 1
+                if used_lf + need <= body_budget - 40:
+                    lf_lines.append(sl)
+                    used_lf += need
+                else:
+                    break
+        parts = [header, meta_comment, "\n".join(lf_lines)]
+        if mem_block:
+            parts.append(mem_block)
+        return slice_utf8_bytes("\n".join(p for p in parts if p), cap)
 
     # Tier 1 of progressive compression: full output fits budget
     full_lines = _build_full_lines()

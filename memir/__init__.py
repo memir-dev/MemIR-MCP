@@ -13,13 +13,17 @@ from .cache import (
     ensure_within_root,
     get_stale_symbols,
     load_cache,
+    load_disk_index,
     load_snapshot,
+    save_disk_index,
     save_snapshot,
     update_cache,
 )
 from .callgraph import (
+    allocate_waterfill_budgets,
     build_callgraph,
     find_caller_sites,
+    find_impact_radius,
     read_slice_text,
     read_slices_batch,
     resolve_slice_target,
@@ -39,7 +43,7 @@ from .syntax import (
     slice_utf8_bytes,
 )
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 # Experimental selective translators (data_api, scene_ci) are NOT part of the core RepoMap engine.
 # They are imported lazily on first access so `import memir` stays lean and core reads never load them.
@@ -57,12 +61,13 @@ def __getattr__(name):
 
 
 def extract_project(root: str = ".") -> Tuple[IRDocument, Dict[str, IRSymbol]]:
-    """Run Tier-1 static extraction (RAM cached) + callgraph + read-only Tier-2 cache & memory merge."""
+    """Run Tier-1 static extraction (RAM + optional read-only disk index) + callgraph + Tier-2 cache & memory merge."""
     root_abs = os.path.abspath(root)
+    disk_idx = load_disk_index(root_abs)
     rel_files, extra_docs = discover_files(root_abs)
     ir_files = []
     for rel in rel_files:
-        parsed = extract_file(root_abs, rel)
+        parsed = extract_file(root_abs, rel, disk_index=disk_idx or None)
         if parsed is not None:
             ir_files.append(parsed)
 
@@ -78,6 +83,36 @@ def extract_project(root: str = ".") -> Tuple[IRDocument, Dict[str, IRSymbol]]:
     )
     apply_cache(doc, root_abs)
     return doc, by_id
+
+
+def refresh_index(root: str = ".", dry_run: bool = False) -> Dict:
+    """Explicitly build/refresh incremental Tier-1 structural disk index (.memir/index.json)."""
+    root_abs = os.path.abspath(root)
+    disk_idx = load_disk_index(root_abs)
+    rel_files, _ = discover_files(root_abs)
+    entries: Dict[str, Tuple[int, int, object]] = {}
+    reused = 0
+    reparsed = 0
+    for rel in rel_files:
+        full = os.path.abspath(os.path.join(root_abs, rel))
+        try:
+            ensure_within_root(root_abs, full, block_git=True)
+            st = os.stat(full)
+        except (OSError, ValueError):
+            continue
+        dhit = disk_idx.get(rel)
+        if dhit is not None and dhit[0] == st.st_mtime_ns and dhit[1] == st.st_size:
+            entries[rel] = dhit
+            reused += 1
+            continue
+        parsed = extract_file(root_abs, rel, disk_index=None)
+        if parsed is not None:
+            entries[rel] = (st.st_mtime_ns, st.st_size, parsed)
+            reparsed += 1
+    res = save_disk_index(root_abs, entries, dry_run=dry_run)
+    res["reused"] = reused
+    res["reparsed"] = reparsed
+    return res
 
 
 def repo_map(
@@ -135,8 +170,12 @@ def slice_targets(root: str, targets: Sequence[str], max_lines: int = 120, max_c
     if not need_project:
         if len(cleaned) == 1:
             return slice_utf8_bytes(fast_hits[cleaned[0]], max_chars)
-        per_cap = max(350, (max_chars - 120) // len(cleaned))
-        blocks = [slice_utf8_bytes(fast_hits[t], per_cap, suffix="\n... [slice capped]") for t in cleaned[:12]]
+        raw_texts = [fast_hits[t] for t in cleaned[:12]]
+        budgets = allocate_waterfill_budgets(raw_texts, max_chars=max_chars, min_share=350)
+        blocks = [
+            slice_utf8_bytes(txt, cap, suffix="\n... [slice capped; pass max_chars=24000 for longer body]")
+            for txt, cap in zip(raw_texts, budgets)
+        ]
         return slice_utf8_bytes("\n\n".join(blocks), max_chars)
 
     _, by_id = extract_project(root)
@@ -147,6 +186,12 @@ def find_callers(root: str, target: str, max_chars: int = DEFAULT_MAX_CHARS) -> 
     """Find exact caller files, line numbers, enclosing symbols, and snippets for target."""
     doc, by_id = extract_project(root)
     return find_caller_sites(root, doc.files, by_id, target=target, max_chars=max_chars)
+
+
+def find_impact(root: str, target: str, max_chars: int = DEFAULT_MAX_CHARS) -> str:
+    """Compute 2-hop blast radius (Hop 1, Hop 2, affected routes & test files) for target."""
+    doc, by_id = extract_project(root)
+    return find_impact_radius(doc, by_id, target=target, max_chars=max_chars)
 
 
 def render_delta(root: str = ".", max_chars: int = DEFAULT_MAX_CHARS) -> str:
@@ -172,9 +217,22 @@ def update_map_summaries(
     return update_cache(root, doc, summaries=summaries, file_summaries=file_summaries, prune=prune, dry_run=dry_run)
 
 
-def build_handoff(root: str = ".", task: str = "", max_chars: int = 6000, inline_top: int = 2) -> str:
+def build_handoff(
+    root: str = ".",
+    task: str = "",
+    max_chars: int = 6000,
+    inline_top: int = 2,
+    include_dirty: bool = True,
+) -> str:
     doc, _ = extract_project(root)
-    return pack_handoff(doc, task=task, max_chars=max_chars, root=os.path.abspath(root), inline_top=inline_top)
+    return pack_handoff(
+        doc,
+        task=task,
+        max_chars=max_chars,
+        root=os.path.abspath(root),
+        inline_top=inline_top,
+        include_dirty=include_dirty,
+    )
 
 
 def check_stale(root: str = ".", paths: Optional[Sequence[str]] = None, max_chars: int = DEFAULT_MAX_CHARS) -> str:

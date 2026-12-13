@@ -86,18 +86,66 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
     by_file_name: Dict[Tuple[str, str], List[IRSymbol]] = {}
     by_file_cls_method: Dict[Tuple[str, str, str], IRSymbol] = {}
     mod_to_file: Dict[str, IRFile] = {}
+    mod_to_files_low: Dict[str, List[IRFile]] = {}
+    by_dir_name: Dict[Tuple[str, str], List[IRSymbol]] = {}
 
     for f in files:
         mod_to_file[f.mod_key] = f
         short_mod = f.mod_key.rsplit("/", 1)[-1]
         mod_to_file.setdefault(short_mod, f)
+        mod_to_files_low.setdefault(f.mod_key.lower(), []).append(f)
+        mod_to_files_low.setdefault(short_mod.lower(), []).append(f)
+        stem = os.path.splitext(os.path.basename(f.rel_path))[0].lower()
+        if stem not in ("__init__", "index", "init"):
+            mod_to_files_low.setdefault(stem, []).append(f)
+        fdir = os.path.dirname(f.rel_path.replace("\\", "/")).lower()
         for s in f.symbols:
             by_id[s.sym_id] = s
             by_local.setdefault(s.local_key, []).append(s)
             by_name.setdefault(s.name, []).append(s)
             by_file_name.setdefault((f.rel_path, s.name), []).append(s)
+            by_dir_name.setdefault((fdir, s.name), []).append(s)
             if s.cls_name:
                 by_file_cls_method[(f.rel_path, s.cls_name, s.name)] = s
+
+    # Map barrel files (index.ts, __init__.py, init.luau) -> re-exported IRFiles (1-hop)
+    barrel_children: Dict[str, List[IRFile]] = {}
+    for f in files:
+        if not f.reexports:
+            continue
+        kids: List[IRFile] = []
+        seen_rp = set()
+        for rx in f.reexports:
+            tok = rx.strip("./\\").replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
+            for cand_f in mod_to_files_low.get(tok, []):
+                if cand_f.rel_path != f.rel_path and cand_f.rel_path not in seen_rp:
+                    seen_rp.add(cand_f.rel_path)
+                    kids.append(cand_f)
+        if kids:
+            barrel_children[f.rel_path] = kids
+
+    def _lookup_in_module_file(mf: IRFile, fn_name: str) -> Optional[IRSymbol]:
+        mc = by_file_name.get((mf.rel_path, fn_name), [])
+        if len(mc) == 1:
+            return mc[0]
+        kids = barrel_children.get(mf.rel_path)
+        if kids:
+            khits = []
+            for kf in kids:
+                khits.extend(by_file_name.get((kf.rel_path, fn_name), []))
+            if len(khits) == 1:
+                return khits[0]
+        return None
+
+    def _find_module_by_token(mod_tok: str) -> Optional[IRFile]:
+        if not mod_tok:
+            return None
+        direct = mod_to_file.get(mod_tok)
+        if direct is not None:
+            return direct
+        tail = mod_tok.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[-1].lower()
+        cands = mod_to_files_low.get(tail, [])
+        return cands[0] if len(cands) == 1 else None
 
     # Clear existing edges before resolving
     for s in by_id.values():
@@ -105,11 +153,14 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
         s.callees = []
 
     for f in files:
+        fdir = os.path.dirname(f.rel_path.replace("\\", "/")).lower()
         imp_tokens = set()
         for imp in f.imports:
-            for tok in re.split(r"[./\\]", imp):
-                if tok and tok not in ("src", "lib", "app", "mjs", "js", "ts", "py"):
+            for tok in re.split(r"[./\\:]", imp):
+                if tok and tok not in ("src", "lib", "app", "mjs", "js", "ts", "py", "luau", "lua"):
                     imp_tokens.add(tok)
+                    imp_tokens.add(tok.lower())
+        aliases = f.import_aliases or {}
 
         for s in f.symbols:
             resolved_out: List[str] = []
@@ -123,54 +174,77 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                     left, right = raw.rsplit(".", 1)
                     if right in _BUILTIN_CALLS:
                         continue
+                    left_head = left.rsplit(".", 1)[-1]
+                    # 0. Explicit import alias (e.g. `local CS = require(...CombatService)` -> `CS:ApplyDamage()`)
+                    aliased_mod = aliases.get(left) or aliases.get(left_head)
+                    if aliased_mod:
+                        amf = _find_module_by_token(aliased_mod)
+                        if amf is not None:
+                            target = _lookup_in_module_file(amf, right)
                     # 1. self.m / this.m / cls.m -> exact same-class method
-                    if left in ("self", "this", "cls") and s.cls_name:
+                    if target is None and left in ("self", "this", "cls") and s.cls_name:
                         target = by_file_cls_method.get((f.rel_path, s.cls_name, right))
                     # 2. Class.method exact local match
                     if target is None:
-                        cands = by_local.get("%s.%s" % (left.rsplit(".", 1)[-1], right), [])
+                        cands = by_local.get("%s.%s" % (left_head, right), [])
                         if len(cands) == 1:
                             target = cands[0]
-                    # 3. mod.fn match
+                    # 3. mod.fn match (with 1-hop barrel re-export support)
                     if target is None:
-                        mf = mod_to_file.get(left.rsplit(".", 1)[-1])
+                        mf = _find_module_by_token(left_head)
                         if mf is not None:
-                            mc = by_file_name.get((mf.rel_path, right), [])
-                            if len(mc) == 1:
-                                target = mc[0]
-                    # 4. Unique method/function name across repo (e.g., obj.save() -> single save method in imported module)
+                            target = _lookup_in_module_file(mf, right)
+                    # 4. Imported-module or unique-name fallback (no longer capped at <=4 when explicit import disambiguates)
                     if target is None:
                         cands = by_name.get(right, [])
                         if len(cands) == 1:
                             target = cands[0]
-                        elif 1 < len(cands) <= 4 and imp_tokens:
+                        elif len(cands) > 1 and imp_tokens:
                             imp_hits = [
                                 c for c in cands
                                 if c.rel_path != f.rel_path and (
-                                    c.sym_id.split(":", 1)[0].rsplit("/", 1)[-1] in imp_tokens
-                                    or (c.cls_name and c.cls_name in imp_tokens)
+                                    c.sym_id.split(":", 1)[0].rsplit("/", 1)[-1].lower() in imp_tokens
+                                    or (c.cls_name and c.cls_name.lower() in imp_tokens)
                                 )
                             ]
                             if len(imp_hits) == 1:
                                 target = imp_hits[0]
                 else:
                     # Bare call fn()
+                    # 0. Explicit symbol import alias (e.g. `from pricing import compute_total as calc` -> `calc()`)
+                    al_spec = aliases.get(raw)
+                    if al_spec and "." in al_spec:
+                        al_mod, al_sym = al_spec.rsplit(".", 1)
+                        amf = _find_module_by_token(al_mod)
+                        if amf is not None:
+                            target = _lookup_in_module_file(amf, al_sym)
+                        if target is None:
+                            cands_al = by_name.get(al_sym, [])
+                            if len(cands_al) == 1:
+                                target = cands_al[0]
                     # 1. Same file first
-                    same = by_file_name.get((f.rel_path, raw), [])
-                    if len(same) == 1:
-                        target = same[0]
-                    else:
+                    if target is None:
+                        same = by_file_name.get((f.rel_path, raw), [])
+                        if len(same) == 1:
+                            target = same[0]
+                    # 2. Imported module / symbol disambiguation (works even with >4 same-named symbols)
+                    if target is None:
                         cands = by_name.get(raw, [])
                         if len(cands) == 1:
                             target = cands[0]
-                        elif 1 < len(cands) <= 4 and imp_tokens:
+                        elif len(cands) > 1 and imp_tokens:
                             imp_hits = [
                                 c for c in cands
-                                if c.sym_id.split(":", 1)[0].rsplit("/", 1)[-1] in imp_tokens
-                                or c.name in imp_tokens
+                                if c.sym_id.split(":", 1)[0].rsplit("/", 1)[-1].lower() in imp_tokens
+                                or c.name.lower() in imp_tokens
                             ]
                             if len(imp_hits) == 1:
                                 target = imp_hits[0]
+                        # 3. Same-directory / same-package unique match (Go packages, sibling modules)
+                        if target is None and len(cands) > 1:
+                            dir_hits = [c for c in by_dir_name.get((fdir, raw), []) if c.rel_path != f.rel_path]
+                            if len(dir_hits) == 1:
+                                target = dir_hits[0]
 
                 if target is not None and target.sym_id != s.sym_id and target.sym_id not in seen_out:
                     seen_out.add(target.sym_id)
@@ -402,6 +476,30 @@ def read_slice_text(root: str, target: str, by_id: Dict[str, IRSymbol], max_line
     return _format_slice_lines(root_abs, full, start, end)
 
 
+def allocate_waterfill_budgets(texts: List[str], max_chars: int, min_share: int = 350) -> List[int]:
+    """Water-filling UTF-8 byte budget: short blocks keep exact length, remainder flows to longer blocks."""
+    n = len(texts)
+    if n == 0:
+        return []
+    lengths = [len(t.encode("utf-8", "replace")) for t in texts]
+    alloc = [0] * n
+    rem_idx = list(range(n))
+    rem_budget = max(min_share * n, int(max_chars) - 24 * n)
+    while rem_idx:
+        fair = max(min_share, rem_budget // len(rem_idx))
+        settled = [i for i in rem_idx if lengths[i] <= fair]
+        if not settled:
+            per = max(min_share, rem_budget // len(rem_idx))
+            for i in rem_idx:
+                alloc[i] = per
+            break
+        for i in settled:
+            alloc[i] = lengths[i]
+            rem_budget = max(0, rem_budget - lengths[i])
+        rem_idx = [i for i in rem_idx if i not in settled]
+    return alloc
+
+
 def read_slices_batch(
     root: str,
     targets: List[str],
@@ -428,13 +526,17 @@ def read_slices_batch(
             txt = read_slice_text(root, cleaned[0], by_id, max_lines=max_lines)
         return slice_utf8_bytes(txt, max_chars)
 
-    per_cap = max(350, (max_chars - 120) // len(cleaned))
-    blocks: List[str] = []
+    raw_texts: List[str] = []
     for tgt in cleaned[:12]:
         txt = pre.get(tgt)
         if txt is None:
             txt = read_slice_text(root, tgt, by_id, max_lines=max_lines)
-        blocks.append(slice_utf8_bytes(txt, per_cap, suffix="\n... [slice capped]"))
+        raw_texts.append(txt)
+    budgets = allocate_waterfill_budgets(raw_texts, max_chars=max_chars, min_share=350)
+    blocks = [
+        slice_utf8_bytes(txt, cap, suffix="\n... [slice capped; pass max_chars=24000 for longer body]")
+        for txt, cap in zip(raw_texts, budgets)
+    ]
     return slice_utf8_bytes("\n\n".join(blocks), max_chars)
 
 
@@ -688,4 +790,143 @@ def find_caller_sites(
             break
     if total_sites > shown:
         out.append("# +%d more call sites omitted" % (total_sites - shown))
+    return slice_utf8_bytes("\n".join(out), max_chars)
+
+
+def find_impact_radius(
+    doc: "IRDocument",
+    by_id: Dict[str, IRSymbol],
+    target: str,
+    max_chars: int = 8800,
+) -> str:
+    """Compute 2-hop blast radius (Hop 1 direct callers, Hop 2 transitive callers, affected routes & test files)."""
+    from .syntax import slice_utf8_bytes
+
+    t = (target or "").strip()
+    if not t:
+        return "[error] impact requires a symbol name or canonical ID."
+
+    # Resolve candidate target symbol(s)
+    hits: List[IRSymbol] = []
+    if t in by_id:
+        hits = [by_id[t]]
+    else:
+        pair = split_file_and_symbol_spec(t)
+        if pair:
+            fp, sp = pair
+            norm_fp = re.sub(r"^(?:\./)+", "", fp.replace("\\", "/")).lstrip("/").lower()
+            fsyms = [
+                s for s in by_id.values()
+                if s.rel_path.replace("\\", "/").lower() == norm_fp
+                or s.rel_path.replace("\\", "/").lower().endswith("/" + norm_fp)
+            ]
+            hit, _ = _match_symbol_in_file(fsyms, sp)
+            if hit is not None:
+                hits = [hit]
+    if not hits:
+        t_low = t.lower()
+        hits = [s for s in by_id.values() if s.local_key.lower() == t_low or s.sym_id.lower() == t_low]
+    if not hits:
+        bare = t.rsplit(":", 1)[-1].rsplit(".", 1)[-1].lower()
+        hits = [s for s in by_id.values() if s.name.lower() == bare]
+    if not hits:
+        return "impact %s: symbol not found [static heuristic]" % t
+
+    hits.sort(key=lambda s: (-s.hotness, s.sym_id))
+    primary = hits[:3]
+
+    def _is_test_path(rp: str) -> bool:
+        low = rp.lower()
+        return "test" in low or "spec" in low
+
+    out: List[str] = [
+        "@impact %s [static heuristic; verify dynamic dispatch/callbacks via tests]" % t,
+    ]
+    if len(hits) > 3:
+        out.append("# matched %d symbols; showing top 3 hottest (pass mod:Class.fn to narrow)" % len(hits))
+
+    all_hop1_ids: List[str] = []
+    all_hop2_pairs: List[Tuple[str, str]] = []
+    target_ids = {s.sym_id for s in primary}
+    seen_hop1 = set()
+    seen_hop2 = set()
+
+    for sym in primary:
+        out.append(
+            "TARGET %s (%s L%d-%d) < %d callers > %d callees"
+            % (sym.sym_id, sym.rel_path, sym.start_line, sym.end_line, len(sym.callers), len(sym.callees))
+        )
+        if sym.callees:
+            out.append("  > callees: %s" % ", ".join(sym.callees[:8]))
+        for c1 in sym.callers:
+            if c1 not in target_ids and c1 not in seen_hop1:
+                seen_hop1.add(c1)
+                all_hop1_ids.append(c1)
+
+    for c1 in all_hop1_ids:
+        s1 = by_id.get(c1)
+        if not s1:
+            continue
+        for c2 in s1.callers:
+            if c2 not in target_ids and c2 not in seen_hop1 and c2 not in seen_hop2:
+                seen_hop2.add(c2)
+                all_hop2_pairs.append((c2, c1))
+
+    prod_h1 = [cid for cid in all_hop1_ids if not _is_test_path(by_id[cid].rel_path if cid in by_id else cid)]
+    test_h1 = [cid for cid in all_hop1_ids if cid not in prod_h1]
+    prod_h2 = [(c2, c1) for c2, c1 in all_hop2_pairs if not _is_test_path(by_id[c2].rel_path if c2 in by_id else c2)]
+    test_h2 = [(c2, c1) for c2, c1 in all_hop2_pairs if (c2, c1) not in prod_h2]
+
+    out.append("HOP1 direct callers (%d prod, %d test):" % (len(prod_h1), len(test_h1)))
+    if not prod_h1 and not test_h1:
+        out.append("  (none detected statically)")
+    for cid in prod_h1[:20]:
+        cs = by_id.get(cid)
+        loc = "%s L%d-%d" % (cs.rel_path, cs.start_line, cs.end_line) if cs else ""
+        out.append("  < %s (%s)" % (cid, loc))
+    if len(prod_h1) > 20:
+        out.append("  # +%d more Hop-1 prod callers" % (len(prod_h1) - 20))
+
+    out.append("HOP2 transitive callers (%d prod, %d test):" % (len(prod_h2), len(test_h2)))
+    if not prod_h2 and not test_h2:
+        out.append("  (none detected statically)")
+    for c2, c1 in prod_h2[:20]:
+        cs = by_id.get(c2)
+        loc = "%s L%d" % (cs.rel_path, cs.start_line) if cs else ""
+        out.append("  << %s -> %s (%s)" % (c2, c1, loc))
+    if len(prod_h2) > 20:
+        out.append("  # +%d more Hop-2 prod callers" % (len(prod_h2) - 20))
+
+    # Affected routes (handlers matching target / hop1 / hop2)
+    affected_syms = target_ids | seen_hop1 | seen_hop2
+    affected_locals = {by_id[sid].local_key for sid in affected_syms if sid in by_id}
+    affected_names = {by_id[sid].name for sid in affected_syms if sid in by_id}
+    affected_files = {by_id[sid].rel_path for sid in affected_syms if sid in by_id}
+    routes_hit = []
+    for f in doc.files:
+        for r in f.routes:
+            if (
+                (r.handler and (r.handler in affected_syms or r.handler in affected_locals or r.handler in affected_names))
+                or (not r.handler and r.rel_path in affected_files)
+            ):
+                routes_hit.append(r)
+    if routes_hit:
+        out.append("ROUTES affected (%d):" % len(routes_hit))
+        for r in routes_hit[:12]:
+            out.append("  route %s %s (%s L%d) > %s" % (r.method, r.path, r.rel_path, r.start_line, r.handler or "-"))
+
+    # Related test files to run for verification
+    test_files: List[str] = []
+    seen_tf = set()
+    for cid in test_h1 + [c2 for c2, _ in test_h2]:
+        cs = by_id.get(cid)
+        rp = cs.rel_path if cs else cid
+        if rp not in seen_tf:
+            seen_tf.add(rp)
+            test_files.append(rp)
+    if test_files:
+        out.append("TESTS related (%d files):" % len(test_files))
+        for tf in test_files[:12]:
+            out.append("  test %s" % tf)
+
     return slice_utf8_bytes("\n".join(out), max_chars)

@@ -11,11 +11,26 @@ import os
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .syntax import DEFAULT_MAX_CHARS, IRDocument, IRFile, IRSymbol, slice_utf8_bytes, telegraphic
+from .syntax import (
+    DEFAULT_MAX_CHARS,
+    IRDocument,
+    IREnv,
+    IRFile,
+    IRRoute,
+    IRSymbol,
+    IRTable,
+    IRTableField,
+    IRUI,
+    slice_utf8_bytes,
+    telegraphic,
+)
 
 MEMIR_DIR_NAME = ".memir"
 CACHE_FILE_NAME = "cache.json"
 SNAPSHOT_FILE_NAME = "snapshot.json"
+INDEX_FILE_NAME = "index.json"
+INDEX_VERSION = 2
+MAX_DISK_INDEX_BYTES = 25 * 1024 * 1024
 
 _SENSITIVE_DIRS = {".ssh", ".gnupg", ".aws", ".kube"}
 _SENSITIVE_EXACT_NAMES = {
@@ -430,3 +445,173 @@ def save_snapshot(root: str, ir_text: str, label: Optional[str] = None, dry_run:
     if not dry_run:
         atomic_write_text(root, snapshot_path(root), json.dumps(payload, ensure_ascii=False))
     return {"dry_run": dry_run, "id": snap_id, "bytes": len(ir_text.encode("utf-8")), "path": os.path.join(MEMIR_DIR_NAME, SNAPSHOT_FILE_NAME)}
+
+
+# ---------------------------------------------------------------------------
+# Incremental Tier-1 Structural Disk Index (.memir/index.json)
+# Strictly READ-ONLY on load_disk_index(); explicit atomic opt-in write on save_disk_index().
+# ---------------------------------------------------------------------------
+
+def index_path(root: str) -> str:
+    return os.path.join(os.path.abspath(root), MEMIR_DIR_NAME, INDEX_FILE_NAME)
+
+
+def _serialize_ir_file(f: IRFile, mtime_ns: int, size: int) -> Dict:
+    return {
+        "m": int(mtime_ns),
+        "z": int(size),
+        "l": f.lang,
+        "h": f.file_sha1,
+        "lc": int(f.line_count),
+        "fs": f.file_summary,
+        "im": list(f.imports),
+        "ia": dict(f.import_aliases),
+        "rx": list(f.reexports),
+        "sc": [[int(ln), ttl] for ln, ttl in (f.sections or [])],
+        "sy": [
+            [
+                s.local_key, s.kind, s.name, s.cls_name,
+                int(s.start_line), int(s.end_line), s.args, s.bases,
+                s.docstring, s.auto_hint, s.body_sha1, list(s.raw_calls),
+            ]
+            for s in f.symbols
+        ],
+        "rt": [[r.method, r.path, int(r.start_line), int(r.end_line), r.handler, r.intent] for r in f.routes],
+        "tb": [[t.name, [[fld.name, fld.type_name, list(fld.constraints)] for fld in t.fields]] for t in f.tables],
+        "ui": [[u.name, u.props, u.state, list(u.targets), u.intent] for u in f.uis],
+        "ev": [[e.name, bool(e.required), e.purpose] for e in f.envs],
+    }
+
+
+def _deserialize_ir_file(rel_path: str, d: Dict) -> Optional[Tuple[int, int, IRFile]]:
+    try:
+        mtime_ns = int(d["m"])
+        size = int(d["z"])
+        syms = [
+            IRSymbol(
+                sym_id="",
+                local_key=str(row[0]),
+                kind=str(row[1]),
+                name=str(row[2]),
+                cls_name=(str(row[3]) if row[3] is not None else None),
+                rel_path=rel_path,
+                start_line=int(row[4]),
+                end_line=int(row[5]),
+                args=str(row[6]),
+                bases=str(row[7]),
+                docstring=str(row[8]),
+                auto_hint=str(row[9]),
+                body_sha1=str(row[10]),
+                raw_calls=[str(x) for x in (row[11] or [])],
+            )
+            for row in (d.get("sy") or [])
+        ]
+        routes = [
+            IRRoute(
+                method=str(r[0]), path=str(r[1]), rel_path=rel_path,
+                start_line=int(r[2]), end_line=int(r[3]), handler=str(r[4]), intent=str(r[5]),
+            )
+            for r in (d.get("rt") or [])
+        ]
+        tables = [
+            IRTable(
+                name=str(t[0]),
+                fields=[IRTableField(name=str(fl[0]), type_name=str(fl[1]), constraints=[str(c) for c in (fl[2] or [])]) for fl in (t[1] or [])],
+                rel_path=rel_path,
+            )
+            for t in (d.get("tb") or [])
+        ]
+        uis = [
+            IRUI(name=str(u[0]), props=str(u[1]), state=str(u[2]), targets=[str(x) for x in (u[3] or [])], intent=str(u[4]), rel_path=rel_path)
+            for u in (d.get("ui") or [])
+        ]
+        envs = [
+            IREnv(name=str(e[0]), required=bool(e[1]), purpose=str(e[2]), rel_path=rel_path)
+            for e in (d.get("ev") or [])
+        ]
+        sections = [(int(sc[0]), str(sc[1])) for sc in (d.get("sc") or []) if isinstance(sc, list) and len(sc) == 2]
+        irf = IRFile(
+            rel_path=rel_path,
+            mod_key="",
+            lang=str(d.get("l") or "generic"),
+            file_sha1=str(d.get("h") or ""),
+            line_count=max(0, min(5_000_000, int(d.get("lc") or 0))),
+            file_summary=str(d.get("fs") or ""),
+            imports=[str(x) for x in (d.get("im") or [])],
+            import_aliases={str(k): str(v) for k, v in (d.get("ia") or {}).items()},
+            reexports=[str(x) for x in (d.get("rx") or [])],
+            sections=sections,
+            symbols=syms,
+            routes=routes,
+            tables=tables,
+            uis=uis,
+            envs=envs,
+        )
+        return mtime_ns, size, irf
+    except Exception:
+        return None
+
+
+def load_disk_index(root: str) -> Dict[str, Tuple[int, int, IRFile]]:
+    """Strictly READ-ONLY load of .memir/index.json (fails closed to {} on missing/corrupt/unsafe entries)."""
+    p = index_path(root)
+    try:
+        ensure_within_root(root, p, block_git=True)
+    except ValueError:
+        return {}
+    if not os.path.isfile(p):
+        return {}
+    try:
+        st = os.stat(p)
+        if st.st_size <= 0 or st.st_size > MAX_DISK_INDEX_BYTES:
+            return {}
+        with open(p, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("version") != INDEX_VERSION:
+        return {}
+    raw_files = data.get("files")
+    if not isinstance(raw_files, dict):
+        return {}
+    out: Dict[str, Tuple[int, int, IRFile]] = {}
+    for rel, entry in raw_files.items():
+        if not isinstance(rel, str) or not rel or "\x00" in rel or os.path.isabs(rel) or ".." in rel.replace("\\", "/").split("/"):
+            continue
+        if _has_git_component(rel) or is_sensitive_path(rel):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        parsed = _deserialize_ir_file(rel, entry)
+        if parsed is not None:
+            out[rel] = parsed
+    return out
+
+
+def save_disk_index(
+    root: str,
+    entries: Dict[str, Tuple[int, int, IRFile]],
+    dry_run: bool = False,
+) -> Dict:
+    """Atomically persist non-sensitive Tier-1 structural metadata to .memir/index.json."""
+    serialized: Dict[str, Dict] = {}
+    for rel, (mtime_ns, size, irf) in sorted(entries.items()):
+        if not rel or "\x00" in rel or _has_git_component(rel) or is_sensitive_path(rel):
+            continue
+        serialized[rel] = _serialize_ir_file(irf, mtime_ns, size)
+    payload = {
+        "version": INDEX_VERSION,
+        "updated_at": _utc_now(),
+        "file_count": len(serialized),
+        "files": serialized,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if not dry_run:
+        atomic_write_text(root, index_path(root), raw)
+    return {
+        "dry_run": dry_run,
+        "version": INDEX_VERSION,
+        "indexed_files": len(serialized),
+        "bytes": len(raw.encode("utf-8")),
+        "path": os.path.join(MEMIR_DIR_NAME, INDEX_FILE_NAME),
+    }
