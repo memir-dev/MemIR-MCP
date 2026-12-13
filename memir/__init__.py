@@ -5,7 +5,7 @@ Zero external dependencies (Python 3.8+ stdlib).
 from __future__ import annotations
 
 import os
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .cache import (
     apply_cache,
@@ -43,7 +43,7 @@ from .syntax import (
     slice_utf8_bytes,
 )
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 # Experimental selective translators (data_api, scene_ci) are NOT part of the core RepoMap engine.
 # They are imported lazily on first access so `import memir` stays lean and core reads never load them.
@@ -115,6 +115,47 @@ def refresh_index(root: str = ".", dry_run: bool = False) -> Dict:
     return res
 
 
+def _try_scoped_files_fast_doc(root_abs: str, paths: Sequence[str]) -> Optional[IRDocument]:
+    """O(1) fast path when repo_map targets 1-3 explicit files directly (skips scanning 200+ unrelated repo files)."""
+    if not paths or len(paths) > 3:
+        return None
+    resolved_rels: List[str] = []
+    for raw_p in paths:
+        ps = str(raw_p or "").strip()
+        if not ps:
+            continue
+        try:
+            full = ensure_within_root(root_abs, ps, block_git=True)
+        except ValueError:
+            return None
+        if not os.path.isfile(full):
+            return None
+        rel = os.path.relpath(full, root_abs).replace("\\", "/")
+        if rel not in resolved_rels:
+            resolved_rels.append(rel)
+    if not resolved_rels:
+        return None
+    ir_files = []
+    for rel in resolved_rels:
+        parsed = extract_file(root_abs, rel, disk_index=None)
+        if parsed is not None:
+            ir_files.append(parsed)
+    if not ir_files:
+        return None
+    build_callgraph(ir_files)
+    stack, profile = detect_stack_and_profile(ir_files)
+    doc = IRDocument(
+        project_name=os.path.basename(root_abs) or "project",
+        stack=stack,
+        profile=profile,
+        files=ir_files,
+        memory=load_memory(root_abs),
+        extra_docs_count=0,
+    )
+    apply_cache(doc, root_abs)
+    return doc
+
+
 def repo_map(
     root: str = ".",
     paths: Optional[Sequence[str]] = None,
@@ -125,7 +166,10 @@ def repo_map(
     export_md: Optional[str] = None,
 ) -> str:
     """Build and render Tokenizer-Native ASCII MemIR project map (read-only unless export_md is given)."""
-    doc, _ = extract_project(root)
+    root_abs = os.path.abspath(root)
+    doc = _try_scoped_files_fast_doc(root_abs, paths) if (paths and not query) else None
+    if doc is None:
+        doc, _ = extract_project(root_abs)
     effective_lod = 1 if (query or paths) and lod == 0 else lod
     text = render_ir(
         doc,

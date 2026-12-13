@@ -750,6 +750,121 @@ def _parse_lua_require_target(raw_expr: str) -> str:
     return parts[-1] if parts else expr
 
 
+_LUA_BLOCK_TOK_RE = re.compile(
+    r"\b(?:function|if|elseif|then|else|for|while|do|repeat|until|end)\b|[=(),{}+*/;<>~]|\.\."
+)
+_LUA_EXPR_PREV_TOKS = frozenset({"=", "(", ",", "{", "+", "*", "/", "<", ">", "~", "..", "return", "and", "or", "not"})
+
+
+def _strip_lua_line_code(raw: str, in_long_comment: bool, in_long_str: bool) -> Tuple[str, bool, bool]:
+    """Strip Lua/Luau comments (`--`, `--[[...]]`) and strings (`'...'`, `\"...\"`, `` `...` ``, `[[...]]`) in O(N)."""
+    out: List[str] = []
+    i = 0
+    n = len(raw)
+    quote = ""
+    while i < n:
+        if in_long_comment:
+            end_pos = raw.find("]]", i)
+            if end_pos == -1:
+                return "".join(out), True, False
+            in_long_comment = False
+            i = end_pos + 2
+            out.append(" ")
+            continue
+        if in_long_str:
+            end_pos = raw.find("]]", i)
+            if end_pos == -1:
+                return "".join(out), False, True
+            in_long_str = False
+            i = end_pos + 2
+            out.append(" ")
+            continue
+        ch = raw[i]
+        if quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+                out.append(" ")
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and raw[i + 1] == "-":
+            if i + 3 < n and raw[i + 2] == "[" and raw[i + 3] == "[":
+                in_long_comment = True
+                i += 4
+                continue
+            break
+        if ch == "[" and i + 1 < n and raw[i + 1] == "[":
+            in_long_str = True
+            i += 2
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), in_long_comment, in_long_str
+
+
+def _find_lua_func_end(lines: List[str], start_idx: int) -> int:
+    """Find matching `end` line (1-based inclusive) for a Lua/Luau function handling nested `function`/`if`/`for`/`while`/`repeat` and Luau `if`-expressions."""
+    depth = 0
+    in_lc = False
+    in_ls = False
+    n_lines = len(lines)
+    decl_ln = lines[start_idx]
+    decl_indent = len(decl_ln) - len(decl_ln.lstrip(" \t"))
+    expect_loop_do = False
+
+    for j in range(start_idx, n_lines):
+        clean, in_lc, in_ls = _strip_lua_line_code(lines[j], in_lc, in_ls)
+        if not clean.strip():
+            continue
+        # On the opening line, skip everything before the first `function` keyword (handles `M.Foo = function(...)`)
+        scan_txt = clean
+        if j == start_idx:
+            m_fn = re.search(r"\bfunction\b", clean)
+            if m_fn:
+                scan_txt = clean[m_fn.start():]
+        # Tokenize keywords & punctuation to distinguish statement `if` from Luau expression `x = if c then a else b`
+        prev_tok: Optional[str] = None
+        for tok in _LUA_BLOCK_TOK_RE.findall(scan_txt):
+            if tok == "function":
+                depth += 1
+            elif tok in ("for", "while"):
+                expect_loop_do = True
+            elif tok == "do":
+                depth += 1
+                expect_loop_do = False
+            elif tok == "repeat":
+                depth += 1
+            elif tok == "until":
+                depth = max(0, depth - 1)
+            elif tok == "if":
+                # Statement `if` begins a line or follows `;`, `do`, `then`, `else` (NOT `=`, `(`, `,`, `{`, operators)
+                if prev_tok is None or prev_tok in (";", "do", "then", "else"):
+                    # Also check raw code before this `if` on the line for `return if ...` or `local x = if ...`
+                    stripped_s = scan_txt.lstrip()
+                    if prev_tok is not None or stripped_s.startswith("if ") or stripped_s.startswith("if(") or stripped_s == "if":
+                        depth += 1
+            elif tok == "end":
+                depth -= 1
+                if depth <= 0:
+                    return j + 1
+            prev_tok = tok
+        # Safety fallback: if a malformed snippet drifted depth slightly and we see a column-matched `end` while depth == 1
+        if j > start_idx and depth == 1:
+            s_j = clean.strip()
+            if s_j == "end" or s_j.startswith("end ") or s_j.startswith("end)") or s_j.startswith("end,"):
+                ind_j = len(lines[j]) - len(lines[j].lstrip(" \t"))
+                if ind_j <= decl_indent:
+                    return j + 1
+    return min(n_lines, start_idx + 120)
+
+
 def _extract_lua(rel_path: str, text: str, lang: str) -> IRFile:
     lines = text.splitlines()
     irf = IRFile(rel_path=rel_path, mod_key="", lang=lang, file_sha1=_sha1_text(text), line_count=len(lines))
@@ -804,19 +919,15 @@ def _extract_lua(rel_path: str, text: str, lang: str) -> IRFile:
         if m:
             decls.append((idx, m.group(1), m.group(2).strip()))
 
-    for di, (idx, raw_name, fargs) in enumerate(decls):
-        nxt = decls[di + 1][0] if di + 1 < len(decls) else len(lines)
-        decl_ln = lines[idx]
-        decl_indent = len(decl_ln) - len(decl_ln.lstrip(" \t"))
-        fend = max(idx + 1, nxt)
-        for j in range(idx + 1, nxt):
-            ln_j = lines[j]
-            s_j = ln_j.strip()
-            if s_j == "end" or s_j.startswith("end ") or s_j.startswith("end--") or s_j.startswith("end)") or s_j.startswith("end,"):
-                ind_j = len(ln_j) - len(ln_j.lstrip(" \t"))
-                if ind_j <= decl_indent:
-                    fend = j + 1
-                    break
+    active_fn_end = -1  # 0-based exclusive end of current enclosing top-level/module function
+    for idx, raw_name, fargs in decls:
+        # Skip nested local helper closures inside an already-recorded parent function span
+        is_member = (":" in raw_name) or ("." in raw_name)
+        if idx < active_fn_end and not is_member:
+            continue
+        fend = _find_lua_func_end(lines, idx)
+        if fend > active_fn_end:
+            active_fn_end = fend
         body = lines[idx:fend]
         doc = _leading_doc_comment(lines, idx, lang=lang)
         if ":" in raw_name:

@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
 
+## [1.3.1] - 2026-12-13
+
+### Fixed
+- **Luau nested `function ... end` & `if`-expression span parsing (`memir/extractor.py`):** Replaced naive indent-stop + next-declaration truncation with a real Lua/Luau block-depth tracker (comment/string-aware, handles nested `local function`, anonymous callbacks, `for`/`while`/`repeat`, and Luau ternary `if cond then a else b` expressions without `end`). Functions containing nested helpers now report their full end line and complete callees.
+- **Call-graph false-positive elimination on Luau & polyglot monorepos (`memir/callgraph.py`):**
+  - Enforced strict **same-language-family** edges (`.luau` calls never resolve to `.py`/`.ts` functions).
+  - Filtered stdlib & Roblox Engine receivers (`os`, `math`, `table`, `string`, `task`, `TweenService`, `Debris`, `Instance`, `CFrame`, `Vector3`, etc.) and required explicit import/alias/class/module matches for high-collision methods (`Play`, `Create`, `AddItem`, `FindFirstChild`, `WaitForChild`, `Destroy`, `Connect`, `close`, `clock`, etc.).
+  - Prevented production code from falling back to unimported test/mock/parity-check files (`tools/*parity*`, `*test*`, `*mock*`).
+- **Cleaner `lint` on Roblox/Luau (`memir/handoff.py`):** Skips test/mock/parity files by default unless explicitly targeted, exempts standard OOP/Luau lifecycle & `Result.ok`/`err` methods, and stops flagging tiny (`<= 10L`, low-degree) local VFX helpers like `P` and `KF`.
+- **O(1) single-file `repo_map(paths=[1-3 files])` fast path (`memir/__init__.py`):** Bypasses full-repo discovery and graph build when targeting 1–3 explicit files directly (cutting cold latency on 250+ file repos from seconds to milliseconds).
+
 ## [1.3.0] - 2026-12-13
 
 ### Added
@@ -84,6 +95,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - First public release: split-privilege `cm_read` (static, zero-exec) + persistent `py_exec` REPL, `--readonly`/`--minimal` modes, mega-diff top dirs, Python/Luau outline signatures, `files:`/`count:` search, Swarm worktree isolation with a 16-session LRU pool, and the self-contained plugin sandbox CLI.
 
+[1.3.1]: https://github.com/memir-dev/CodeModeAgy/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/memir-dev/CodeModeAgy/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/memir-dev/CodeModeAgy/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/memir-dev/CodeModeAgy/compare/4504cba...v1.2.0

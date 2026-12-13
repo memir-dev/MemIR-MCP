@@ -28,8 +28,67 @@ _BUILTIN_CALLS = {
     "splice", "trim", "toLowerCase", "toUpperCase", "toFixed", "toString", "parseInt", "parseFloat",
     # Lua/Luau builtins
     "pairs", "ipairs", "next", "pcall", "xpcall", "tostring", "tonumber", "typeof", "require",
+    "assert", "error", "warn", "select", "rawget", "rawset", "rawequal", "setmetatable", "getmetatable",
     "table.insert", "table.remove", "string.format", "math.floor", "math.clamp", "task.wait",
 }
+
+_LANG_FAMILY_MAP = {
+    "python": "python",
+    "js": "js", "jsx": "js", "ts": "js", "tsx": "js",
+    "luau": "lua", "lua": "lua",
+    "go": "go",
+    "rust": "rust",
+    "c": "c", "cpp": "c",
+    "csharp": "csharp",
+    "java": "java",
+    "gdscript": "gdscript",
+    "shell": "shell",
+    "powershell": "powershell",
+}
+
+# Stdlib / Engine API receivers whose methods must NEVER resolve to random local project symbols unless explicitly aliased
+_STDLIB_RECEIVERS = frozenset({
+    # Lua / Luau / Roblox API
+    "os", "math", "table", "string", "task", "coroutine", "bit32", "buffer", "debug", "utf8",
+    "Instance", "Vector3", "Vector2", "CFrame", "Color3", "UDim2", "UDim", "NumberSequence",
+    "ColorSequence", "NumberRange", "Rect", "Ray", "TweenInfo", "BrickColor", "Enum",
+    "TweenService", "RunService", "Debris", "Players", "ReplicatedStorage", "ServerStorage",
+    "Workspace", "CollectionService", "HttpService", "DataStoreService", "UserInputService",
+    "Lighting", "SoundService", "StarterGui", "MarketplaceService", "PhysicsService",
+    "PathfindingService", "TextService", "GuiService", "ContextActionService", "ContentProvider",
+    "LocalizationService", "game", "workspace", "script",
+    # JS/TS/Browser/Node
+    "console", "Math", "JSON", "Object", "Array", "Promise", "Number", "String", "Date",
+    "Reflect", "window", "document", "process",
+    # Python / Go / Rust stdlib
+    "sys", "re", "json", "time", "typing", "pathlib", "itertools", "functools", "collections",
+    "subprocess", "threading", "logging", "asyncio", "fmt", "strings", "strconv", "bytes",
+    "errors", "context", "sync", "http", "io", "filepath", "std", "vec",
+})
+
+# High-collision Engine/OOP method names: only resolve when receiver matches an explicit alias/class/module/import
+_GENERIC_ENGINE_METHODS = frozenset({
+    "play", "stop", "pause", "resume", "cancel", "create", "new", "destroy", "clone",
+    "additem", "findfirstchild", "findfirstchildofclass", "findfirstchildwhichisa", "waitforchild",
+    "getchildren", "getdescendants", "getattribute", "setattribute", "getattributes",
+    "isa", "isdescendantof", "getfullname", "getservice", "connect", "once", "wait", "disconnect",
+    "fire", "fireserver", "fireclient", "fireallclients", "invokeserver", "invokeclient",
+    "pivotto", "getpivot", "moveto", "emit", "clear", "reset", "close", "kill", "init", "start",
+    "update", "render", "tick", "step", "apply", "run", "build", "bind", "unbind", "show", "hide",
+    "enable", "disable", "open", "read", "write", "get", "set", "add", "remove", "delete",
+    "push", "pop", "find", "sort", "format", "parse", "load", "save", "clock", "lerp", "ok", "err",
+    "to_dict", "from_dict", "tostring", "loadanimation", "clearallchildren",
+})
+
+_TEST_MOCK_PATH_RE = re.compile(r"(?:^|[/_.-])(?:tests?|specs?|mocks?|fixtures?|parity|stubs?|fakes?|bench(?:marks?)?)(?:$|[/_.-])", re.I)
+
+
+def _lang_family(lang: str) -> str:
+    return _LANG_FAMILY_MAP.get((lang or "").lower(), (lang or "generic").lower())
+
+
+def _is_test_or_mock_path(rel_path: str) -> bool:
+    return bool(_TEST_MOCK_PATH_RE.search(rel_path.replace("\\", "/")))
 
 
 def assign_module_keys(files: List[IRFile]) -> None:
@@ -88,8 +147,13 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
     mod_to_file: Dict[str, IRFile] = {}
     mod_to_files_low: Dict[str, List[IRFile]] = {}
     by_dir_name: Dict[Tuple[str, str], List[IRSymbol]] = {}
+    rel_to_lang_fam: Dict[str, str] = {}
+    rel_is_test_mock: Dict[str, bool] = {}
 
     for f in files:
+        fam = _lang_family(f.lang)
+        rel_to_lang_fam[f.rel_path] = fam
+        rel_is_test_mock[f.rel_path] = _is_test_or_mock_path(f.rel_path)
         mod_to_file[f.mod_key] = f
         short_mod = f.mod_key.rsplit("/", 1)[-1]
         mod_to_file.setdefault(short_mod, f)
@@ -108,17 +172,18 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
             if s.cls_name:
                 by_file_cls_method[(f.rel_path, s.cls_name, s.name)] = s
 
-    # Map barrel files (index.ts, __init__.py, init.luau) -> re-exported IRFiles (1-hop)
+    # Map barrel files (index.ts, __init__.py, init.luau) -> re-exported IRFiles (1-hop, same lang family)
     barrel_children: Dict[str, List[IRFile]] = {}
     for f in files:
         if not f.reexports:
             continue
+        ffam = rel_to_lang_fam[f.rel_path]
         kids: List[IRFile] = []
         seen_rp = set()
         for rx in f.reexports:
             tok = rx.strip("./\\").replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
             for cand_f in mod_to_files_low.get(tok, []):
-                if cand_f.rel_path != f.rel_path and cand_f.rel_path not in seen_rp:
+                if cand_f.rel_path != f.rel_path and cand_f.rel_path not in seen_rp and rel_to_lang_fam[cand_f.rel_path] == ffam:
                     seen_rp.add(cand_f.rel_path)
                     kids.append(cand_f)
         if kids:
@@ -137,14 +202,14 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                 return khits[0]
         return None
 
-    def _find_module_by_token(mod_tok: str) -> Optional[IRFile]:
+    def _find_module_by_token(mod_tok: str, caller_fam: str) -> Optional[IRFile]:
         if not mod_tok:
             return None
         direct = mod_to_file.get(mod_tok)
-        if direct is not None:
+        if direct is not None and rel_to_lang_fam.get(direct.rel_path) == caller_fam:
             return direct
         tail = mod_tok.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[-1].lower()
-        cands = mod_to_files_low.get(tail, [])
+        cands = [cf for cf in mod_to_files_low.get(tail, []) if rel_to_lang_fam.get(cf.rel_path) == caller_fam]
         return cands[0] if len(cands) == 1 else None
 
     # Clear existing edges before resolving
@@ -154,6 +219,8 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
 
     for f in files:
         fdir = os.path.dirname(f.rel_path.replace("\\", "/")).lower()
+        ffam = rel_to_lang_fam[f.rel_path]
+        f_is_test = rel_is_test_mock[f.rel_path]
         imp_tokens = set()
         for imp in f.imports:
             for tok in re.split(r"[./\\:]", imp):
@@ -161,6 +228,12 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                     imp_tokens.add(tok)
                     imp_tokens.add(tok.lower())
         aliases = f.import_aliases or {}
+
+        def _filter_cands(cands: List[IRSymbol], allow_test_from_prod: bool = False) -> List[IRSymbol]:
+            out_c = [c for c in cands if rel_to_lang_fam.get(c.rel_path) == ffam]
+            if not f_is_test and not allow_test_from_prod:
+                out_c = [c for c in out_c if not rel_is_test_mock.get(c.rel_path, False)]
+            return out_c
 
         for s in f.symbols:
             resolved_out: List[str] = []
@@ -178,28 +251,30 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                     # 0. Explicit import alias (e.g. `local CS = require(...CombatService)` -> `CS:ApplyDamage()`)
                     aliased_mod = aliases.get(left) or aliases.get(left_head)
                     if aliased_mod:
-                        amf = _find_module_by_token(aliased_mod)
+                        amf = _find_module_by_token(aliased_mod, ffam)
                         if amf is not None:
                             target = _lookup_in_module_file(amf, right)
+                    # Skip stdlib/engine API receivers (os.clock, TweenService:Create, Debris:AddItem, table.insert, etc.)
+                    if target is None and not aliased_mod and left_head in _STDLIB_RECEIVERS:
+                        continue
                     # 1. self.m / this.m / cls.m -> exact same-class method
                     if target is None and left in ("self", "this", "cls") and s.cls_name:
                         target = by_file_cls_method.get((f.rel_path, s.cls_name, right))
-                    # 2. Class.method exact local match
+                    # 2. Class.method exact local match (same lang family; prod ignores unimported test mocks)
                     if target is None:
-                        cands = by_local.get("%s.%s" % (left_head, right), [])
+                        cands = _filter_cands(by_local.get("%s.%s" % (left_head, right), []))
                         if len(cands) == 1:
                             target = cands[0]
-                    # 3. mod.fn match (with 1-hop barrel re-export support)
+                    # 3. mod.fn match (with 1-hop barrel re-export support, same lang family)
                     if target is None:
-                        mf = _find_module_by_token(left_head)
-                        if mf is not None:
+                        mf = _find_module_by_token(left_head, ffam)
+                        if mf is not None and (f_is_test or not rel_is_test_mock.get(mf.rel_path, False) or left_head.lower() in imp_tokens):
                             target = _lookup_in_module_file(mf, right)
-                    # 4. Imported-module or unique-name fallback (no longer capped at <=4 when explicit import disambiguates)
+                    # 4. Fallback on method name only (strict: same lang family, prod skips test/mock, generic engine methods require explicit import)
                     if target is None:
-                        cands = by_name.get(right, [])
-                        if len(cands) == 1:
-                            target = cands[0]
-                        elif len(cands) > 1 and imp_tokens:
+                        cands = _filter_cands(by_name.get(right, []))
+                        is_generic_meth = right.lower() in _GENERIC_ENGINE_METHODS
+                        if imp_tokens and cands:
                             imp_hits = [
                                 c for c in cands
                                 if c.rel_path != f.rel_path and (
@@ -209,17 +284,19 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                             ]
                             if len(imp_hits) == 1:
                                 target = imp_hits[0]
+                        if target is None and not is_generic_meth and len(cands) == 1:
+                            target = cands[0]
                 else:
                     # Bare call fn()
                     # 0. Explicit symbol import alias (e.g. `from pricing import compute_total as calc` -> `calc()`)
                     al_spec = aliases.get(raw)
                     if al_spec and "." in al_spec:
                         al_mod, al_sym = al_spec.rsplit(".", 1)
-                        amf = _find_module_by_token(al_mod)
+                        amf = _find_module_by_token(al_mod, ffam)
                         if amf is not None:
                             target = _lookup_in_module_file(amf, al_sym)
                         if target is None:
-                            cands_al = by_name.get(al_sym, [])
+                            cands_al = _filter_cands(by_name.get(al_sym, []), allow_test_from_prod=True)
                             if len(cands_al) == 1:
                                 target = cands_al[0]
                     # 1. Same file first
@@ -227,12 +304,11 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                         same = by_file_name.get((f.rel_path, raw), [])
                         if len(same) == 1:
                             target = same[0]
-                    # 2. Imported module / symbol disambiguation (works even with >4 same-named symbols)
+                    # 2. Imported module / symbol disambiguation (same lang family, prod excludes test/mock unless imported)
                     if target is None:
-                        cands = by_name.get(raw, [])
-                        if len(cands) == 1:
-                            target = cands[0]
-                        elif len(cands) > 1 and imp_tokens:
+                        cands = _filter_cands(by_name.get(raw, []))
+                        is_generic_bare = raw.lower() in _GENERIC_ENGINE_METHODS
+                        if imp_tokens and cands:
                             imp_hits = [
                                 c for c in cands
                                 if c.sym_id.split(":", 1)[0].rsplit("/", 1)[-1].lower() in imp_tokens
@@ -240,9 +316,11 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                             ]
                             if len(imp_hits) == 1:
                                 target = imp_hits[0]
+                        if target is None and not is_generic_bare and len(cands) == 1:
+                            target = cands[0]
                         # 3. Same-directory / same-package unique match (Go packages, sibling modules)
-                        if target is None and len(cands) > 1:
-                            dir_hits = [c for c in by_dir_name.get((fdir, raw), []) if c.rel_path != f.rel_path]
+                        if target is None and not is_generic_bare and len(cands) > 1:
+                            dir_hits = [c for c in _filter_cands(by_dir_name.get((fdir, raw), [])) if c.rel_path != f.rel_path]
                             if len(dir_hits) == 1:
                                 target = dir_hits[0]
 
@@ -705,6 +783,8 @@ def find_caller_sites(
 
     bare_name = defs[0].name if defs else t.rsplit(":", 1)[-1].rsplit(".", 1)[-1]
     def_spans = {(d.rel_path, d.start_line) for d in defs}
+    rel_to_fam = {f.rel_path: _lang_family(f.lang) for f in files}
+    def_fams = {rel_to_fam[d.rel_path] for d in defs if d.rel_path in rel_to_fam}
     call_re = re.compile(r"(?:\b|[.:])" + re.escape(bare_name) + r"\s*\(")
     def_kw_re = re.compile(r"^\s*(?:async\s+)?(?:def|function|local\s+function|func|fn|class)\b")
 
@@ -713,6 +793,8 @@ def find_caller_sites(
     total_sites = 0
 
     for f in files:
+        if def_fams and _lang_family(f.lang) not in def_fams:
+            continue
         try:
             full = ensure_within_root(root_abs, f.rel_path, block_git=True)
         except ValueError:

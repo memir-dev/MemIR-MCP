@@ -434,6 +434,140 @@ export async function handleLogin(tok: string): Promise<boolean> {
         sl = cm_helpers.read_slices([("long.txt", 1, 200)], root=str(self.repo), max_chars=900)
         self.assertLessEqual(len(sl.encode("utf-8")), 900)
 
+    def test_10_luau_nested_end_if_expr_callgraph_noise_lint_and_single_file_fast_map(self):
+        # 1. Luau nested `local function ... end`, anonymous callback, `for`, `repeat`, and Luau ternary `if`-expression
+        self._w(
+            "src/anim/CombatAnimationService.luau",
+            """local HelperRig = require(ReplicatedStorage.Shared.HelperRig)
+local CombatAnimationService = {}
+
+function CombatAnimationService.ApplyPoseToJoints(rig, pose, isCrit)
+    local function apply(joint, cf)
+        joint.C0 = cf
+    end
+    local scale = if isCrit then 2.0 else 1.0
+    for _, j in ipairs(rig) do
+        if j then
+            apply(j, pose)
+        end
+    end
+    task.spawn(function()
+        local x = 1
+        repeat
+            x += 1
+        until x > 2
+    end)
+    -- Call AFTER nested function & blocks MUST still belong to ApplyPoseToJoints!
+    HelperRig.FinalizeSkeleton(rig, scale)
+    return scale
+end
+
+return CombatAnimationService
+""",
+        )
+        self._w(
+            "src/shared/HelperRig.luau",
+            "local HelperRig = {}\nfunction HelperRig.FinalizeSkeleton(r, s) return r end\nreturn HelperRig\n",
+        )
+
+        # 2. Roblox API noise, unaliased `.Play()`, test/mock file, and cross-language Python `close`
+        self._w(
+            "tools/pve_modifier_parity_check.luau",
+            """local Mock = {}
+function Mock.clock() return 0 end
+function Mock.Create() return {} end
+function Mock.AddItem() end
+function Mock.FindFirstChild() return nil end
+return Mock
+""",
+        )
+        self._w(
+            "src/vfx/Beta15.luau",
+            """local Beta15 = {}
+local function P(x) return x end
+local function KF(t, v) return t + v end
+function Beta15.Play(target)
+    return P(KF(1, 2))
+end
+return Beta15
+""",
+        )
+        self._w(
+            "src/vfx/Result.luau",
+            "local Result = {}\nfunction Result.ok(v) return {ok=true, v=v} end\nreturn Result\n",
+        )
+        self._w(
+            "src/vfx/DeltaVFX.luau",
+            """local B15 = require(ReplicatedStorage.VFX.Beta15)
+local DeltaVFX = {}
+function DeltaVFX:kill(tween, part, conn)
+    local t0 = os.clock()
+    local tw = TweenService:Create(part, TweenInfo.new(0.2), {})
+    tw:Play()
+    Debris:AddItem(part, 1)
+    local child = part:FindFirstChild("Hit")
+    conn:close()
+    B15.Play(part)
+    return t0, tw, child
+end
+return DeltaVFX
+""",
+        )
+        self._w(
+            "scripts/photocraft_runner.py",
+            "def close(handle):\n    return None\n",
+        )
+
+        doc, by_id = memir.extract_project(str(self.repo))
+
+        # Check 1: ApplyPoseToJoints captures full span (L4..L23) and post-nested call FinalizeSkeleton
+        pose_sym = by_id["CombatAnimationService:CombatAnimationService.ApplyPoseToJoints"]
+        self.assertEqual(pose_sym.start_line, 4)
+        self.assertEqual(pose_sym.end_line, 23, f"Prematurely truncated at L{pose_sym.end_line}")
+        self.assertIn("HelperRig:HelperRig.FinalizeSkeleton", pose_sym.callees)
+        # Nested `local function apply` should NOT be emitted as a spurious top-level symbol
+        self.assertNotIn("CombatAnimationService:apply", by_id)
+
+        # Check 2: Zero false edges to mock file, Roblox stdlib, or cross-language Python `close`
+        for mock_fn in ("clock", "Create", "AddItem", "FindFirstChild"):
+            self.assertEqual(by_id[f"pve_modifier_parity_check:Mock.{mock_fn}"].callers, [], mock_fn)
+        self.assertEqual(by_id["photocraft_runner:close"].callers, [])
+        # Beta15.Play has ONLY the explicit aliased caller DeltaVFX:kill (NOT spurious extra callers from tw:Play)
+        self.assertEqual(by_id["Beta15:Beta15.Play"].callers, ["DeltaVFX:DeltaVFX.kill"])
+        # Another file calling tw:Play() WITHOUT importing Beta15 must NOT attach to Beta15.Play
+        self._w(
+            "src/vfx/OtherVFX.luau",
+            "local OtherVFX = {}\nfunction OtherVFX.Burst(tw)\n    tw:Play()\nend\nreturn OtherVFX\n",
+        )
+        _, by_id2 = memir.extract_project(str(self.repo))
+        self.assertEqual(by_id2["Beta15:Beta15.Play"].callers, ["DeltaVFX:DeltaVFX.kill"])
+
+        # Check 3: lint produces 0 noise on P, KF, Result.ok, and mock parity file
+        lint_out = memir.check_lint(str(self.repo))
+        self.assertNotIn("pve_modifier_parity_check", lint_out)
+        self.assertNotIn("Result.ok", lint_out)
+        self.assertNotIn("Beta15:P", lint_out)
+        self.assertNotIn("Beta15:KF", lint_out)
+
+        # Check 4: Single-file repo_map(paths=[1 file]) uses O(1) fast path without scanning 120 unrelated files
+        for i in range(120):
+            self._w(f"src/unrelated/U_{i:03d}.luau", f"local M = {{}}\nfunction M.Run_{i}() return {i} end\nreturn M\n")
+        memir.clear_parse_cache()
+        orig_discover = memir.discover_files
+        discover_called = [False]
+
+        def _trap_discover(*a, **kw):
+            discover_called[0] = True
+            return orig_discover(*a, **kw)
+
+        memir.discover_files = _trap_discover
+        try:
+            fm = memir.repo_map(str(self.repo), paths=["src/anim/CombatAnimationService.luau"])
+        finally:
+            memir.discover_files = orig_discover
+        self.assertFalse(discover_called[0], "Single-file repo_map should bypass full-repo discover_files!")
+        self.assertIn("CombatAnimationService.ApplyPoseToJoints", fm)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

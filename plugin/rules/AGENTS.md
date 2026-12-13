@@ -1,4 +1,4 @@
-# CodeModeAgy v1.3.0 (`cm_read` + `py_exec`) — Auto Split-Privilege & MemIR Routing
+# CodeModeAgy v1.3.1 (`cm_read` + `py_exec`) — Auto Split-Privilege & MemIR Routing
 
 > **Golden Rule:** Built-in `read_file` is locally allowlisted (**0 ms cloud review**, up to `800` lines / `46 KB`). **ALWAYS use parallel `read_file` for `1–2` known/small files or known line ranges.** For batched read-only exploration (`>=2` searches, outlines, slices, diffs, Plan Mode, or Swarm readers/auditors), use **`cm_read`** (`readOnlyHint: true`, static zero-exec JSON schema). Use **`py_exec`** for multi-file edits + `verify`, `.venv` `run_checks`, or stateful RAM logic.
 

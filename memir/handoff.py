@@ -37,7 +37,14 @@ _EXEMPT_CLASS_METHODS = {
     "to_dict", "from_dict", "to_json", "from_json", "run", "start", "stop", "close",
     "save", "load", "render", "parse", "read", "write", "get", "set", "delete", "reset",
     "constructor",
+    # Common OOP / Luau / Roblox lifecycle & Result methods
+    "new", "init", "destroy", "cleanup", "dispose", "clone", "update", "tick", "step",
+    "play", "pause", "resume", "cancel", "bind", "unbind", "enable", "disable",
+    "show", "hide", "mount", "unmount", "apply", "build", "ok", "err", "isok", "iserr",
+    "unwrap", "kill", "emit", "fire", "connect", "disconnect", "spawn", "despawn",
 }
+
+_LINT_SKIP_TEST_RE = re.compile(r"(?:^|[/_.-])(?:tests?|specs?|mocks?|fixtures?|parity|stubs?|fakes?|bench(?:marks?)?)(?:$|[/_.-])", re.I)
 
 
 def _find_git_root_nearby(root_abs: str) -> Optional[str]:
@@ -312,19 +319,26 @@ def lint_symbol_names(
     top_level_by_name: Dict[str, List[str]] = {}
 
     for f in doc.files:
+        rp = f.rel_path.replace("\\", "/")
         if norm_filters:
-            rp = f.rel_path.replace("\\", "/")
             if not any(rp == flt or rp.startswith(flt + "/") or flt in rp for flt in norm_filters):
                 continue
+        elif _LINT_SKIP_TEST_RE.search(rp):
+            # Skip test/mock/parity/fixture files by default unless explicitly targeted in paths
+            continue
         for s in f.symbols:
             if s.kind != "fn":
                 continue
             bare = s.name.lstrip("_")
             low = bare.lower()
+            line_span = max(1, s.end_line - s.start_line + 1)
             is_exempt = (s.cls_name is not None and (s.name in _EXEMPT_CLASS_METHODS or low in _EXEMPT_CLASS_METHODS))
-            if not is_exempt and (low in _GENERIC_BARE_NAMES or len(low) <= 2):
+            has_external_caller = any(not cid.startswith(f.mod_key + ":") for cid in s.callers)
+            # Avoid spamming tiny file-local VFX/math helpers (e.g. `local function P(x)`, `KF(t, v)`) with 0 cross-file callers
+            is_tiny_local = (s.cls_name is None and len(low) <= 2 and line_span <= 10 and not has_external_caller)
+            if not is_exempt and not is_tiny_local and (low in _GENERIC_BARE_NAMES or len(low) <= 2):
                 generic_hits.append("  generic %s (%s:%d) -> prefer <verb>_<entity>" % (s.sym_id, f.rel_path, s.start_line))
-            if s.cls_name is None and not s.name.startswith("_") and low not in ("main",):
+            if s.cls_name is None and not s.name.startswith("_") and low not in ("main",) and not is_tiny_local:
                 top_level_by_name.setdefault(s.name, []).append(s.sym_id)
             if len(s.callers) >= 2 and s.summary_source not in ("cache", "doc") and not s.name.startswith("_"):
                 hot_undoc.append(
