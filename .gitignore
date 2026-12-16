@@ -4,3 +4,5 @@ __pycache__/
 *.bak-*
 .DS_Store
 Thumbs.db
+.memir/checkpoint.ir
+.memir/index.json

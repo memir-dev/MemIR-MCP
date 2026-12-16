@@ -30,6 +30,7 @@ SERVER = os.path.join(BASE, "server.py")
 WORKER = os.path.join(BASE, "worker.py")
 HELPERS = os.path.join(BASE, "cm_helpers.py")
 SESSION_START = os.path.join(BASE, "session_start.py")
+CONTEXT_GUARD = os.path.join(BASE, "context_guard.py")
 PLUGIN_SRC = os.path.join(BASE, "plugin")
 HOME = os.path.expanduser("~")
 
@@ -357,16 +358,25 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
         shutil.copytree(PLUGIN_DIR, backup)
         print("Backed up plugin:", backup)
     shutil.copytree(PLUGIN_SRC, PLUGIN_DIR, dirs_exist_ok=True)
-    # Bundle cm_helpers.py + session_start.py directly inside the plugin directory so
-    # Terminal Sandbox & Swarm subagents can invoke the CLI & hook from ~/.gemini/config/plugins/code-mode/.
+    # Bundle server.py + worker.py + cm_helpers.py + session_start.py + context_guard.py + memir/
+    # inside the plugin directory so Terminal Sandbox, Swarm subagents, and bundled hooks stay 100% synced.
+    plugin_server = os.path.join(PLUGIN_DIR, "server.py")
+    plugin_worker = os.path.join(PLUGIN_DIR, "worker.py")
     plugin_helpers = os.path.join(PLUGIN_DIR, "cm_helpers.py")
     plugin_hook_script = os.path.join(PLUGIN_DIR, "session_start.py")
+    plugin_guard_script = os.path.join(PLUGIN_DIR, "context_guard.py")
     memir_src = os.path.join(BASE, "memir")
     plugin_memir = os.path.join(PLUGIN_DIR, "memir")
+    if os.path.isfile(SERVER):
+        shutil.copy2(SERVER, plugin_server)
+    if os.path.isfile(WORKER):
+        shutil.copy2(WORKER, plugin_worker)
     if os.path.isfile(HELPERS):
         shutil.copy2(HELPERS, plugin_helpers)
     if os.path.isfile(SESSION_START):
         shutil.copy2(SESSION_START, plugin_hook_script)
+    if os.path.isfile(CONTEXT_GUARD):
+        shutil.copy2(CONTEXT_GUARD, plugin_guard_script)
     if os.path.isdir(memir_src):
         shutil.copytree(memir_src, plugin_memir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     # Use bare `python` when available on PATH so hooks.json works identically in CMD, PowerShell, and Git Bash.
@@ -378,6 +388,9 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
         py_cmd = "python"
     hook_target = plugin_hook_script if os.path.isfile(plugin_hook_script) else SESSION_START
     hook_cmd = '%s -u "%s"' % (py_cmd, hook_target.replace("\\", "/"))
+    guard_target = plugin_guard_script if os.path.isfile(plugin_guard_script) else CONTEXT_GUARD
+    guard_pre_inv_cmd = '%s -u "%s" --event PreInvocation' % (py_cmd, guard_target.replace("\\", "/"))
+    guard_pre_tool_cmd = '%s -u "%s" --event PreToolUse' % (py_cmd, guard_target.replace("\\", "/"))
     hooks_payload = {
         "code-mode-snapshot": {
             "SessionStart": [
@@ -387,7 +400,28 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
                     "timeout": 5,
                 }
             ]
-        }
+        },
+        "code-mode-context-guard": {
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": guard_pre_inv_cmd,
+                    "timeout": 5,
+                }
+            ],
+            "PreToolUse": [
+                {
+                    "matcher": "swarm",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": guard_pre_tool_cmd,
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ],
+        },
     }
     with open(os.path.join(PLUGIN_DIR, "hooks.json"), "w", encoding="utf-8", newline="\n") as fh:
         json.dump(hooks_payload, fh, ensure_ascii=False, indent=2)
@@ -418,6 +452,23 @@ def do_uninstall(no_plugin=False):
                 fh.write("\n")
             print("Removed 'code-mode' from:", path)
             removed_any = True
+
+    # Remove only code-mode keys from global hooks.json if present (preserve all other plugins' hooks)
+    global_hooks = os.path.join(HOME, ".gemini", "config", "hooks.json")
+    if os.path.isfile(global_hooks):
+        hdata = _read_json_safe(global_hooks)
+        if isinstance(hdata, dict):
+            removed_keys = [k for k in ("code-mode-snapshot", "code-mode-context-guard") if k in hdata]
+            if removed_keys:
+                backup = _unique_backup_path(global_hooks + ".bak-" + time.strftime("%Y%m%d-%H%M%S"))
+                shutil.copy2(global_hooks, backup)
+                for k in removed_keys:
+                    del hdata[k]
+                with open(global_hooks, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(hdata, fh, ensure_ascii=False, indent=2)
+                    fh.write("\n")
+                print("Removed %s from: %s" % (", ".join(removed_keys), global_hooks))
+                removed_any = True
 
     if not no_plugin and os.path.isdir(PLUGIN_DIR):
         os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -453,6 +504,7 @@ def do_doctor():
     check(os.path.exists(WORKER), "worker.py", WORKER)
     check(os.path.exists(HELPERS), "cm_helpers.py", HELPERS)
     check(os.path.exists(SESSION_START), "session_start.py", SESSION_START)
+    check(os.path.exists(CONTEXT_GUARD), "context_guard.py", CONTEXT_GUARD)
 
     mcp_installed = []
     for path in MCP_CANDIDATES:
@@ -506,8 +558,34 @@ def do_doctor():
     plugin_rules = os.path.join(PLUGIN_DIR, "rules", "AGENTS.md")
     plugin_hooks = os.path.join(PLUGIN_DIR, "hooks.json")
     plugin_cli = os.path.join(PLUGIN_DIR, "cm_helpers.py")
+    plugin_guard = os.path.join(PLUGIN_DIR, "context_guard.py")
+    plugin_srv = os.path.join(PLUGIN_DIR, "server.py")
     check(os.path.isfile(plugin_rules), "Antigravity plugin rules", plugin_rules)
-    check(os.path.isfile(plugin_hooks), "Antigravity SessionStart hooks.json", plugin_hooks)
+    hooks_data = _read_json_safe(plugin_hooks) if os.path.isfile(plugin_hooks) else None
+    hooks_registered = (
+        isinstance(hooks_data, dict)
+        and isinstance((hooks_data.get("code-mode-snapshot") or {}).get("SessionStart"), list)
+        and isinstance((hooks_data.get("code-mode-context-guard") or {}).get("PreInvocation"), list)
+        and isinstance((hooks_data.get("code-mode-context-guard") or {}).get("PreToolUse"), list)
+    )
+    check(
+        hooks_registered,
+        "Antigravity hooks.json (SessionStart + ContextGuard)",
+        plugin_hooks if hooks_registered else "run --write to register SessionStart/PreInvocation/PreToolUse hooks",
+    )
+    check(os.path.isfile(plugin_guard), "Bundled context_guard.py hook", plugin_guard)
+    srv_synced = False
+    if os.path.isfile(plugin_srv) and os.path.isfile(SERVER):
+        try:
+            with open(SERVER, "rb") as f1, open(plugin_srv, "rb") as f2:
+                srv_synced = f1.read() == f2.read()
+        except OSError:
+            srv_synced = False
+    check(
+        srv_synced,
+        "Bundled server.py synced with repo",
+        plugin_srv if srv_synced else "stale or missing — run --write to sync",
+    )
     cli_ok = False
     cli_detail = "missing — run --write to bundle sandbox CLI"
     if os.path.isfile(plugin_cli):
@@ -554,6 +632,27 @@ def do_doctor():
     except Exception as exc:
         hook_detail = str(exc)
     check(hook_ok, "Live SessionStart snapshot hook", hook_detail)
+
+    # Live ContextGuard hook smoke test (fail-open + zero-exec latency check)
+    guard_ok = False
+    guard_detail = ""
+    try:
+        t0 = time.perf_counter()
+        gp = subprocess.run(
+            [PYTHON, "-u", CONTEXT_GUARD, "--event", "PreInvocation"],
+            input=json.dumps({"hookEventName": "PreInvocation", "workspacePaths": [BASE]}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=5,
+        )
+        ms = (time.perf_counter() - t0) * 1000.0
+        gdata = json.loads(gp.stdout.strip() or "{}")
+        guard_ok = gp.returncode == 0 and isinstance(gdata, dict)
+        guard_detail = "%.0fms | mode=%s" % (ms, active_server_mode)
+    except Exception as exc:
+        guard_detail = str(exc)
+    check(guard_ok, "Live ContextGuard PreInvocation hook", guard_detail)
 
     # Live JSON-RPC smoke test against server.py
     live_ok = False

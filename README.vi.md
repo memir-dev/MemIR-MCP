@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/memir-dev/CodeModeAgy/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/CodeModeAgy/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#cài-đặt-nhanh)
-[![Version 1.3.1](https://img.shields.io/badge/version-1.3.1-2ea44f)](#3-mcp-tool--27-helper-nạp-sẵn)
+[![Version 1.3.2](https://img.shields.io/badge/version-1.3.2-2ea44f)](#3-mcp-tool--27-helper-nạp-sẵn)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#bảo-mật--biên-thực-thi)
 [![Privacy Policy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -19,7 +19,7 @@
   <img src="docs/demo.svg" width="960" alt="Cách CodeModeAgy & MemIR tỉa repo 306 file thành call-tree 1-hop và vá + test trong 1 lượt gọi" />
 </p>
 
-Một [MCP](https://modelcontextprotocol.io/) server cục bộ kết hợp **bản đồ RepoMap thuần ASCII chỉ đọc (`cm_read`)** với **phiên Python REPL sống (`py_exec`)** chỉ trong **3 tool schema phẳng (`2.7 KB` tổng)**. Thiết kế tối ưu cho **Google Antigravity**, và chạy mượt ngay lập tức với **Claude Code, Cursor, Codex cùng mọi MCP stdio host chuẩn**.
+Một [MCP](https://modelcontextprotocol.io/) server cục bộ kết hợp **bản đồ RepoMap thuần ASCII chỉ đọc (`cm_read`)** với **phiên Python REPL sống (`py_exec`)** chỉ trong **3 tool schema phẳng (`2.8 KB` tổng)**. Thiết kế tối ưu cho **Google Antigravity**, và chạy mượt ngay lập tức với **Claude Code, Cursor, Codex cùng mọi MCP stdio host chuẩn**.
 
 - **Chấm dứt đốt lượt gọi tuần tự:** Gom tìm kiếm lô, sửa nhiều file atomic và chạy bộ test `.venv` song song vào **1 lượt gọi duy nhất** (`-68%` work calls, `-31%` lượt LLM trong benchmark dựng dự án thực tế).
 - **Nắm trọn monorepo 300+ file không tràn context:** Lõi **MemIR** tích hợp sẵn nén monorepo `10.77 MB` xuống `8.6 KB` call-graph thuần ASCII (`141 ms` warm, giảm `-42.1%` token quota).
@@ -34,8 +34,8 @@ Một [MCP](https://modelcontextprotocol.io/) server cục bộ kết hợp **b�
 
 | Tầng | Thành phần | Bật mặc định? | Độ ổn định |
 |---|---|---|---|
-| **Lõi** | `cm_read` (search / outline / slices tới `24 KB` opt-in / diff / MemIR v2 `map`, `callers:`, `impact:`, `handoff:`) · `py_exec` + `py_reset` với 27 helper nạp sẵn (`apply_edits` tự gộp trùng path, `drop_vars`, ...) · chặn file bí mật · `--readonly` · `--workspace-root` | Có (stdio) | Ổn định — CI chạy trên Windows, Ubuntu, macOS |
-| **Tùy chọn** | `--sandbox` / `--guard` (**hàng rào** CPython trong tiến trình cho `py_exec`, không phải sandbox cấp OS) · `--http` (kết nối từ xa Streamable HTTP) · MemIR server/CLI độc lập (`memir/server.py`, `python -m memir`) · bộ cài plugin Antigravity & hook `SessionStart` | Không — phải truyền cờ hoặc chạy riêng | Ổn định, nhưng hãy đọc đánh đổi trong [SECURITY.md](SECURITY.md) |
+| **Lõi** | `cm_read` (dedup theo phiên + 2nd-hit auto-heal cho search / outline / slices tới `24 KB` opt-in / diff / MemIR v2 `map`, `callers:`, `impact:`, `handoff:`) · `py_exec` + `py_reset` với 27 helper nạp sẵn (`apply_edits` tự gộp trùng path, `.memir/checkpoint.ir`, `drop_vars`, ...) · chặn file bí mật · `--readonly` · `--workspace-root` | Có (stdio) | Ổn định — CI chạy trên Windows, Ubuntu, macOS |
+| **Tùy chọn** | `--sandbox` / `--guard` (**hàng rào** CPython trong tiến trình cho `py_exec`, không phải sandbox cấp OS) · `--http` (kết nối từ xa Streamable HTTP) · MemIR server/CLI độc lập (`memir/server.py`, `python -m memir`) · bộ cài plugin Antigravity, hook `SessionStart` & Context/Cache Guard (`context_guard.py`) | Không — phải truyền cờ hoặc chạy riêng | Ổn định, nhưng hãy đọc đánh đổi trong [SECURITY.md](SECURITY.md) |
 | **Thử nghiệm** | Bộ dịch chọn lọc của MemIR (`ir_write(op="compile")`, `python -m memir compile`; adapter `data_api`, `scene_ci`) | Không — chỉ được nạp khi bạn gọi `compile` | Có thể thay đổi hoặc bị gỡ; không nằm trong luật điều hướng agent |
 
 > Chỉ cần phần lõi? Chạy `server.py` (hoặc `server.py --readonly`) và bỏ qua phần còn lại.
@@ -163,11 +163,11 @@ python install_antigravity.py --uninstall         # Gỡ sạch (tự sao lưu c
 
 | Thành phần | Đường dẫn | Vai trò |
 |---|---|---|
-| **MCP Stdio Server** | [server.py](server.py) | JSON-RPC 2.0 đa luồng (`cm_read` + `py_exec`/`py_reset`; `--split` / `--readonly` / `--minimal`), pool 16 phiên LRU |
-| **Lõi MemIR v2.0** | [memir/](memir/) · [memir/server.py](memir/server.py) | RepoMap thuần ASCII (Luau/Go/Rust/TS/Python sâu), call-graph hiểu alias & `impact:` 2-hop, bản đồ section file lớn 3k–5k dòng, `.memir/index.json` tăng tốc cold-start, `pack_handoff` v2 (`@dirty`), MCP & CLI độc lập *(bộ dịch thử nghiệm nằm ở [memir/translators/](memir/translators/) và chỉ nạp khi cần)* |
+| **MCP Stdio Server** | [server.py](server.py) | JSON-RPC 2.0 đa luồng (`cm_read` có dedup theo phiên + 2nd-hit auto-heal & `py_exec`/`py_reset`; `--split` / `--readonly` / `--minimal`), pool 16 phiên LRU |
+| **Lõi MemIR v2.0** | [memir/](memir/) · [memir/server.py](memir/server.py) | RepoMap thuần ASCII (Luau/Go/Rust/TS/Python sâu), call-graph hiểu alias & `impact:` 2-hop, bản đồ section file lớn 3k–5k dòng, `.memir/index.json` tăng tốc cold-start, `.memir/checkpoint.ir`, `pack_handoff` v2 (`@dirty` + `@ckpt`), MCP & CLI độc lập *(bộ dịch thử nghiệm nằm ở [memir/translators/](memir/translators/) và chỉ nạp khi cần)* |
 | **Worker REPL Sống** | [worker.py](worker.py) | Python REPL riêng từng phiên, ngân sách chung `8,800 B` (`_last_out`/`_last_err`), tự hot-reload `.py` cục bộ + `cm_helpers.py`, bắt stack khi timeout |
-| **27 Helper + CLI** | [cm_helpers.py](cm_helpers.py) | Toàn bộ 27 helper nạp sẵn (gồm `drop_vars`, `find_symbol_impact`, `apply_edits` tự gộp trùng path) + CLI khép kín (`map`, `outline`, `search`, `slices`, `edits`, `checks`, `diff`) |
-| **Hook & Luật định tuyến** | [session_start.py](session_start.py) · [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) | Snapshot `SessionStart` `<= 1.5 KB` không khóa pipe + bộ luật điều hướng hybrid gọn (`~5.9 KB`) |
+| **27 Helper + CLI** | [cm_helpers.py](cm_helpers.py) | Toàn bộ 27 helper nạp sẵn (gồm `drop_vars`, `find_symbol_impact`, `apply_edits` tự gộp trùng path, tự dò `rg` & single-walk batch search, tự ghi `.memir/checkpoint.ir`) + CLI khép kín (`map`, `outline`, `search`, `slices`, `edits`, `checks`, `diff`) |
+| **Hook & Luật định tuyến** | [session_start.py](session_start.py) · [context_guard.py](context_guard.py) · [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) | Snapshot `SessionStart` `<= 1.5 KB` + Context/Cache Guard 0-token (`PreInvocation`/`PreToolUse`, khôi phục 1-shot hậu-`/compact`, cổng `swarm` chống spam) + bộ luật điều hướng gọn (`~5.8 KB`) |
 
 ---
 
@@ -175,7 +175,7 @@ python install_antigravity.py --uninstall         # Gỡ sạch (tự sao lưu c
 
 | Tác vụ | Tool nên dùng | Điểm nổi bật |
 |---|---|---|
-| **Bản đồ call-tree, `callers:<sym>`, `impact:<sym>`, `handoff:<task>`, `stale`/`lint`/`memory`** | **`cm_read(op="map")`** (`1,223 B`, chỉ đọc) | Bản đồ MemIR v2 thuần ASCII (`<= 8.8 KB`), truy vết tác động 2-hop (`impact:`), mục lục section file lớn (`>= 800L`), `0` ghi đĩa, `0` exec |
+| **Bản đồ call-tree, `callers:<sym>`, `impact:<sym>`, `handoff:<task>`, `stale`/`lint`/`memory`** | **`cm_read(op="map")`** (`1,236 B`, chỉ đọc) | Bản đồ MemIR v2 thuần ASCII (`<= 8.8 KB`), truy vết tác động 2-hop (`impact:`), mục lục section file lớn (`>= 800L`), dedup theo phiên + 2nd-hit auto-heal, `0` ghi đĩa, `0` exec |
 | **`>= 2` tìm kiếm, outline, cắt lát `file:fn`/dòng, hoặc `git diff` chia quota** | **`cm_read`** (`readOnlyHint: true`) | Phân bổ ngân sách water-filling + mở trần `max_chars=24000` cho file 3k–5k dòng, hỗ trợ cả `ranges`/`slices`, cắt nhanh `file.ext:fn`, hiện đủ 100% file trên mega-diff |
 | **`>= 2` hunk/file trong 1 lượt, hoặc sửa + `verify`** | **`py_exec`**: `apply_edits`, `undo_edits` (`1,140 B`) | Tự gộp nhiều entry trùng `path`, cú pháp `old`/`new` linh hoạt, atomic trên RAM hoặc `best_effort=True`, giữ CRLF/BOM, tự căn indent |
 | **`>= 2` lệnh build/lint/test hoặc chạy gói trong `.venv`** | **`py_exec`**: `run_checks`, `use_venv`, `venv_exec` | Chạy song song, tự kích hoạt `.venv` gần nhất, diệt sạch cây tiến trình khi timeout |

@@ -50,6 +50,9 @@ jobs:
       - name: Run server mode / --guard flag parsing suite
         run: python -u tests/test_modes.py
 
+      - name: Run Context & Cache Guard, cm_read dedup & auto-checkpoint suite
+        run: python -u tests/test_context_guard.py
+
       - name: Verify installer & doctor health check
         run: |
           python -u install_antigravity.py --write

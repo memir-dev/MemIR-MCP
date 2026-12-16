@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""CodeModeAgy MCP server v1.3.1 — zero-dependency split-privilege MCP, MemIR RepoMap & persistent Python REPL.
+"""CodeModeAgy MCP server v1.3.2 — zero-dependency split-privilege MCP, MemIR RepoMap & persistent Python REPL.
 
 Provides three tools for AI coding agents (Antigravity, Claude Code, Cursor, etc.):
   - cm_read  : static read-only (zero exec, Plan Mode safe) search/outline/slices/diff/map
@@ -36,7 +36,7 @@ SLICE_MAX_CHARS = 24000
 MAX_SESSIONS = 16
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 SERVER_NAME = "CodeModeAgy"
-SERVER_VERSION = "1.3.1"
+SERVER_VERSION = "1.3.2"
 DEFAULT_PROTOCOL = "2025-06-18"
 VALID_SERVER_MODES = ("split", "readonly", "minimal")
 
@@ -634,6 +634,7 @@ def stop_session_worker(session_name):
         w = WORKERS.pop(session_name, None)
     if w is not None:
         w.stop()
+    _invalidate_cm_read_dedup(session_name, clear_all=True)
 
 
 def stop_all_workers():
@@ -838,6 +839,8 @@ def do_py_exec(args, default_session=None):
         parts.append(result.get("error") or "(no output)")
     elif result.get("error"):
         parts.append(result["error"])
+    if result.get("mutated_files"):
+        _invalidate_cm_read_dedup(session, work_dir=cwd, mutated_files=result.get("mutated_files"))
     is_error = not result.get("ok")
     return text_result("\n".join(parts), is_error)
 
@@ -855,9 +858,11 @@ def do_py_reset(args, default_session=None):
                         to_stop.append(WORKERS.pop(k))
             for w in to_stop:
                 w.stop()
+            _invalidate_cm_read_dedup(default_session, clear_all=True)
             return text_result("HTTP session Python workers reset.")
         if not raw or raw == "default":
             stop_session_worker(default_session)
+            _invalidate_cm_read_dedup(default_session, clear_all=True)
             return text_result("Python session 'default' reset.")
         clean_sub, err = _normalize_session(raw)
         if err:
@@ -867,9 +872,11 @@ def do_py_reset(args, default_session=None):
         if err:
             return text_result(err, True)
         stop_session_worker(session)
+        _invalidate_cm_read_dedup(default_session, clear_all=True)
         return text_result("Python session '%s' reset." % raw)
     if raw == "*":
         stop_all_workers()
+        _invalidate_cm_read_dedup("*", clear_all=True)
         return text_result("All Python sessions reset.")
     session, err = _normalize_session(raw)
     if err:
@@ -878,10 +885,233 @@ def do_py_reset(args, default_session=None):
         worker = WORKERS.get(session)
     if worker is not None:
         worker.reset()
+    _invalidate_cm_read_dedup(session, clear_all=True)
     return text_result("Python session '%s' reset." % session)
 
 
-def do_cm_read(args):
+# ---------------------------------------------------------------------------
+# cm_read Session Deduplication + 2nd-Hit Auto-Heal (0 schema bytes added)
+# ---------------------------------------------------------------------------
+_CM_DEDUP_LOCK = threading.Lock()
+_CM_DEDUP_MAX_ENTRIES = 16
+_CM_DEDUP_MAX_SESSIONS = 64
+_CM_DEDUP_WINDOW_CALLS = 12
+_CM_DEDUP_MIN_BYTES = 1500
+_CM_DEDUP_OPS = ("map", "slices", "outline", "diff", "search")
+_CM_DEDUP_SESSIONS = collections.OrderedDict()  # session_key -> {"seq": int, "epoch": str, "lru": OrderedDict}
+
+
+def _read_compact_epoch():
+    """Read compact epoch token strictly respecting --workspace-root boundary."""
+    ep_env = (os.environ.get("CODEMODE_COMPACT_EPOCH_FILE") or "").strip()
+    if WORKSPACE_ROOT:
+        if not ep_env:
+            return ""
+        real_ep = cm_helpers._resolve_real_path_safe(os.path.abspath(ep_env))
+        if not cm_helpers._is_subpath(real_ep, WORKSPACE_ROOT):
+            return ""
+        target = real_ep
+    else:
+        target = os.path.abspath(ep_env) if ep_env else os.path.join(
+            os.path.expanduser("~"), ".gemini", "config", "plugins", "code-mode", ".compact_epoch"
+        )
+    try:
+        st = os.stat(target)
+        with open(target, "r", encoding="utf-8", errors="replace") as fh:
+            body = fh.read(64).strip()
+        return "%d:%s" % (st.st_mtime_ns, body)
+    except OSError:
+        return ""
+
+
+def _invalidate_cm_read_dedup(session_key, work_dir=None, mutated_files=None, clear_all=False):
+    norm_wd = os.path.normcase(os.path.realpath(os.path.abspath(work_dir))) if work_dir else ""
+    mut_set = {
+        os.path.normcase(os.path.realpath(os.path.abspath(p)))
+        for p in (mutated_files or [])
+        if isinstance(p, str) and p.strip()
+    }
+    with _CM_DEDUP_LOCK:
+        if clear_all and session_key == "*":
+            _CM_DEDUP_SESSIONS.clear()
+            return
+        targets = list(_CM_DEDUP_SESSIONS.keys()) if (mut_set or norm_wd) else [session_key or "default"]
+        for sk in targets:
+            bucket = _CM_DEDUP_SESSIONS.get(sk)
+            if not bucket:
+                continue
+            if clear_all and sk == (session_key or "default"):
+                bucket["lru"].clear()
+                continue
+            lru = bucket["lru"]
+            drop_keys = []
+            for k, entry in lru.items():
+                ewd = entry.get("work_dir") or ""
+                etargets = entry.get("target_paths") or set()
+                if (norm_wd and ewd == norm_wd) or (mut_set and (etargets & mut_set)):
+                    drop_keys.append(k)
+                elif mut_set and ewd and any(cm_helpers._is_subpath(mp, ewd) for mp in mut_set):
+                    drop_keys.append(k)
+            for dk in drop_keys:
+                lru.pop(dk, None)
+
+
+def _compute_cm_read_mtime_sig(op, work_dir, paths, raw_ranges):
+    """Build a lightweight stat signature + set of resolved target paths for dedup validation."""
+    probes = []
+    target_paths = set()
+    real_wd = os.path.realpath(os.path.abspath(work_dir))
+
+    def _add_probe(p_abs):
+        try:
+            rp = os.path.realpath(os.path.abspath(p_abs))
+            if WORKSPACE_ROOT and not cm_helpers._is_subpath(rp, WORKSPACE_ROOT):
+                return
+            target_paths.add(os.path.normcase(rp))
+            st = os.stat(rp)
+            probes.append("%s:%d:%d" % (os.path.normcase(rp), st.st_mtime_ns, st.st_size))
+        except OSError:
+            probes.append("%s:missing" % os.path.normcase(os.path.abspath(p_abs)))
+
+    if op in ("slices", "outline"):
+        items = list(raw_ranges or []) + list(paths or [])
+        for it in items[:32]:
+            s = str(it.get("path") if isinstance(it, dict) else it or "").strip()
+            parsed = cm_helpers._parse_slice_cli_arg(s)
+            ps = parsed["path"] if parsed else s
+            if not ps:
+                continue
+            cand = ps if os.path.isabs(ps) else os.path.join(real_wd, ps)
+            if os.path.isfile(cand):
+                _add_probe(cand)
+        if not probes:
+            for meta in (".memir/index.json", ".memir/memory.ir", ".memir/checkpoint.ir"):
+                mp = os.path.join(real_wd, meta)
+                if os.path.isfile(mp):
+                    _add_probe(mp)
+    elif op == "map":
+        for p in (paths or [])[:24]:
+            ps = str(p or "").strip()
+            if ps:
+                cand = ps if os.path.isabs(ps) else os.path.join(real_wd, ps)
+                if os.path.exists(cand):
+                    _add_probe(cand)
+        # Note: omit .memir/checkpoint.ir mtime here so volatile `@ckpt ts=<utc>` rewrites
+        # don't defeat timestamp-normalized sha1 dedup when actual checkpoint content is unchanged.
+        for meta in (".memir/memory.ir", ".memir/cache.json", ".memir/index.json", ".git/index", ".git/HEAD"):
+            mp = os.path.join(real_wd, meta)
+            if os.path.isfile(mp):
+                _add_probe(mp)
+    elif op in ("diff", "search"):
+        for p in (paths or [])[:24]:
+            ps = str(p or "").strip()
+            if ps:
+                cand = ps if os.path.isabs(ps) else os.path.join(real_wd, ps)
+                if os.path.exists(cand):
+                    _add_probe(cand)
+        for meta in (".git/index", ".git/HEAD"):
+            mp = os.path.join(real_wd, meta)
+            if os.path.isfile(mp):
+                _add_probe(mp)
+
+    sig = hashlib.sha1("|".join(sorted(probes)).encode("utf-8", errors="replace")).hexdigest()[:16]
+    return sig, target_paths
+
+
+def _canonical_cm_read_key(work_dir, op, args, paths, raw_ranges, effective_cap):
+    norm_wd = os.path.normcase(os.path.realpath(os.path.abspath(work_dir)))
+    payload = {
+        "op": op,
+        "pattern": str(args.get("pattern") or "").strip(),
+        "patterns": [str(x) for x in (args.get("patterns") or [])] if isinstance(args.get("patterns"), list) else [],
+        "paths": [str(x).strip() for x in (paths or [])],
+        "ranges": [str(x).strip() if not isinstance(x, dict) else json.dumps(x, sort_keys=True) for x in (raw_ranges or [])],
+        "rev": str(args.get("rev") if "rev" in args else ("HEAD" if op == "diff" else "")),
+        "staged": bool(args.get("staged", False)),
+        "stat_only": bool(args.get("stat_only", False)),
+        "cap": int(effective_cap),
+    }
+    return (norm_wd, op, json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
+_CKPT_TS_LINE_RE = re.compile(r"(?m)^(@ckpt\s+)ts=\S+")
+
+
+def _normalize_text_for_dedup_hash(op, out_text):
+    """Strip volatile `@ckpt ts=<utc>` seconds in `map` / `handoff:` outputs before sha1 hashing."""
+    if op == "map" and "@ckpt ts=" in out_text:
+        return _CKPT_TS_LINE_RE.sub(r"\1ts=<TS>", out_text)
+    return out_text
+
+
+def _apply_cm_read_dedup(session_key, key, work_dir, op, out_text, mtime_sig, target_paths):
+    """Apply per-session LRU dedup with 2nd-Hit Auto-Heal for outputs >= 1,500 B."""
+    sk = session_key or "default"
+    epoch = _read_compact_epoch()
+    out_bytes = len(out_text.encode("utf-8", errors="replace"))
+    hash_src = _normalize_text_for_dedup_hash(op, out_text)
+    out_sha1 = hashlib.sha1(hash_src.encode("utf-8", errors="replace")).hexdigest()
+    out_lines = out_text.count("\n") + (1 if out_text else 0)
+    norm_wd = os.path.normcase(os.path.realpath(os.path.abspath(work_dir)))
+
+    with _CM_DEDUP_LOCK:
+        bucket = _CM_DEDUP_SESSIONS.get(sk)
+        if bucket is None:
+            bucket = {"seq": 0, "epoch": epoch, "lru": collections.OrderedDict()}
+            _CM_DEDUP_SESSIONS[sk] = bucket
+            while len(_CM_DEDUP_SESSIONS) > _CM_DEDUP_MAX_SESSIONS:
+                _CM_DEDUP_SESSIONS.popitem(last=False)
+        else:
+            _CM_DEDUP_SESSIONS.move_to_end(sk)
+            if bucket["epoch"] != epoch:
+                bucket["epoch"] = epoch
+                bucket["lru"].clear()
+
+        bucket["seq"] += 1
+        cur_seq = bucket["seq"]
+        lru = bucket["lru"]
+
+        if op not in _CM_DEDUP_OPS or out_bytes < _CM_DEDUP_MIN_BYTES:
+            return out_text
+
+        prev = lru.get(key)
+        if (
+            prev is not None
+            and prev["sha1"] == out_sha1
+            and prev["mtime_sig"] == mtime_sig
+            and (cur_seq - prev["call_seq"]) <= _CM_DEDUP_WINDOW_CALLS
+        ):
+            lru.move_to_end(key)
+            if not prev["stub_just_returned"]:
+                calls_ago = max(1, cur_seq - prev["call_seq"])
+                prev["stub_just_returned"] = True
+                return (
+                    "[cm_read unchanged | sha1=%s | %dL, %dB served %d call%s ago. "
+                    "Re-call identical cm_read once more to force full output if context was compacted.]"
+                    % (out_sha1[:8], out_lines, out_bytes, calls_ago, "" if calls_ago == 1 else "s")
+                )
+            # 2nd-Hit Auto-Heal: caller explicitly re-requested identical target -> return full content!
+            prev["stub_just_returned"] = False
+            prev["call_seq"] = cur_seq
+            return out_text
+
+        lru[key] = {
+            "sha1": out_sha1,
+            "mtime_sig": mtime_sig,
+            "call_seq": cur_seq,
+            "stub_just_returned": False,
+            "lines": out_lines,
+            "bytes": out_bytes,
+            "work_dir": norm_wd,
+            "target_paths": set(target_paths),
+        }
+        lru.move_to_end(key)
+        while len(lru) > _CM_DEDUP_MAX_ENTRIES:
+            lru.popitem(last=False)
+        return out_text
+
+
+def do_cm_read(args, default_session=None):
     """Static, zero-exec, thread-safe read-only handler (search, outline, slices, diff, map)."""
     op = str(args.get("op") or "").strip().lower()
     if op not in ("search", "outline", "slices", "diff", "map"):
@@ -930,6 +1160,9 @@ def do_cm_read(args):
             txt = txt + "\n[hint: cwd was omitted (defaulted to '%s'); pass cwd='<workspace_path>' explicitly]" % work_dir
         if len(txt.encode("utf-8", "replace")) > effective_cap:
             txt = cm_helpers.slice_utf8_bytes(txt, effective_cap)
+        dedup_key = _canonical_cm_read_key(work_dir, op, args, paths, raw_ranges, effective_cap)
+        mtime_sig, target_paths = _compute_cm_read_mtime_sig(op, work_dir, paths, raw_ranges)
+        txt = _apply_cm_read_dedup(default_session or "default", dedup_key, work_dir, op, txt, mtime_sig, target_paths)
         return text_result(txt, False)
 
     try:
@@ -1202,7 +1435,7 @@ def handle_call(name, args, default_session=None):
     if name == "cm_read":
         if SERVER_MODE == "minimal":
             return text_result("Tool 'cm_read' is disabled in --minimal mode.", True)
-        return do_cm_read(args)
+        return do_cm_read(args, default_session=default_session)
     if name == "py_exec":
         if SERVER_MODE == "readonly":
             return text_result("Tool 'py_exec' is disabled in --readonly mode (use cm_read).", True)
@@ -1236,7 +1469,7 @@ def handle_request(req, default_session=None):
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
-                    "CodeModeAgy v1.3.1 (%s%s mode): use cm_read (static read-only, zero exec) for map/search/outline/slices/diff "
+                    "CodeModeAgy v1.3.2 (%s%s mode): use cm_read (static read-only, zero exec) for map/search/outline/slices/diff "
                     "and Plan Mode; use py_exec for multi-file apply_edits + verify, .venv run_checks, and stateful RAM analysis "
                     "(keep 1-2 small <=800-line reads on built-in read_file). Output enforces a shared 8800B inline cap."
                     % (SERVER_MODE, "+sandbox" if SANDBOX_MODE else "")

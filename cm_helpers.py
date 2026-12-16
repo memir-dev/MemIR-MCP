@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Zero-dependency helper library for CodeModeAgy v1.3.1.
+"""Zero-dependency helper library for CodeModeAgy v1.3.2.
 
 Preloaded into persistent `py_exec` sessions by `worker.py` (and runnable via CLI):
   - Search & navigation : find_files, grep, fuzzy_files, git, batch_search, tree (.gitignore-aware)
@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 
@@ -585,17 +586,209 @@ def _expand_glob_patterns(pattern):
     return out or ["*"]
 
 
-def _matches_any_glob(name, rel_root, out_path, patterns):
+def _compile_glob_regexes(patterns, ignore_case=False):
+    flags = re.IGNORECASE if ignore_case else 0
+    compiled = []
     for pat in patterns:
         if pat == "*":
+            compiled.append(None)
+            continue
+        p_norm = str(pat).replace("\\", "/")
+        cands = [p_norm]
+        if p_norm.startswith("**/"):
+            cands.append(p_norm[3:])
+        for c in cands:
+            try:
+                compiled.append(re.compile(fnmatch.translate(c), flags))
+            except re.error:
+                pass
+    return compiled
+
+
+def _matches_any_glob(name, rel_root, out_path, patterns, ignore_case=False, _compiled=None):
+    if _compiled is None:
+        _compiled = _compile_glob_regexes(patterns, ignore_case=ignore_case)
+    rel_norm = rel_root.replace("\\", "/")
+    out_norm = out_path.replace("\\", "/")
+    for rx in _compiled:
+        if rx is None:
             return True
-        if (
-            fnmatch.fnmatch(name, pat)
-            or fnmatch.fnmatch(rel_root, pat)
-            or fnmatch.fnmatch(out_path, pat)
-        ):
+        if rx.match(name) or rx.match(rel_norm) or rx.match(out_norm):
             return True
     return False
+
+
+def _is_file_glob_pattern(pat):
+    """Detect common file-glob syntax (or invalid regex) in `files:<pat>` queries."""
+    s = str(pat or "").strip()
+    if not s:
+        return False
+    if s.startswith(("*", "?")) or "**/" in s or "*." in s:
+        return True
+    try:
+        re.compile(s)
+    except re.error:
+        return True
+    return False
+
+
+DEFAULT_GREP_MAX_FILE_BYTES = 512 * 1024
+
+_SEARCH_SKIP_EXTS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".mp3",
+    ".wav",
+    ".ogg",
+    ".ttf",
+    ".woff",
+    ".woff2",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".7z",
+    ".pdf",
+    ".sqlite",
+    ".db",
+    ".pyc",
+    ".wasm",
+    ".map",
+    ".pak",
+    ".bin",
+    ".bcmap",
+}
+
+_SEARCH_SKIP_SUFFIXES = (".min.js", ".min.css")
+
+_RG_BINARY_EXCLUDES = tuple(
+    ["!*" + ext for ext in sorted(_SEARCH_SKIP_EXTS)]
+    + ["!*" + sfx for sfx in _SEARCH_SKIP_SUFFIXES]
+)
+
+_RG_BIN_CACHE = {"resolved": False, "path": None}
+
+
+def _is_search_skipped_file(name, user_globs=None):
+    """Skip binary/media/font/archive/DB/minified/source-map files before stat/open unless explicitly requested."""
+    low = str(name or "").lower()
+    if not low:
+        return False
+    _, ext = os.path.splitext(low)
+    is_skip = (ext in _SEARCH_SKIP_EXTS) or low.endswith(_SEARCH_SKIP_SUFFIXES)
+    if not is_skip:
+        return False
+    if user_globs:
+        for g in user_globs:
+            gl = str(g or "").lower()
+            if ext and ext in gl:
+                return False
+            for sfx in _SEARCH_SKIP_SUFFIXES:
+                if sfx in gl:
+                    return False
+    return True
+
+
+def _find_rg_bin():
+    """Find `rg` on PATH or common Windows/POSIX IDE/package-manager locations (cached once per process)."""
+    if subprocess is None or os.environ.get("CODEMODE_DISABLE_RG") == "1":
+        return None
+    if _RG_BIN_CACHE["resolved"]:
+        return _RG_BIN_CACHE["path"]
+
+    found = shutil.which("rg") if shutil is not None else None
+    if not found:
+        home = os.path.expanduser("~")
+        cands = []
+        if os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+            prog_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+            cands.extend(
+                [
+                    os.path.join(home, ".cargo", "bin", "rg.exe"),
+                    os.path.join(home, "scoop", "shims", "rg.exe"),
+                    os.path.join(local_app, "Microsoft", "WinGet", "Links", "rg.exe"),
+                ]
+            )
+            rel_rg_tails = (
+                os.path.join("resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+                os.path.join("resources", "app", "node_modules.asar.unpacked", "@vscode", "ripgrep-universal", "bin", "win32-x64", "rg.exe"),
+                os.path.join("resources", "app", "extensions", "copilot", "node_modules", "@github", "copilot", "sdk", "ripgrep", "bin", "win32-x64", "rg.exe"),
+            )
+            ide_roots = []
+            for base in (os.path.join(local_app, "Programs"), prog_files):
+                for ide in ("Antigravity IDE", "Antigravity", "Microsoft VS Code", "cursor", "Windsurf", "Kiro"):
+                    ide_roots.append(os.path.join(base, ide))
+            for ide_dir in ide_roots:
+                if not os.path.isdir(ide_dir):
+                    continue
+                for tail in rel_rg_tails:
+                    cands.append(os.path.join(ide_dir, tail))
+                # VS Code newer installs place resources under a commit-hash subdirectory (1 level only)
+                try:
+                    checked = 0
+                    with os.scandir(ide_dir) as it:
+                        for ent in it:
+                            if ent.is_dir(follow_symlinks=False) and 7 <= len(ent.name) <= 16:
+                                if all(ch in "0123456789abcdefABCDEF" for ch in ent.name):
+                                    for tail in rel_rg_tails:
+                                        cands.append(os.path.join(ent.path, tail))
+                                    checked += 1
+                                    if checked >= 4:
+                                        break
+                except OSError:
+                    pass
+        else:
+            cands.extend(
+                [
+                    os.path.join(home, ".cargo", "bin", "rg"),
+                    "/opt/homebrew/bin/rg",
+                    "/usr/local/bin/rg",
+                    "/usr/bin/rg",
+                    "/Applications/Antigravity.app/Contents/Resources/app/node_modules/@vscode/ripgrep/bin/rg",
+                    "/Applications/Visual Studio Code.app/Contents/Resources/app/node_modules/@vscode/ripgrep/bin/rg",
+                    "/Applications/Cursor.app/Contents/Resources/app/node_modules/@vscode/ripgrep/bin/rg",
+                    "/usr/share/code/resources/app/node_modules/@vscode/ripgrep/bin/rg",
+                ]
+            )
+        for cand in cands:
+            try:
+                if os.path.isfile(cand):
+                    found = cand
+                    break
+            except OSError:
+                continue
+
+    _RG_BIN_CACHE["resolved"] = True
+    _RG_BIN_CACHE["path"] = found
+    return found
+
+
+def _walk_candidate_files(root_abs, cwd_abs, respect_gitignore=True):
+    """Single-walk candidate file collector respecting .gitignore and SKIP_DIRS (0 extra stat storms)."""
+    out = []
+    git_rels = _git_list_files(root_abs) if respect_gitignore else None
+    if git_rels is not None:
+        for rel_root in git_rels:
+            name = rel_root.rsplit("/", 1)[-1]
+            full = os.path.join(root_abs, rel_root.replace("/", os.sep))
+            out_path = _format_output_path(full, cwd_abs)
+            out.append((name, rel_root, out_path, full))
+        return out
+    for dirpath, dirnames, filenames in os.walk(root_abs):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel_root = os.path.relpath(full, root_abs).replace("\\", "/")
+            out_path = _format_output_path(full, cwd_abs)
+            out.append((name, rel_root, out_path, full))
+    return out
 
 
 def _has_git_repo(root_abs):
@@ -653,7 +846,109 @@ def _git_list_files(root_abs):
         return None
 
 
-def find_files(pattern="*", root=".", limit=200, sort_by=None, respect_gitignore=True, display_root=None):
+_CODE_PRIORITY_EXTS = {
+    ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".luau", ".lua", ".go", ".rs", ".java", ".kt", ".cs", ".cpp", ".cc", ".c", ".h", ".hpp",
+    ".rb", ".php", ".swift", ".scala", ".dart", ".vue", ".svelte", ".astro",
+    ".html", ".css", ".scss", ".less", ".sql", ".prisma", ".graphql",
+    ".json", ".yaml", ".yml", ".toml", ".md", ".sh", ".ps1", ".bat",
+}
+
+
+def _find_files_with_rg(patterns, root_abs, cwd_abs, limit, sort_by, respect_gitignore, ignore_case):
+    """Fast `rg --files` backend for `find_files` (respects .gitignore, skips SKIP_DIRS & secrets)."""
+    if sort_by == "mtime" or _should_skip_sensitive(root_abs):
+        return None
+    rg_bin = _find_rg_bin()
+    if not rg_bin:
+        return None
+    cmd = [rg_bin, "-j", "4", "--files", "--hidden", "--color=never"]
+    if not respect_gitignore:
+        cmd.append("--no-ignore")
+    glob_flag = "--iglob" if ignore_case else "-g"
+    for pat in patterns:
+        if pat and pat != "*":
+            cmd.extend([glob_flag, pat])
+            if pat.startswith("**/"):
+                cmd.extend([glob_flag, pat[3:]])
+    for sd in sorted(SKIP_DIRS):
+        cmd.extend(["-g", "!" + sd + "/**"])
+    if not _secrets_allowed():
+        for sg in _RG_SECRET_EXCLUDES:
+            cmd.extend(["--iglob", sg])
+    cmd.append(root_abs)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:
+        return None
+    hits = SearchList()
+    timed_out = [False]
+
+    def _killer():
+        timed_out[0] = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    import threading as _th
+    timer = _th.Timer(10.0, _killer)
+    timer.daemon = True
+    timer.start()
+    try:
+        assert proc.stdout is not None
+        for raw_ln in proc.stdout:
+            line = raw_ln.rstrip("\r\n")
+            if not line:
+                continue
+            abs_p = os.path.abspath(line)
+            if _should_skip_sensitive(abs_p):
+                continue
+            if limit and len(hits) >= limit:
+                hits.truncated = True
+                sys.stderr.write(
+                    "[code-mode] find_files truncated at limit=%d (pass limit=0 or higher for all)\n"
+                    % limit
+                )
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                break
+            hits.append(_format_output_path(abs_p, cwd_abs))
+    finally:
+        timer.cancel()
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+    if timed_out[0]:
+        return None
+    # If rg terminated early due to limit, returncode is non-zero; otherwise verify rc in (0, 1)
+    if not hits.truncated and proc.returncode not in (0, 1):
+        return None
+    hits.sort()
+    return hits
+
+
+def find_files(pattern="*", root=".", limit=200, sort_by=None, respect_gitignore=True, display_root=None, ignore_case=False):
     """Find files matching glob pattern under root, returning compact workspace-relative paths.
 
     Automatically respects `.gitignore` inside Git repositories (pass `respect_gitignore=False`
@@ -663,6 +958,11 @@ def find_files(pattern="*", root=".", limit=200, sort_by=None, respect_gitignore
     patterns = _expand_glob_patterns(pattern)
     root_abs = os.path.abspath(root)
     cwd_abs = _pick_display_base(root_abs, display_root=display_root)
+    if os.path.isdir(root_abs):
+        rg_files = _find_files_with_rg(patterns, root_abs, cwd_abs, limit, sort_by, respect_gitignore, bool(ignore_case))
+        if rg_files is not None:
+            return rg_files
+    compiled = _compile_glob_regexes(patterns, ignore_case=bool(ignore_case))
     collected = []
     truncated = False
     collect_cap = 0 if sort_by == "mtime" else limit
@@ -673,7 +973,7 @@ def find_files(pattern="*", root=".", limit=200, sort_by=None, respect_gitignore
             name = rel_root.rsplit("/", 1)[-1]
             full = os.path.join(root_abs, rel_root.replace("/", os.sep))
             out_path = _format_output_path(full, cwd_abs)
-            if _matches_any_glob(name, rel_root, out_path, patterns):
+            if _matches_any_glob(name, rel_root, out_path, patterns, ignore_case=bool(ignore_case), _compiled=compiled):
                 if _should_skip_sensitive(full):
                     continue
                 if not os.path.isfile(full):
@@ -692,7 +992,7 @@ def find_files(pattern="*", root=".", limit=200, sort_by=None, respect_gitignore
                 full = os.path.join(dirpath, name)
                 rel_root = os.path.relpath(full, root_abs).replace("\\", "/")
                 out_path = _format_output_path(full, cwd_abs)
-                if _matches_any_glob(name, rel_root, out_path, patterns):
+                if _matches_any_glob(name, rel_root, out_path, patterns, ignore_case=bool(ignore_case), _compiled=compiled):
                     if _should_skip_sensitive(full):
                         continue
                     if collect_cap and len(collected) >= collect_cap:
@@ -811,15 +1111,15 @@ def _grep_with_rg(
     context,
     fixed_strings,
     respect_gitignore=True,
+    max_file_bytes=DEFAULT_GREP_MAX_FILE_BYTES,
 ):
     if _should_skip_sensitive(root_abs):
         return SearchList()
-    if subprocess is None:
-        return None
-    rg_bin = shutil.which("rg")
+    rg_bin = _find_rg_bin()
     if not rg_bin:
         return None
-    cmd = [rg_bin, "--no-heading", "--color=never", "--hidden"]
+    max_kb = max(1, int(max_file_bytes or DEFAULT_GREP_MAX_FILE_BYTES) // 1024)
+    cmd = [rg_bin, "-j", "4", "--no-heading", "--color=never", "--hidden", "--max-filesize", "%dK" % max_kb]
     if not respect_gitignore:
         cmd.append("--no-ignore")
     if ignore_case:
@@ -836,69 +1136,120 @@ def _grep_with_rg(
         cmd.append("-n")
         if context and context > 0:
             cmd.extend(["-C", str(min(int(context), 10))])
+    user_globs_low = [str(g or "").lower() for g in globs if g and g != "*"]
     for g in globs:
         if g and g != "*":
             cmd.extend(["-g", g])
     for sd in sorted(SKIP_DIRS):
         cmd.extend(["-g", "!" + sd + "/**"])
+    for bg in _RG_BINARY_EXCLUDES:
+        ext_part = bg[2:].lower()  # e.g. ".png" or ".min.js"
+        if any(ext_part in ug for ug in user_globs_low):
+            continue
+        cmd.extend(["--iglob", bg])
     if not _secrets_allowed():
         for sg in _RG_SECRET_EXCLUDES:
             cmd.extend(["--iglob", sg])
     cmd.extend(["--", pattern, root_abs])
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=20,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode not in (0, 1):
+    except OSError:
         return None
 
     hits = SearchList()
-    for line in proc.stdout.splitlines():
-        if not line:
-            continue
-        if output_mode == "files_with_matches":
-            abs_p = os.path.abspath(line)
-            if _should_skip_sensitive(abs_p):
+    timed_out = [False]
+
+    def _killer():
+        timed_out[0] = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    import threading as _th
+    timer = _th.Timer(20.0, _killer)
+    timer.daemon = True
+    timer.start()
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\r\n")
+            if not line:
                 continue
-            item = _format_output_path(abs_p, cwd_abs)
-        elif output_mode == "count":
-            idx = line.rfind(":")
-            if idx == -1:
-                continue
-            fpath, cnt_s = line[:idx], line[idx + 1 :]
+            if output_mode == "files_with_matches":
+                abs_p = os.path.abspath(line)
+                if _should_skip_sensitive(abs_p):
+                    continue
+                item = _format_output_path(abs_p, cwd_abs)
+            elif output_mode == "count":
+                idx = line.rfind(":")
+                if idx == -1:
+                    continue
+                fpath, cnt_s = line[:idx], line[idx + 1 :]
+                try:
+                    cnt = int(cnt_s)
+                except ValueError:
+                    continue
+                abs_p = os.path.abspath(fpath)
+                if _should_skip_sensitive(abs_p):
+                    continue
+                item = (_format_output_path(abs_p, cwd_abs), cnt)
+            else:
+                # Windows drive letter safe split: C:\foo\bar.py:12:text or C:\foo\bar.py-12-text
+                m = re.match(r"^((?:[A-Za-z]:)?[^:\r\n]+?)([:\-])(\d+)\2(.*)$", line)
+                if not m:
+                    continue
+                fpath, _sep, lno, body = m.groups()
+                abs_p = os.path.abspath(fpath)
+                if _should_skip_sensitive(abs_p):
+                    continue
+                item = (_format_output_path(abs_p, cwd_abs), int(lno), body.strip()[:220])
+            if limit and len(hits) >= limit:
+                hits.truncated = True
+                sys.stderr.write(
+                    "[code-mode] grep truncated at limit=%d (pass limit=0 or higher for all)\n" % limit
+                )
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                break
+            hits.append(item)
+    finally:
+        timer.cancel()
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.5)
+        except Exception:
             try:
-                cnt = int(cnt_s)
-            except ValueError:
-                continue
-            abs_p = os.path.abspath(fpath)
-            if _should_skip_sensitive(abs_p):
-                continue
-            item = (_format_output_path(abs_p, cwd_abs), cnt)
-        else:
-            # Windows drive letter safe split: C:\foo\bar.py:12:text or C:\foo\bar.py-12-text
-            m = re.match(r"^((?:[A-Za-z]:)?[^:\r\n]+?)([:\-])(\d+)\2(.*)$", line)
-            if not m:
-                continue
-            fpath, _sep, lno, body = m.groups()
-            abs_p = os.path.abspath(fpath)
-            if _should_skip_sensitive(abs_p):
-                continue
-            item = (_format_output_path(abs_p, cwd_abs), int(lno), body.strip()[:220])
-        if limit and len(hits) >= limit:
-            hits.truncated = True
-            sys.stderr.write(
-                "[code-mode] grep truncated at limit=%d (pass limit=0 or higher for all)\n" % limit
-            )
-            break
-        hits.append(item)
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+    if timed_out[0]:
+        return None
+    if not hits.truncated and proc.returncode not in (0, 1):
+        return None
+    # Deterministic path/line ordering in Python keeps full `-j 4` multi-threaded speed
+    # (unlike `rg --sort path` which forces single-threaded `-j 1`) and stabilizes cm_read dedup sha1.
+    if output_mode == "files_with_matches":
+        hits.sort()
+    elif output_mode == "count":
+        hits.sort(key=lambda it: it[0])
+    else:
+        hits.sort(key=lambda it: (it[0], it[1]))
     return hits
 
 
@@ -908,7 +1259,7 @@ def grep(
     glob="*",
     ignore_case=True,
     limit=100,
-    max_file_bytes=2 * 1024 * 1024,
+    max_file_bytes=DEFAULT_GREP_MAX_FILE_BYTES,
     output_mode="content",
     file_type=None,
     multiline=False,
@@ -999,6 +1350,7 @@ def grep(
             context,
             fixed_strings,
             respect_gitignore=respect_gitignore,
+            max_file_bytes=max_file_bytes,
         )
         if rg_res is not None:
             return rg_res
@@ -1013,22 +1365,21 @@ def grep(
     if os.path.isfile(root_abs):
         if _should_skip_sensitive(root_abs):
             return hits
-        candidate_files = [_format_output_path(root_abs, cwd_abs)]
+        cand_tuples = [(os.path.basename(root_abs), os.path.basename(root_abs), _format_output_path(root_abs, cwd_abs), root_abs)]
     else:
-        primary_globs = user_globs or ft_globs or ["*"]
-        combined_glob = "|".join(primary_globs)
-        candidate_files = find_files(
-            combined_glob,
-            root_abs,
-            limit=0,
-            respect_gitignore=respect_gitignore,
-            display_root=cwd_abs,
-        )
-        if user_globs and ft_globs:
-            candidate_files = [
-                p for p in candidate_files
-                if _matches_any_glob(os.path.basename(p), p, p, ft_globs)
-            ]
+        user_rx = _compile_glob_regexes(user_globs, ignore_case=False) if user_globs else None
+        ft_rx = _compile_glob_regexes(ft_globs, ignore_case=False) if ft_globs else None
+        cand_tuples = []
+        for name, rel_root, out_path, full in _walk_candidate_files(root_abs, cwd_abs, respect_gitignore=respect_gitignore):
+            if _is_search_skipped_file(name, user_globs=user_globs):
+                continue
+            if user_rx is not None and not _matches_any_glob(name, rel_root, out_path, user_globs, _compiled=user_rx):
+                continue
+            if ft_rx is not None and not _matches_any_glob(name, rel_root, out_path, ft_globs, _compiled=ft_rx):
+                continue
+            if _should_skip_sensitive(full):
+                continue
+            cand_tuples.append((name, rel_root, out_path, full))
 
     def _try_append(item, warn=False):
         if limit and len(hits) >= limit:
@@ -1043,15 +1394,16 @@ def grep(
         return True
 
     ctx = max(0, min(int(context or 0), 10))
-    for out_path in candidate_files:
-        full = out_path if os.path.isabs(out_path) else os.path.join(cwd_abs, out_path)
+    for _name, _rel_root, out_path, full in cand_tuples:
         try:
-            if os.path.getsize(full) > max_file_bytes:
+            st = os.stat(full)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
                 continue
             with open(full, "rb") as fh:
-                raw = fh.read()
-            if b"\x00" in raw[:4096]:
-                continue
+                head = fh.read(4096)
+                if b"\x00" in head:
+                    continue
+                raw = head + fh.read() if len(head) == 4096 else head
             text = raw.decode("utf-8", errors="replace")
         except OSError:
             continue
@@ -1913,6 +2265,12 @@ def _run_single_search_query(spec, default_cwd):
 
     label = "%s:%s" % (qtype, str(pattern)[:60])
     try:
+        if qtype == "regex" and spec.get("output_mode") == "files_with_matches" and _is_file_glob_pattern(pattern):
+            qtype = "glob"
+            spec = dict(spec)
+            spec["ignore_case"] = True
+            label = "glob:%s" % str(pattern)[:60]
+
         if qtype in ("text", "regex"):
             res = grep(
                 str(pattern),
@@ -1921,6 +2279,7 @@ def _run_single_search_query(spec, default_cwd):
                 glob=spec.get("glob", "*"),
                 ignore_case=bool(spec.get("ignore_case", True)),
                 limit=limit,
+                max_file_bytes=int(spec.get("max_file_bytes") or DEFAULT_GREP_MAX_FILE_BYTES),
                 output_mode=spec.get("output_mode", "content"),
                 file_type=spec.get("file_type"),
                 multiline=bool(spec.get("multiline", False)),
@@ -1944,12 +2303,13 @@ def _run_single_search_query(spec, default_cwd):
 
         if qtype == "glob":
             q_paths = spec.get("paths")
+            glob_ic = bool(spec.get("ignore_case", False))
             if isinstance(q_paths, (list, tuple)) and len(q_paths) > 1:
                 res = SearchList()
                 seen_g = set()
                 for sp in q_paths:
                     rem = max(1, limit - len(res)) if limit else 0
-                    part = find_files(str(pattern or "*"), root=sp, limit=rem, sort_by=spec.get("sort_by"), display_root=default_cwd)
+                    part = find_files(str(pattern or "*"), root=sp, limit=rem, sort_by=spec.get("sort_by"), display_root=default_cwd, ignore_case=glob_ic)
                     for item in part:
                         if item not in seen_g:
                             seen_g.add(item)
@@ -1961,7 +2321,7 @@ def _run_single_search_query(spec, default_cwd):
                             del res[limit:]
                         break
             else:
-                res = find_files(str(pattern or "*"), root=root, limit=limit, sort_by=spec.get("sort_by"), display_root=default_cwd)
+                res = find_files(str(pattern or "*"), root=root, limit=limit, sort_by=spec.get("sort_by"), display_root=default_cwd, ignore_case=glob_ic)
             if not res:
                 return (label, "(no matches)")
             body = "# [%d files]\n%s" % (len(res), "\n".join(res))
@@ -1997,20 +2357,264 @@ def _run_single_search_query(spec, default_cwd):
         return (label, "[error] %s" % exc)
 
 
+def _format_grep_batch_result(label, res, mode, limit):
+    if not res:
+        return (label, "(no matches)")
+    if mode == "files_with_matches":
+        body = "# [%d files]\n%s" % (len(res), "\n".join(res))
+    elif mode == "count":
+        total_hits = sum(c for _, c in res)
+        body = "# [%d files, %d matches]\n%s" % (len(res), total_hits, "\n".join("%s: %d" % (p, c) for p, c in res))
+    else:
+        body = "\n".join("%s:%d: %s" % (p, lno, txt) for p, lno, txt in res)
+    if getattr(res, "truncated", False):
+        body += "\n... (limit=%d reached)" % limit
+    return (label, body)
+
+
+def _run_python_single_walk_group(group_entries, root_abs, default_cwd, respect_gitignore):
+    """Execute a group of glob/text/regex queries over `root_abs` with 1 directory walk & <=1 read per file."""
+    out_map = {}
+    candidates = _walk_candidate_files(root_abs, default_cwd, respect_gitignore=respect_gitignore)
+
+    # 1. Resolve all glob queries in-memory from the single walked file list
+    grep_tasks = []
+    for idx, spec in group_entries:
+        qtype = str(spec.get("type") or "regex").strip().lower()
+        pattern = spec.get("pattern") if "pattern" in spec else spec.get("query", "")
+        default_lim = 200 if spec.get("output_mode") in ("files_with_matches", "count") or qtype == "glob" else 40
+        limit = int(spec.get("limit", default_lim))
+        if qtype == "regex" and spec.get("output_mode") == "files_with_matches" and _is_file_glob_pattern(pattern):
+            qtype = "glob"
+            spec = dict(spec)
+            spec["ignore_case"] = True
+
+        if qtype == "glob":
+            label = "glob:%s" % str(pattern)[:60]
+            pats = _expand_glob_patterns(str(pattern or "*"))
+            ic = bool(spec.get("ignore_case", False))
+            comp = _compile_glob_regexes(pats, ignore_case=ic)
+            sort_by = spec.get("sort_by")
+            collect_cap = 0 if sort_by == "mtime" else limit
+            matched = []
+            truncated = False
+            for name, rel_root, out_path, full in candidates:
+                if _matches_any_glob(name, rel_root, out_path, pats, ignore_case=ic, _compiled=comp):
+                    if _should_skip_sensitive(full) or not os.path.isfile(full):
+                        continue
+                    if collect_cap and len(matched) >= collect_cap:
+                        truncated = True
+                        break
+                    matched.append((out_path, full))
+            if sort_by == "mtime":
+                matched.sort(key=lambda it: os.path.getmtime(it[1]) if os.path.exists(it[1]) else 0.0, reverse=True)
+                if limit and len(matched) > limit:
+                    truncated = True
+                    matched = matched[:limit]
+            res_list = SearchList([p for p, _ in matched], truncated=truncated)
+            if not res_list:
+                out_map[idx] = (label, "(no matches)")
+            else:
+                body = "# [%d files]\n%s" % (len(res_list), "\n".join(res_list))
+                if truncated:
+                    body += "\n... (limit=%d reached)" % limit
+                out_map[idx] = (label, body)
+            continue
+
+        label = "%s:%s" % (qtype, str(pattern)[:60])
+        try:
+            fixed = qtype == "text"
+            ic = bool(spec.get("ignore_case", True))
+            ml = bool(spec.get("multiline", False))
+            flags = re.IGNORECASE if ic else 0
+            if ml:
+                flags |= re.MULTILINE | re.DOTALL
+            rx = re.compile(re.escape(str(pattern)) if fixed else str(pattern), flags)
+        except re.error as exc:
+            out_map[idx] = (label, "[error] %s" % exc)
+            continue
+        user_globs, ft_globs = _resolve_file_globs(spec.get("glob", "*"), spec.get("file_type"))
+        grep_tasks.append(
+            {
+                "idx": idx,
+                "label": label,
+                "rx": rx,
+                "mode": spec.get("output_mode", "content"),
+                "limit": limit,
+                "multiline": ml,
+                "max_bytes": int(spec.get("max_file_bytes") or DEFAULT_GREP_MAX_FILE_BYTES),
+                "user_globs": user_globs,
+                "user_rx": _compile_glob_regexes(user_globs, ignore_case=False) if user_globs else None,
+                "ft_globs": ft_globs,
+                "ft_rx": _compile_glob_regexes(ft_globs, ignore_case=False) if ft_globs else None,
+                "hits": SearchList(),
+                "done": False,
+            }
+        )
+
+    # 2. Single-pass file read across all text/regex queries in this batch
+    # Prioritize code/config extensions ahead of bulk data extensions (.inp/.out/.csv) so limit-capped
+    # searches finish fast without dropping any file when limit is not yet reached.
+    if grep_tasks:
+        ordered_cands = sorted(
+            candidates,
+            key=lambda item: 0 if os.path.splitext(item[0].lower())[1] in _CODE_PRIORITY_EXTS else 1,
+        )
+        for name, rel_root, out_path, full in ordered_cands:
+            active = []
+            for t in grep_tasks:
+                if t["done"]:
+                    continue
+                if _is_search_skipped_file(name, user_globs=t["user_globs"]):
+                    continue
+                if t["user_rx"] is not None and not _matches_any_glob(name, rel_root, out_path, t["user_globs"], _compiled=t["user_rx"]):
+                    continue
+                if t["ft_rx"] is not None and not _matches_any_glob(name, rel_root, out_path, t["ft_globs"], _compiled=t["ft_rx"]):
+                    continue
+                active.append(t)
+            if not active:
+                if all(t["done"] for t in grep_tasks):
+                    break
+                continue
+            if _should_skip_sensitive(full):
+                continue
+            try:
+                st = os.stat(full)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                max_needed = max(t["max_bytes"] for t in active)
+                if st.st_size > max_needed:
+                    continue
+                with open(full, "rb") as fh:
+                    head = fh.read(4096)
+                    if b"\x00" in head:
+                        continue
+                    raw = head + fh.read() if len(head) == 4096 else head
+                text = raw.decode("utf-8", errors="replace")
+            except OSError:
+                continue
+
+            lines = None
+            for t in active:
+                if st.st_size > t["max_bytes"]:
+                    continue
+                hits = t["hits"]
+                lim = t["limit"]
+                mode = t["mode"]
+                rx = t["rx"]
+                if t["multiline"]:
+                    matches = list(rx.finditer(text))
+                    if not matches:
+                        continue
+                    if mode == "files_with_matches":
+                        if lim and len(hits) >= lim:
+                            hits.truncated = True
+                            t["done"] = True
+                        else:
+                            hits.append(out_path)
+                    elif mode == "count":
+                        if lim and len(hits) >= lim:
+                            hits.truncated = True
+                            t["done"] = True
+                        else:
+                            hits.append((out_path, len(matches)))
+                    else:
+                        for m in matches:
+                            if lim and len(hits) >= lim:
+                                hits.truncated = True
+                                t["done"] = True
+                                break
+                            lno = text.count("\n", 0, m.start()) + 1
+                            snippet = m.group(0).replace("\r\n", "\n").splitlines()[0].strip()[:220]
+                            hits.append((out_path, lno, snippet))
+                    continue
+
+                if lines is None:
+                    lines = text.splitlines()
+                file_count = 0
+                for lno, line in enumerate(lines, 1):
+                    if rx.search(line):
+                        file_count += 1
+                        if mode == "files_with_matches":
+                            if lim and len(hits) >= lim:
+                                hits.truncated = True
+                                t["done"] = True
+                            else:
+                                hits.append(out_path)
+                            break
+                        elif mode == "content":
+                            if lim and len(hits) >= lim:
+                                hits.truncated = True
+                                t["done"] = True
+                                break
+                            hits.append((out_path, lno, line.strip()[:220]))
+                if mode == "count" and file_count > 0:
+                    if lim and len(hits) >= lim:
+                        hits.truncated = True
+                        t["done"] = True
+                    else:
+                        hits.append((out_path, file_count))
+
+        for t in grep_tasks:
+            out_map[t["idx"]] = _format_grep_batch_result(t["label"], t["hits"], t["mode"], t["limit"])
+
+    return out_map
+
+
 def batch_search(queries, cwd=None, concurrency=6, max_chars=8000):
-    """Run up to 20 mixed search queries (text/regex/glob/fuzzy/git) concurrently in 1 call."""
+    """Run up to 20 mixed search queries (text/regex/glob/fuzzy/git) concurrently in 1 call.
+
+    Uses `rg` when available; in pure-Python fallback, batches compatible queries into a single
+    directory walk and at most 1 read per text file.
+    """
     if not isinstance(queries, (list, tuple)) or not queries:
         raise ValueError("batch_search() expects a non-empty list of query dicts.")
     items = list(queries)[:20]
     default_cwd = os.path.abspath(cwd) if cwd else os.getcwd()
-    workers = max(1, min(int(concurrency or 6), len(items), 8))
-
     results = [None] * len(items)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(_run_single_search_query, q, default_cwd): i for i, q in enumerate(items)}
-        for fut in concurrent.futures.as_completed(futs):
-            idx = futs[fut]
-            results[idx] = fut.result()
+
+    has_rg = _find_rg_bin() is not None
+    single_walk_groups = {}  # (root_abs, respect_gitignore) -> [(idx, spec), ...]
+    parallel_items = []
+
+    for idx, spec in enumerate(items):
+        if not isinstance(spec, dict):
+            parallel_items.append((idx, spec))
+            continue
+        qtype = str(spec.get("type") or "regex").strip().lower()
+        pat = spec.get("pattern") if "pattern" in spec else spec.get("query", "")
+        root = spec.get("path") or spec.get("root") or default_cwd
+        if not os.path.isabs(root):
+            root = os.path.join(default_cwd, root)
+        root_abs = os.path.abspath(root)
+        respect_gi = bool(spec.get("respect_gitignore", True))
+        is_files_glob = qtype == "regex" and spec.get("output_mode") == "files_with_matches" and _is_file_glob_pattern(pat)
+        is_plain_glob = (not has_rg) and (qtype == "glob" or is_files_glob) and not spec.get("paths") and os.path.isdir(root_abs)
+        is_py_grep = (
+            (not has_rg)
+            and qtype in ("text", "regex")
+            and not is_files_glob
+            and not spec.get("paths")
+            and int(spec.get("context", 0)) == 0
+            and os.path.isdir(root_abs)
+        )
+        if is_plain_glob or is_py_grep:
+            single_walk_groups.setdefault((root_abs, respect_gi), []).append((idx, spec))
+        else:
+            parallel_items.append((idx, spec))
+
+    # Execute single-walk groups (1 walk per root; <=1 read per file in pure-Python fallback)
+    for (root_abs, respect_gi), grp in single_walk_groups.items():
+        grp_out = _run_python_single_walk_group(grp, root_abs, default_cwd, respect_gi)
+        for idx, val in grp_out.items():
+            results[idx] = val
+
+    if parallel_items:
+        workers = max(1, min(int(concurrency or 6), len(parallel_items), 8))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_run_single_search_query, spec, default_cwd): idx for idx, spec in parallel_items}
+            for fut in concurrent.futures.as_completed(futs):
+                results[futs[fut]] = fut.result()
 
     _STATE_REF["_search_last"] = results
     per_budget = max(300, (int(max_chars) - 200) // max(1, len(results)))
@@ -3091,6 +3695,7 @@ def apply_edits(
                         "abs_path": plan["abs_path"],
                         "real_target": plan["real_target"],
                         "rel_path": plan["rel_path"],
+                        "cwd_abs": cwd_abs,
                         "existed": bool(plan.get("existed", True)),
                         "orig_bytes": ob,
                         "orig_mode": plan.get("orig_mode"),
@@ -3156,6 +3761,15 @@ def apply_edits(
         "verify_ok": verify_ok,
         "dry_run": dry_run,
     }
+    if not dry_run and applied:
+        mut = list(_STATE_REF.get("_last_mutated_files") or [])
+        for p in applied:
+            mut.append(p["real_target"])
+        _STATE_REF["_last_mutated_files"] = mut
+        _update_memir_checkpoint(
+            cwd_abs,
+            edited_items=[(p["rel_path"], p["hunk_count"], p["created"]) for p in applied],
+        )
     return res
 
 
@@ -3206,6 +3820,21 @@ def undo_edits(steps=1):
         lines.append("  - %s" % item)
     for err in errors:
         lines.append("  - [error] %s" % err)
+    if restored:
+        mut = list(_STATE_REF.get("_last_mutated_files") or [])
+        undone_rels = []
+        undo_cwd = None
+        for rec in records:
+            if rec.get("cwd_abs"):
+                undo_cwd = rec["cwd_abs"]
+                break
+        for item in restored:
+            rel_part = item.split(" ", 1)[1] if " " in item else item
+            undone_rels.append((rel_part, 0, False))
+            base_for_rel = undo_cwd or os.getcwd()
+            mut.append(os.path.realpath(os.path.abspath(os.path.join(base_for_rel, rel_part))))
+        _STATE_REF["_last_mutated_files"] = mut
+        _update_memir_checkpoint(undo_cwd or os.getcwd(), edited_items=undone_rels)
     return EditResult("\n".join(lines), ok=(not errors), applied=restored, failed=errors)
 
 
@@ -3591,7 +4220,236 @@ def run_checks(commands, cwd=None, concurrency=4, timeout=60, total_timeout=150,
     summary = "\n".join(lines)
     if len(summary) > max_chars:
         summary = head_tail_fold(summary, max_chars, label="checks capped")
+    _update_memir_checkpoint(default_cwd, check_outcomes=outcomes)
     return CheckResult(summary, ok=(failed == 0), passed=passed, failed=failed, results=outcomes)
+
+
+_CHECKPOINT_MAX_BYTES = 1200
+_CHECKPOINT_SECRET_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|bearer\s+[A-Za-z0-9._-]{12,}|"
+    r"sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,})"
+)
+
+
+def _ckpt_ascii(text):
+    return "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in str(text or "")).strip()
+
+
+def _ckpt_sanitize_line(text, max_len=120):
+    s = _ckpt_ascii(text)
+    if not s:
+        return ""
+    if _CHECKPOINT_SECRET_RE.search(s):
+        return "[redacted]"
+    for tok in re.split(r"[\s,;()\[\]=:'\"`]+", s):
+        if tok and (_has_git_component(tok) or _is_sensitive_path(tok)):
+            return "[redacted-path]"
+    return s[:max_len]
+
+
+def _read_git_branch_fast(cwd_abs, ws_root=None):
+    if os.environ.get("CODEMODE_SANDBOX") == "1":
+        return ""
+    real_ws = os.path.realpath(os.path.abspath(ws_root)) if ws_root else ""
+    cur = os.path.realpath(os.path.abspath(cwd_abs))
+    for _ in range(5):
+        if real_ws and not _is_subpath(cur, real_ws):
+            break
+        dot_git = os.path.join(cur, ".git")
+        head_path = os.path.join(dot_git, "HEAD") if os.path.isdir(dot_git) else None
+        if os.path.isfile(dot_git):
+            try:
+                real_dg = os.path.realpath(dot_git)
+                if real_ws and not _is_subpath(real_dg, real_ws):
+                    return ""
+                with open(real_dg, "r", encoding="utf-8", errors="replace") as fh:
+                    raw = fh.read(512).strip()
+                if raw.startswith("gitdir:"):
+                    gdir = raw.split(":", 1)[1].strip()
+                    if not os.path.isabs(gdir):
+                        gdir = os.path.join(cur, gdir)
+                    head_path = os.path.join(gdir, "HEAD")
+            except OSError:
+                head_path = None
+        if head_path and os.path.isfile(head_path):
+            try:
+                real_head = os.path.realpath(head_path)
+                if real_ws and not _is_subpath(real_head, real_ws):
+                    return ""
+                with open(real_head, "r", encoding="utf-8", errors="replace") as fh:
+                    h = fh.read(256).strip()
+                if h.startswith("ref: refs/heads/"):
+                    return _ckpt_ascii(h[len("ref: refs/heads/"):])[:40]
+                return _ckpt_ascii(h[:10])
+            except OSError:
+                return ""
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    return ""
+
+
+def _update_memir_checkpoint(cwd_abs, edited_items=None, check_outcomes=None):
+    """Best-effort atomic updater for `.memir/checkpoint.ir` (<=1,200B, pure-ASCII, secret/git guarded, 0 writes in --readonly)."""
+    try:
+        if (os.environ.get("CODEMODE_MODE") or "").strip().lower() == "readonly" or os.environ.get("CODEMODE_READONLY") == "1":
+            return
+        if not cwd_abs or not os.path.isdir(cwd_abs):
+            return
+        real_cwd = os.path.realpath(os.path.abspath(cwd_abs))
+        home = os.path.realpath(os.path.expanduser("~"))
+        if os.path.normcase(real_cwd) == os.path.normcase(home):
+            return
+        if _has_git_component(real_cwd) or _is_sensitive_path(real_cwd):
+            return
+        ws_root = (os.environ.get("CODEMODE_WORKSPACE_ROOT") or os.environ.get("CODEMODE_SANDBOX_ROOT") or "").strip()
+        real_ws = os.path.realpath(os.path.abspath(ws_root)) if ws_root else ""
+        if real_ws:
+            if not _is_subpath(real_cwd, real_ws):
+                return
+        memir_dir = os.path.join(real_cwd, ".memir")
+        if os.path.islink(memir_dir):
+            return
+        ckpt_path = os.path.join(memir_dir, "checkpoint.ir")
+        if os.path.islink(ckpt_path):
+            return
+
+        # Load existing @edited / @verify / @err lines to merge cleanly
+        prev_edited = []
+        prev_verify = ""
+        prev_errs = []
+        if os.path.isfile(ckpt_path):
+            try:
+                real_ckpt = os.path.realpath(ckpt_path)
+                if not _is_subpath(real_ckpt, real_cwd):
+                    return
+                with open(real_ckpt, "r", encoding="utf-8", errors="replace") as fh:
+                    for ln in fh.read(4096).splitlines():
+                        s = ln.strip()
+                        if s.startswith("@edited "):
+                            prev_edited = [x.strip() for x in s[8:].split(",") if x.strip()]
+                        elif s.startswith("@verify "):
+                            san_v = _ckpt_sanitize_line(s[8:], max_len=140)
+                            if san_v and san_v not in ("[redacted]", "[redacted-path]"):
+                                prev_verify = "@verify " + san_v
+                        elif s.startswith("@err "):
+                            san_e = _ckpt_sanitize_line(s[5:], max_len=115)
+                            if san_e:
+                                prev_errs.append("@err " + san_e)
+            except OSError:
+                pass
+
+        # Update edited files list (rolling top-8, filtered through secret/.git guards)
+        edited_list = list(prev_edited)
+        if edited_items:
+            new_tags = []
+            seen_base = set()
+            for rel_p, hcount, created in edited_items:
+                clean_rel = str(rel_p or "").replace("\\", "/").lstrip("./")
+                if not clean_rel or clean_rel.startswith(".memir/") or clean_rel == ".memir":
+                    continue
+                if _has_git_component(clean_rel) or _is_sensitive_path(clean_rel):
+                    continue
+                safe_rel = _ckpt_ascii(clean_rel)
+                if not safe_rel:
+                    continue
+                tag = "%s(new)" % safe_rel if created else ("%s(%dh)" % (safe_rel, int(hcount)) if int(hcount or 0) > 0 else safe_rel)
+                if safe_rel.lower() not in seen_base:
+                    seen_base.add(safe_rel.lower())
+                    new_tags.append(tag)
+            if new_tags:
+                merged = list(new_tags)
+                for old_tag in edited_list:
+                    base_p = old_tag.split("(", 1)[0].strip()
+                    if base_p and base_p.lower() not in seen_base and not _has_git_component(base_p) and not _is_sensitive_path(base_p):
+                        seen_base.add(base_p.lower())
+                        merged.append(old_tag)
+                edited_list = merged[:8]
+
+        # Update verify status + up to 3 sanitized error lines
+        verify_line = prev_verify
+        err_lines = list(prev_errs[:3])
+        if check_outcomes:
+            last_r = check_outcomes[-1]
+            failed_rs = [r for r in check_outcomes if not r.get("ok")]
+            focus = failed_rs[0] if failed_rs else last_r
+            cmd_txt = _ckpt_sanitize_line(focus.get("name") or focus.get("cmd") or "check", max_len=70)
+            ec = int(focus.get("exit_code") if focus.get("exit_code") is not None else (0 if focus.get("ok") else 1))
+            status_s = "ok" if not failed_rs else "fail"
+            verify_line = "@verify %s exit=%d passed=%d/%d cmd=%s" % (
+                status_s,
+                ec,
+                len(check_outcomes) - len(failed_rs),
+                len(check_outcomes),
+                cmd_txt,
+            )
+            err_lines = []
+            if failed_rs:
+                raw_out = str(failed_rs[0].get("output") or "")
+                picked = []
+                for ln in raw_out.splitlines():
+                    sl = _ckpt_sanitize_line(ln, max_len=115)
+                    if not sl or sl.startswith("---"):
+                        continue
+                    if any(k in sl.lower() for k in ("error", "fail", "assert", "traceback", "exception")):
+                        picked.append("@err " + sl)
+                    if len(picked) >= 3:
+                        break
+                if not picked:
+                    for ln in raw_out.splitlines():
+                        sl = _ckpt_sanitize_line(ln, max_len=115)
+                        if sl:
+                            picked.append("@err " + sl)
+                        if len(picked) >= 3:
+                            break
+                err_lines = picked[:3]
+
+        # Active tasks in .memir/tasks/
+        tasks_line = ""
+        tasks_dir = os.path.join(memir_dir, "tasks")
+        if os.path.isdir(tasks_dir) and not os.path.islink(tasks_dir):
+            real_tasks = os.path.realpath(tasks_dir)
+            if _is_subpath(real_tasks, real_cwd):
+                tfiles = sorted(
+                    fn for fn in os.listdir(real_tasks)
+                    if fn.endswith(".md") and not _is_sensitive_path(fn)
+                )[:6]
+                if tfiles:
+                    tasks_line = "@tasks " + ", ".join(".memir/tasks/" + _ckpt_ascii(fn) for fn in tfiles)
+
+        if not edited_list and not verify_line and not tasks_line:
+            return
+
+        ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        branch = _read_git_branch_fast(real_cwd, ws_root=real_ws or None)
+        hdr = "@ckpt ts=%s%s" % (ts_utc, (" branch=" + branch) if branch else "")
+        out_lines = [hdr]
+        if edited_list:
+            out_lines.append("@edited " + ", ".join(edited_list[:8]))
+        if verify_line:
+            out_lines.append(verify_line)
+        out_lines.extend(err_lines[:3])
+        if tasks_line:
+            out_lines.append(tasks_line)
+        payload = slice_utf8_bytes("\n".join(out_lines), _CHECKPOINT_MAX_BYTES - 1).rstrip("\n") + "\n"
+
+        os.makedirs(memir_dir, exist_ok=True)
+        real_memir = os.path.realpath(memir_dir)
+        if not _is_subpath(real_memir, real_cwd):
+            return
+        fd, tmp_path = _mkstemp_local(".cm_ckpt_", real_memir)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload.encode("utf-8", errors="replace"))
+            os.replace(tmp_path, os.path.join(real_memir, "checkpoint.ir"))
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 def _load_memir_module():
@@ -3735,7 +4593,11 @@ def parse_search_shorthand(raw_item, glob_filter=None, search_root=None):
     if low.startswith("files_text:"):
         qtype, output_mode, pat = "text", "files_with_matches", s[11:].strip()
     elif low.startswith("files:"):
-        qtype, output_mode, pat = "regex", "files_with_matches", s[6:].strip()
+        pat = s[6:].strip()
+        if _is_file_glob_pattern(pat):
+            qtype, output_mode = "glob", None
+        else:
+            qtype, output_mode = "regex", "files_with_matches"
     elif low.startswith("count_text:"):
         qtype, output_mode, pat = "text", "count", s[11:].strip()
     elif low.startswith("count:"):
@@ -3749,6 +4611,9 @@ def parse_search_shorthand(raw_item, glob_filter=None, search_root=None):
     q = {"type": qtype, "pattern": pat}
     if output_mode:
         q["output_mode"] = output_mode
+        q["limit"] = 200
+    elif low.startswith("files:"):
+        q["ignore_case"] = True
         q["limit"] = 200
     if glob_filter and qtype in ("text", "regex"):
         q["glob"] = glob_filter
@@ -3807,7 +4672,7 @@ def _main_cli(argv):
 
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "CodeModeAgy CLI v1.3.1 (Swarm / subagent / Terminal Sandbox fallback):\n"
+            "CodeModeAgy CLI v1.3.2 (Swarm / subagent / Terminal Sandbox fallback):\n"
             "  python cm_helpers.py [--cwd DIR] outline <file1> [file2 ...]\n"
             "  python cm_helpers.py [--cwd DIR] search  '<q1>' ['<q2>' ...] | --stdin  (prefixes: files:|count:|text:|glob:|fuzzy:|git:|regex:)\n"
             "  python cm_helpers.py [--cwd DIR] slices  '<json_specs>' | path:1-40 ... | --stdin\n"

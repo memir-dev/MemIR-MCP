@@ -891,6 +891,12 @@ def execute_and_send(code, cwd=None, max_chars=DEFAULT_MAX_CHARS, timeout=60, se
             result["state_note"] = state_note
         if reloaded:
             result["reloaded"] = reloaded
+        try:
+            mutated = STATE.pop("_last_mutated_files", None)
+            if isinstance(mutated, list) and mutated:
+                result["mutated_files"] = [str(p) for p in mutated[:64]]
+        except Exception:
+            pass
         REAL_STDOUT.write(json.dumps(result, ensure_ascii=False) + "\n")
         REAL_STDOUT.flush()
 

@@ -5,6 +5,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
 
+## [1.3.2] - 2026-12-16
+
+### Added
+- **Optional Antigravity Context & Cache Guard Hook (`context_guard.py`):**
+  - Strictly optional hook layer (`PreInvocation` + `PreToolUse`, never imported or invoked by Core MCP `server.py`/`worker.py`/`cm_helpers.py`/`memir/`).
+  - O(1) tail-read (`220 KB`) of `transcriptPath` (`< 20 ms` even on 10 MB+ transcripts), real `effective_context` calculation (`input_tokens + cache_read_tokens + cache_creation_tokens`), Eager & Lazy `call_mcp_tool` unwrapping, and Python 3.8–3.10 RFC3339 nanosecond timestamp normalization.
+  - **Zero Double-Cache-Bust invariant:** Normal `PreInvocation` steps always emit `systemMessage: ""` and surface tiered 0-token UI notices via `metadata.user_markdown` (`155K` Warm Compact Zone, `220K` High Cache-Tax Zone, Cold-Cache / `>= 270s` TTL Cliff, `>= 4` sequential single-read streak exempting parallel `read_file xN` & `< 15`-file repos, and `>= 3` scattered `edit_file` streak disabled in `--readonly`).
+  - **1-Shot Post-`/compact` Restore:** Detects compaction (token drop `>= 35%` & `>= 40K` or `<CONTEXT_SUMMARY>` marker, guarded against double-fire), resets debounces, bumps runtime `.compact_epoch` outside the repository, and injects a compact `<= 1,500 B` recovery bundle from `.memir/memory.ir`, `.memir/checkpoint.ir`, and `.memir/tasks/` once on the freshly reset prefix.
+  - **`PreToolUse` `swarm` Gate:** Prompts `decision: "ask"` before launching `swarm` when `effective_context >= 170K` (or `>= 120K` + `>= 270s` idle), using an atomic cross-process `O_CREAT|O_EXCL` 90s/batch debounce claim so parallel `swarm x5` dispatches only prompt once (never gates `swarm_wait`, `read_board`, `post_message`, or `status`/`kill`).
+- **Core MCP `cm_read` Session Deduplication + 2nd-Hit Auto-Heal (`server.py`, +0 B schema delta):**
+  - Per-session 16-entry LRU cache (64-session LRU cap for HTTP daemons) for `>= 1,500 B` outputs across `map`, `slices`, `outline`, `diff`, and `search` within a 12-call window: hit #1 returns FULL, hit #2 returns a `< 180 B` `[cm_read unchanged | sha1=...]` stub, and hit #3 (consecutive re-call) auto-heals by returning FULL immediately.
+  - Normalizes volatile `@ckpt ts=<utc>` timestamps when hashing `map` / `handoff:` outputs; invalidates automatically on `apply_edits` / `undo_edits` / `py_reset` / `.compact_epoch` changes (strictly respecting `--workspace-root`).
+- **Auto-Checkpoint `.memir/checkpoint.ir` (`cm_helpers.py`, `memir/handoff.py`):**
+  - Automatically updates `.memir/checkpoint.ir` (`<= 1,200 B`, pure-ASCII, atomic temp-replace, secret/`.env`/`.git`/symlink guarded, strictly disabled with `0` disk writes under `--readonly`) after `apply_edits`, `undo_edits`, and `run_checks`, and merges it into `pack_handoff()` (`cm_read(op="map", pattern="handoff:<task>")`).
+- **Context & Cache Routing Discipline (`plugin/rules/AGENTS.md`, `5,891 B <= 6.4 KB`):**
+  - Added **2-Step Trace**, **File-Pointer Swarm** (`.memir/tasks/<worker>.md`), **Batch Edits & Capped Checks**, and **Compact & Resume** rules.
+- `tests/test_context_guard.py` (10-group suite added to CI covering all invariants, 10 MB tail-read benchmark, parallel 5-process `swarm` race, E2E `server.py` dedup, `files:*.tsx`, single-walk batch search, binary/`> 512 KB` skip, `--readonly` 0 writes, and installer `--write`/`--doctor`/`--uninstall`).
+
+### Fixed & Optimized
+- **`files:*.tsx` glob fallback (`cm_helpers.py`):** `files:<pat>` queries with glob syntax (`*`, `?`, `**/`, `*.`) or invalid regex syntax now route cleanly to case-insensitive `fnmatch.translate` matching on both filename and relative path instead of throwing `re.error: nothing to repeat at position 0`, while preserving content regex behavior for valid regexes (`files:TODO`, `files:\.tsx$`).
+- **Fast `cm_read(op="search")` on large multi-thousand-file repos (`cm_helpers.py`):**
+  - Cached `_find_rg_bin()` auto-discovers `rg` in `~/.cargo/bin`, Scoop, WinGet, and bundled IDE ripgrep locations (Antigravity IDE, VS Code, Cursor, Windsurf, Kiro) when MCP subprocess `PATH` is stripped; passes `-j 4`, `--max-filesize 512K`, binary/media/minified/map exclusions, `Popen` streaming early-stop, and deterministic Python path/line sorting (preserving 4-thread speed while keeping `cm_read(op="search")` dedup `sha1` 100% stable).
+  - Pure-Python fallback now performs a **single directory walk per batch** (`_walk_candidate_files`), skips binary/media/font/archive/DB/`.min.js`/`.min.css`/`.map` extensions and `> 512 KB` files before opening, checks `b"\x00"` in the first 4 KB, reads each text file at most once across all queries in the batch, and prioritizes code extensions ahead of bulk data files.
+- **Installer bundle & doctor parity (`install_antigravity.py`):** Bundles `server.py`, `worker.py`, `cm_helpers.py`, `session_start.py`, `context_guard.py`, and `memir/`, registers `SessionStart` + `PreInvocation` + `PreToolUse` (`swarm`) in `hooks.json`, verifies `server.py` sync & live `ContextGuard` hook in `--doctor`, and removes only code-mode hook keys on `--uninstall`.
+
 ## [1.3.1] - 2026-12-13
 
 ### Fixed
@@ -95,6 +120,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - First public release: split-privilege `cm_read` (static, zero-exec) + persistent `py_exec` REPL, `--readonly`/`--minimal` modes, mega-diff top dirs, Python/Luau outline signatures, `files:`/`count:` search, Swarm worktree isolation with a 16-session LRU pool, and the self-contained plugin sandbox CLI.
 
+[1.3.2]: https://github.com/memir-dev/CodeModeAgy/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/memir-dev/CodeModeAgy/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/memir-dev/CodeModeAgy/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/memir-dev/CodeModeAgy/compare/v1.2.0...v1.2.1

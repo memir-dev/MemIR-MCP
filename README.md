@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/memir-dev/CodeModeAgy/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/CodeModeAgy/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#quick-start)
-[![Version 1.3.1](https://img.shields.io/badge/version-1.3.1-2ea44f)](#the-3-mcp-tools--27-preloaded-helpers)
+[![Version 1.3.2](https://img.shields.io/badge/version-1.3.2-2ea44f)](#the-3-mcp-tools--27-preloaded-helpers)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#security--safety-boundaries)
 [![Privacy Policy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -19,7 +19,7 @@ English · [Tiếng Việt](README.vi.md) · [Quick Start](#quick-start) · [Wha
   <img src="docs/demo.svg" width="960" alt="How CodeModeAgy & MemIR prune a 306-file repo into a 1-hop call-tree and patch in 1 round-trip" />
 </p>
 
-A local [MCP](https://modelcontextprotocol.io/) server that pairs a **static read-only ASCII RepoMap (`cm_read`)** with a **persistent Python REPL (`py_exec`)** in just **3 flat-schema tools (`2.7 KB` total)**. Built for **Google Antigravity**, and works out-of-the-box with **Claude Code, Cursor, Codex, and any stdio MCP host**.
+A local [MCP](https://modelcontextprotocol.io/) server that pairs a **static read-only ASCII RepoMap (`cm_read`)** with a **persistent Python REPL (`py_exec`)** in just **3 flat-schema tools (`2.8 KB` total)**. Built for **Google Antigravity**, and works out-of-the-box with **Claude Code, Cursor, Codex, and any stdio MCP host**.
 
 - **Stop burning turns on serial tool calls:** Batch searches, multi-file atomic edits, and parallel `.venv` checks into **1 round-trip** (`-68%` work calls, `-31%` LLM turns in full-lifecycle A/B builds).
 - **Map 300+ file repos without blowing context:** Built-in **MemIR** compresses a `10.77 MB` monorepo into an `8.6 KB` pure-ASCII call-graph (`141 ms` warm, `-42.1%` token quota).
@@ -34,8 +34,8 @@ A local [MCP](https://modelcontextprotocol.io/) server that pairs a **static rea
 
 | Tier | What | Enabled by default? | Stability |
 |---|---|---|---|
-| **Core** | `cm_read` (search / outline / slices up to `24 KB` opt-in / diff / MemIR v2 `map`, `callers:`, `impact:`, `handoff:`) · `py_exec` + `py_reset` with 27 preloaded helpers (`apply_edits` auto-merge, `drop_vars`, ...) · secret-file guards · `--readonly` · `--workspace-root` | Yes (stdio) | Stable — covered by CI on Windows, Ubuntu, macOS |
-| **Optional** | `--sandbox` / `--guard` (in-process CPython **guardrail** for `py_exec` — not an OS sandbox) · `--http` remote Streamable HTTP transport · standalone MemIR server/CLI (`memir/server.py`, `python -m memir`) · Antigravity plugin installer & `SessionStart` hook | No — pass a flag or run separately | Stable, but read the trade-offs in [SECURITY.md](SECURITY.md) |
+| **Core** | `cm_read` (session dedup + 2nd-hit auto-heal across search / outline / slices up to `24 KB` opt-in / diff / MemIR v2 `map`, `callers:`, `impact:`, `handoff:`) · `py_exec` + `py_reset` with 27 preloaded helpers (`apply_edits` auto-merge, `.memir/checkpoint.ir`, `drop_vars`, ...) · secret-file guards · `--readonly` · `--workspace-root` | Yes (stdio) | Stable — covered by CI on Windows, Ubuntu, macOS |
+| **Optional** | `--sandbox` / `--guard` (in-process CPython **guardrail** for `py_exec` — not an OS sandbox) · `--http` remote Streamable HTTP transport · standalone MemIR server/CLI (`memir/server.py`, `python -m memir`) · Antigravity plugin installer, `SessionStart` hook & Context/Cache Guard (`context_guard.py`) | No — pass a flag or run separately | Stable, but read the trade-offs in [SECURITY.md](SECURITY.md) |
 | **Experimental** | MemIR selective translators (`ir_write(op="compile")`, `python -m memir compile`; adapters `data_api`, `scene_ci`) | No — never loaded unless you call `compile` | May change or be removed; not part of the agent routing rules |
 
 > If you only want the core: run `server.py` (or `server.py --readonly`) and ignore everything else.
@@ -163,11 +163,11 @@ python install_antigravity.py --uninstall         # Clean uninstall (backs up co
 
 | Component | Path | Role |
 |---|---|---|
-| **MCP Stdio Server** | [server.py](server.py) | Thread-safe JSON-RPC 2.0 (`cm_read` + `py_exec`/`py_reset`; `--split` / `--readonly` / `--minimal`), 16-session LRU pool |
-| **MemIR v2.0 Engine** | [memir/](memir/) · [memir/server.py](memir/server.py) | Pure-ASCII RepoMap (deep Luau/Go/Rust/TS/Python), alias-aware call-graph & 2-hop `impact:`, 3k–5kL large-file section map, optional `.memir/index.json` & `.memir/` cache/memory, `pack_handoff` v2 (`@dirty`), standalone MCP & CLI *(experimental translators live in [memir/translators/](memir/translators/) and load only on demand)* |
+| **MCP Stdio Server** | [server.py](server.py) | Thread-safe JSON-RPC 2.0 (`cm_read` with session dedup + 2nd-hit auto-heal & `py_exec`/`py_reset`; `--split` / `--readonly` / `--minimal`), 16-session LRU pool |
+| **MemIR v2.0 Engine** | [memir/](memir/) · [memir/server.py](memir/server.py) | Pure-ASCII RepoMap (deep Luau/Go/Rust/TS/Python), alias-aware call-graph & 2-hop `impact:`, 3k–5kL large-file section map, optional `.memir/index.json` & `.memir/` cache/memory/checkpoint, `pack_handoff` v2 (`@dirty` + `@ckpt`), standalone MCP & CLI *(experimental translators live in [memir/translators/](memir/translators/) and load only on demand)* |
 | **Persistent Worker** | [worker.py](worker.py) | Per-session Python REPL, shared `8,800 B` inline budget (`_last_out`/`_last_err`), live hot-reload for local `.py` + `cm_helpers.py`, timeout stack capture |
-| **27 Helpers + CLI** | [cm_helpers.py](cm_helpers.py) | All 27 preloaded helpers (incl. `drop_vars`, `find_symbol_impact`, duplicate-path auto-merge `apply_edits`) + self-contained CLI (`map`, `outline`, `search`, `slices`, `edits`, `checks`, `diff`) |
-| **Startup Hook & Rules** | [session_start.py](session_start.py) · [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) | Non-blocking `<= 1.5 KB` `SessionStart` snapshot + compact (`~5.9 KB`) hybrid routing rules |
+| **27 Helpers + CLI** | [cm_helpers.py](cm_helpers.py) | All 27 preloaded helpers (incl. `drop_vars`, `find_symbol_impact`, duplicate-path auto-merge `apply_edits`, auto-discovered `rg` & single-walk batch search, auto `.memir/checkpoint.ir`) + self-contained CLI (`map`, `outline`, `search`, `slices`, `edits`, `checks`, `diff`) |
+| **Hooks & Rules** | [session_start.py](session_start.py) · [context_guard.py](context_guard.py) · [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) | Non-blocking `<= 1.5 KB` `SessionStart` snapshot + 0-token Context/Cache Guard (`PreInvocation`/`PreToolUse`, 1-shot post-`/compact` restore, `swarm` batch gate) + compact (`~5.8 KB`) hybrid routing rules |
 
 ---
 
@@ -175,7 +175,7 @@ python install_antigravity.py --uninstall         # Clean uninstall (backs up co
 
 | Task | Preferred Tool | Highlights |
 |---|---|---|
-| **Project call-tree, `callers:<sym>`, `impact:<sym>`, `handoff:<task>`, `stale`/`lint`/`memory`** | **`cm_read(op="map")`** (`1,223 B`, read-only) | Pure-ASCII MemIR v2 map (`<= 8.8 KB`), 2-hop blast radius (`impact:`), large-file section map (`>= 800L`), `0` disk writes, `0` exec |
+| **Project call-tree, `callers:<sym>`, `impact:<sym>`, `handoff:<task>`, `stale`/`lint`/`memory`** | **`cm_read(op="map")`** (`1,236 B`, read-only) | Pure-ASCII MemIR v2 map (`<= 8.8 KB`), 2-hop blast radius (`impact:`), large-file section map (`>= 800L`), session dedup + 2nd-hit auto-heal, `0` disk writes, `0` exec |
 | **`>= 2` searches, outlines, `file:fn` / line slices, or fair-quota `git diff`** | **`cm_read`** (`readOnlyHint: true`) | Water-filling slice budgets + opt-in `max_chars=24000` for 3k–5kL files, `ranges`/`slices` alias, O(1) `file.ext:fn` slicing, 100% file visibility on 140+ file diffs |
 | **`>= 2` hunks/files in 1 turn, or edit + inline `verify`** | **`py_exec`**: `apply_edits`, `undo_edits` (`1,140 B`) | Auto-merges duplicate `path` entries, forgiving `old`/`new` aliases, atomic RAM pre-check or `best_effort=True`, CRLF/BOM-safe, indent auto-recovery |
 | **`>= 2` parallel build/lint/test commands or `.venv` scripts** | **`py_exec`**: `run_checks`, `use_venv`, `venv_exec` | Concurrent pool, auto-activates nearest `.venv`, kills full process trees on timeout |

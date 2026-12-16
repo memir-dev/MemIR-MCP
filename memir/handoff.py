@@ -119,6 +119,41 @@ def _detect_dirty_git_files(root: Optional[str]) -> List[str]:
     return dirty
 
 
+_CKPT_SECRET_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|bearer\s+[A-Za-z0-9._-]{12,}|"
+    r"sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,})"
+)
+
+
+def _load_checkpoint_lines(root: Optional[str]) -> List[str]:
+    """Read compact `.memir/checkpoint.ir` lines safely (read-only, within root, secret/git filtered)."""
+    if not root:
+        return []
+    try:
+        from .cache import _has_git_component, ensure_within_root, is_sensitive_path
+
+        ckpt_path = ensure_within_root(root, os.path.join(".memir", "checkpoint.ir"))
+        if not os.path.isfile(ckpt_path):
+            return []
+        with open(ckpt_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(2048)
+        out: List[str] = []
+        for ln in raw.splitlines():
+            s = ascii_sanitize(ln, allow_utf8_payload=False).strip()
+            if not s or not s.startswith("@"):
+                continue
+            if _CKPT_SECRET_RE.search(s):
+                continue
+            if any(_has_git_component(tok) or is_sensitive_path(tok) for tok in re.split(r"[\s,;()\[\]=:'\"`]+", s)):
+                continue
+            out.append(s)
+            if len(out) >= 7:
+                break
+        return out
+    except Exception:
+        return []
+
+
 def pack_handoff(
     doc: IRDocument,
     task: str,
@@ -148,6 +183,7 @@ def pack_handoff(
 
     dirty_files = _detect_dirty_git_files(root) if include_dirty else []
     dirty_set = {p.lower() for p in dirty_files}
+    ckpt_lines = _load_checkpoint_lines(root)
 
     header = "@proj %s | stack:%s | profile:%s\n@handoff %s" % (
         doc.project_name,
@@ -157,6 +193,8 @@ def pack_handoff(
     )
     if dirty_files:
         header += "\n@dirty %s" % ", ".join(dirty_files[:8])
+    if ckpt_lines:
+        header += "\n" + "\n".join(ckpt_lines)
 
     # 1. Immutable rules & active bugs always included first
     mem_must = [format_memory_line(m) for m in doc.memory if m.tag in ("RULE", "BUG")]

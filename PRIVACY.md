@@ -1,6 +1,6 @@
 # Privacy Policy — CodeModeAgy
 
-**Effective Date:** December 10, 2026  
+**Effective Date:** December 16, 2026  
 **Project:** CodeModeAgy & MemIR (`memir-dev/CodeModeAgy`)  
 **License:** MIT License  
 **Repository:** https://github.com/memir-dev/CodeModeAgy
@@ -71,8 +71,8 @@ CodeModeAgy practices **zero remote data retention** (no remote storage exists).
 | Local Artifact | Location | Purpose | Retention & How to Delete |
 |---|---|---|---|
 | Parse cache & session RAM | Process memory only | Fast incremental RepoMap & persistent `py_exec` variables | Ephemeral — cleared on `py_reset(session="*")` or when the MCP server exits. |
-| Optional MemIR workspace cache/memory | `<project>/.memir/` (`cache.json`, `memory.ir`, `snapshot.json`) | Optional function summaries, `!RULE`/`!BUG` memory, LOD 2 snapshots | Created **only** if you explicitly invoke `ir_write` or MemIR write CLI commands. Delete anytime with `rm -rf .memir` (add `.memir/` to `.gitignore` if you do not want to commit it). |
-| Optional Antigravity `SessionStart` workspace hint | `~/.gemini/config/plugins/code-mode/.last_workspace` | Written **only** by the optional Antigravity `SessionStart` hook (`session_start.py`, never by `server.py` or `cm_read`) to store the last local directory path string | Local file only; never transmitted; ignored by `server.py` when `--workspace-root` is set. Delete anytime by removing `~/.gemini/config/plugins/code-mode/.last_workspace`. |
+| Optional MemIR workspace cache/memory/checkpoint | `<project>/.memir/` (`cache.json`, `memory.ir`, `snapshot.json`, `index.json`, `checkpoint.ir`) | Optional function summaries, `!RULE`/`!BUG` memory, LOD 2 snapshots, disk index, and compact (`<= 1,200 B`) secret-filtered edit/verify checkpoint | `checkpoint.ir` is written only by mutating `py_exec` helpers (`apply_edits`/`undo_edits`/`run_checks`) and is strictly disabled (`0` writes) in `--readonly`. Delete anytime with `rm -rf .memir`. |
+| Optional Antigravity `SessionStart` & Context Guard state | `~/.gemini/config/plugins/code-mode/.last_workspace`, `.compact_epoch`, `<artifactDir>/scratch/cm_ctx_guard_*.json` | Written **only** by the optional Antigravity hooks (`session_start.py` / `context_guard.py`, never by Core MCP `server.py` or `cm_read`). `context_guard.py` reads the tail of the local `transcriptPath` provided by Antigravity solely to compute local token/cache alerts and never writes inside your repository. | Local files only; never transmitted; ignored by `server.py` when `--workspace-root` is set. Delete anytime or run `python install_antigravity.py --uninstall`. |
 
 ---
 
