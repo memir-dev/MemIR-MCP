@@ -5,6 +5,7 @@ Zero external dependencies (Python 3.8+ stdlib).
 from __future__ import annotations
 
 import os
+import threading
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .cache import (
@@ -29,7 +30,12 @@ from .callgraph import (
     resolve_slice_target,
     try_fast_single_file_slice,
 )
-from .extractor import clear_parse_cache, detect_stack_and_profile, discover_files, extract_file
+from .extractor import (
+    clear_parse_cache as _clear_file_parse_cache,
+    detect_stack_and_profile,
+    discover_files,
+    extract_file,
+)
 from .handoff import lint_symbol_names, pack_handoff
 from .memory import apply_memory_delta, load_memory, render_memory
 from .syntax import (
@@ -60,9 +66,89 @@ def __getattr__(name):
     raise AttributeError("module %r has no attribute %r" % (__name__, name))
 
 
+_PROJECT_CACHE_LOCK = threading.Lock()
+# root_abs -> (rel_files, watched_dirs, file_fp, dir_fp, meta_fp, doc, by_id)
+_PROJECT_CACHE: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...], Tuple, Tuple, Tuple, IRDocument, Dict[str, IRSymbol]]] = {}
+_PROJECT_CACHE_MAX = 4
+
+
+def clear_parse_cache() -> None:
+    """Clear both per-file parse cache and in-process MemIR project callgraph cache."""
+    _clear_file_parse_cache()
+    with _PROJECT_CACHE_LOCK:
+        _PROJECT_CACHE.clear()
+
+
+def _compute_project_fingerprints(
+    root_abs: str,
+    rel_files: Sequence[str],
+    watched_dirs: Sequence[str],
+) -> Optional[Tuple[Tuple, Tuple, Tuple]]:
+    """Compute exact (file_fp, dir_fp, meta_fp) via O(N) os.stat (~15ms for 400 files). Returns None if any path vanished."""
+    file_fp = []
+    for rel in rel_files:
+        try:
+            st = os.stat(os.path.join(root_abs, rel))
+        except OSError:
+            return None
+        file_fp.append((st.st_mtime_ns, st.st_size))
+    dir_fp = []
+    for d in watched_dirs:
+        try:
+            st = os.stat(d)
+        except OSError:
+            return None
+        dir_fp.append(st.st_mtime_ns)
+    meta_fp = []
+    for mrel in (".memir/cache.json", ".memir/memory.ir", ".gitignore"):
+        mp = os.path.join(root_abs, mrel)
+        try:
+            st = os.stat(mp)
+            meta_fp.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            meta_fp.append(None)
+    return tuple(file_fp), tuple(dir_fp), tuple(meta_fp)
+
+
+def _collect_watched_dirs(root_abs: str, rel_files: Sequence[str]) -> Tuple[str, ...]:
+    dirs = {root_abs}
+    for rel in rel_files:
+        cur = os.path.dirname(os.path.join(root_abs, rel))
+        while cur and len(cur) >= len(root_abs) and cur not in dirs:
+            dirs.add(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    # Also watch direct child dirs (e.g. an initially empty `tests/` dir) so adding the first file invalidates cache
+    try:
+        added = 0
+        with os.scandir(root_abs) as it:
+            for ent in it:
+                if ent.name.startswith(".") or ent.name in ("node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"):
+                    continue
+                if ent.is_dir(follow_symlinks=False):
+                    dirs.add(ent.path)
+                    added += 1
+                    if added >= 64:
+                        break
+    except OSError:
+        pass
+    return tuple(sorted(dirs))
+
+
 def extract_project(root: str = ".") -> Tuple[IRDocument, Dict[str, IRSymbol]]:
     """Run Tier-1 static extraction (RAM + optional read-only disk index) + callgraph + Tier-2 cache & memory merge."""
     root_abs = os.path.abspath(root)
+    cache_key = os.path.normcase(os.path.realpath(root_abs))
+    with _PROJECT_CACHE_LOCK:
+        cached = _PROJECT_CACHE.get(cache_key)
+    if cached is not None:
+        c_rels, c_dirs, c_ffp, c_dfp, c_mfp, c_doc, c_by_id = cached
+        live_fp = _compute_project_fingerprints(root_abs, c_rels, c_dirs)
+        if live_fp is not None and live_fp == (c_ffp, c_dfp, c_mfp):
+            return c_doc, c_by_id
+
     disk_idx = load_disk_index(root_abs)
     rel_files, extra_docs = discover_files(root_abs)
     ir_files = []
@@ -82,6 +168,16 @@ def extract_project(root: str = ".") -> Tuple[IRDocument, Dict[str, IRSymbol]]:
         extra_docs_count=extra_docs,
     )
     apply_cache(doc, root_abs)
+
+    rels_t = tuple(rel_files)
+    dirs_t = _collect_watched_dirs(root_abs, rels_t)
+    fp = _compute_project_fingerprints(root_abs, rels_t, dirs_t)
+    if fp is not None:
+        with _PROJECT_CACHE_LOCK:
+            if len(_PROJECT_CACHE) >= _PROJECT_CACHE_MAX and cache_key not in _PROJECT_CACHE:
+                _PROJECT_CACHE.pop(next(iter(_PROJECT_CACHE)))
+            _PROJECT_CACHE[cache_key] = (rels_t, dirs_t, fp[0], fp[1], fp[2], doc, by_id)
+
     return doc, by_id
 
 

@@ -487,9 +487,80 @@ _SECTION_BANNER_RE = re.compile(
 )
 
 _CLIKE_FUNC_RE = re.compile(
-    r"^\s*(?:pub\s+|public\s+|private\s+|protected\s+|internal\s+|override\s+|virtual\s+|static\s+|async\s+|export\s+)*"
-    r"(?:func\s+(?:\([^)]+\)\s*)?|fn\s+|(?:[A-Za-z_][\w<>:*&\[\]?]*\s+))([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->\s*[\w<>:,\s]+\s*)?\{"
+    r"^\s*(?:(?:pub|public|private|protected|internal|sealed|partial|readonly|override|virtual|static|async|extern|unsafe|inline|constexpr|export)\s+)*"
+    r"(?:func\s+(?:\([^)]+\)\s*)?|fn\s+|(?:[A-Za-z_][\w<>:*&\[\]?.,]*\s+))"
+    r"([A-Za-z_]\w*)(?:<[^>]{1,80}>)?\s*\(([^)]*)\)"
+    r"(?:\s*(?:->\s*[^{\n]{1,80}?|where\s+[^{\n]{1,120}?|:\s*(?:base|this)\s*\([^)]*\)))?\s*\{"
 )
+
+_CONTROL_FLOW_PREFIXES = (
+    "if", "for", "foreach", "while", "switch", "catch", "lock", "using",
+    "return", "throw", "else", "do", "elseif", "fixed", "checked", "unchecked",
+)
+
+
+def _collapse_nested_parens(sig: str) -> str:
+    """Replace inner paren pairs (depth >= 2) with brackets so single-level `([^)]*)` regexes capture full param lists."""
+    if sig.count("(") <= 1:
+        return sig
+    out: List[str] = []
+    depth = 0
+    for ch in sig:
+        if ch == "(":
+            depth += 1
+            out.append("(" if depth == 1 else "[")
+        elif ch == ")":
+            out.append(")" if depth <= 1 else "]")
+            if depth > 0:
+                depth -= 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _join_signature_lines(
+    lines: List[str],
+    idx: int,
+    max_lookahead: int = 12,
+    need_brace: bool = False,
+    need_arrow: bool = False,
+) -> Tuple[str, int]:
+    """Join multi-line function signatures (Prettier TS/React, rustfmt, gofmt, Luau --!strict, C# Allman) into one line."""
+    first = lines[idx]
+    if "(" not in first:
+        return first, idx
+    depth = first.count("(") - first.count(")")
+    if depth <= 0 and (not need_brace or "{" in first) and (not need_arrow or "=>" in first):
+        return _collapse_nested_parens(first), idx
+    indent_len = len(first) - len(first.lstrip(" \t"))
+    indent = first[:indent_len]
+    parts = [first.strip()]
+    end_idx = idx
+    limit = min(len(lines), idx + max_lookahead)
+    for j in range(idx + 1, limit):
+        raw = lines[j].strip()
+        if not raw or raw.startswith(("//", "--", "/*", "*", "#")):
+            continue
+        for ctok in (" //", " --"):
+            cpos = raw.find(ctok)
+            if cpos != -1:
+                raw = raw[:cpos].rstrip()
+        if not raw:
+            continue
+        parts.append(raw)
+        end_idx = j
+        depth += raw.count("(") - raw.count(")")
+        if depth <= 0:
+            if ";" in raw and not ("{" in raw):
+                break
+            if need_brace and "{" not in raw:
+                # Allow 1-2 trailing lines for Allman `{` or `where` / return-type clauses
+                continue
+            if need_arrow and "=>" not in raw:
+                continue
+            break
+    joined = indent + " ".join(parts)
+    return _collapse_nested_parens(joined), end_idx
 
 
 def _extract_section_banners(lines: List[str], lang: str = "") -> List[Tuple[int, str]]:
@@ -681,13 +752,24 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
             continue
 
         fm = _JS_FUNC_RE.match(ln) or _JS_ARROW_RE.match(ln)
+        sig_end = idx
+        if not fm and not cur_class and "(" in ln:
+            ls = ln.lstrip()
+            if (
+                not ls.startswith(("//", "/*", "*"))
+                and ("function " in ln or ls.startswith(("export ", "const ", "let ", "var ", "async ")))
+            ):
+                cand_ln, sig_end = _join_signature_lines(
+                    lines, idx, max_lookahead=12, need_brace=False, need_arrow=("function " not in ln)
+                )
+                fm = _JS_FUNC_RE.match(cand_ln) or _JS_ARROW_RE.match(cand_ln)
         if fm and not cur_class:
             fname = fm.group(1)
             fargs = fm.group(2).strip()
-            fend = _find_brace_end(lines, idx)
+            fend = _find_brace_end(lines, sig_end)
             body = lines[idx:fend]
             doc = _leading_doc_comment(lines, idx, lang=lang)
-            calls = _extract_calls_from_lines(body[1:])
+            calls = _extract_calls_from_lines(lines[sig_end + 1:fend])
             # Detect React/JSX UI component (PascalCase + JSX return)
             if lang in ("jsx", "tsx") and fname[0].isupper() and ("<" in "\n".join(body) and "/>" in "\n".join(body)):
                 irf.uis.append(IRUI(name=fname, props=fargs[:40], intent=doc, rel_path=rel_path))
@@ -709,15 +791,22 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
 
         if cur_class:
             mm = _JS_METHOD_RE.match(ln)
+            msig_end = idx
+            if not mm and "(" in ln and (len(ln) - len(ln.lstrip(" \t"))) >= 2:
+                ls = ln.lstrip()
+                first_tok = ls.split("(", 1)[0].split()[0] if ls and not ls.startswith(("//", "/*", "*")) else ""
+                if first_tok and first_tok not in _CONTROL_FLOW_PREFIXES and not ls.endswith(";"):
+                    cand_ln, msig_end = _join_signature_lines(lines, idx, max_lookahead=12, need_brace=True)
+                    mm = _JS_METHOD_RE.match(cand_ln)
             if mm:
                 mname = mm.group(1)
                 if mname in _JS_KEYWORDS:
                     continue
                 margs = mm.group(2).strip()
-                mend = _find_brace_end(lines, idx)
+                mend = _find_brace_end(lines, msig_end)
                 body = lines[idx:mend]
                 doc = _leading_doc_comment(lines, idx, lang=lang)
-                calls = _extract_calls_from_lines(body[1:])
+                calls = _extract_calls_from_lines(lines[msig_end + 1:mend])
                 irf.symbols.append(IRSymbol(
                     sym_id="",
                     local_key="%s.%s" % (cur_class, mname),
@@ -913,14 +1002,19 @@ def _extract_lua(rel_path: str, text: str, lang: str) -> IRFile:
             if flds:
                 irf.tables.append(IRTable(name=tname, fields=flds[:12], rel_path=rel_path))
 
-    decls: List[Tuple[int, str, str]] = []
+    decls: List[Tuple[int, int, str, str]] = []
     for idx, ln in enumerate(lines):
-        m = _LUA_FUNC_RE.match(ln) or _LUA_ASSIGN_FUNC_RE.match(ln)
-        if m:
-            decls.append((idx, m.group(1), m.group(2).strip()))
+        cand_ln, sig_end = ln, idx
+        if "function" in ln and "(" in ln:
+            m = _LUA_FUNC_RE.match(ln) or _LUA_ASSIGN_FUNC_RE.match(ln)
+            if not m:
+                cand_ln, sig_end = _join_signature_lines(lines, idx, max_lookahead=12, need_brace=False)
+                m = _LUA_FUNC_RE.match(cand_ln) or _LUA_ASSIGN_FUNC_RE.match(cand_ln)
+            if m:
+                decls.append((idx, sig_end, m.group(1), m.group(2).strip()))
 
     active_fn_end = -1  # 0-based exclusive end of current enclosing top-level/module function
-    for idx, raw_name, fargs in decls:
+    for idx, sig_end, raw_name, fargs in decls:
         # Skip nested local helper closures inside an already-recorded parent function span
         is_member = (":" in raw_name) or ("." in raw_name)
         if idx < active_fn_end and not is_member:
@@ -950,7 +1044,7 @@ def _extract_lua(rel_path: str, text: str, lang: str) -> IRFile:
             args=fargs[:48],
             docstring=doc,
             body_sha1=_sha1_lines(body),
-            raw_calls=_extract_calls_from_lines(body[1:]),
+            raw_calls=_extract_calls_from_lines(lines[sig_end + 1:fend]),
         ))
     return irf
 
@@ -1010,9 +1104,13 @@ def _extract_go(rel_path: str, text: str) -> IRFile:
             continue
 
         fm = _GO_FUNC_RE.match(ln)
+        gsig_end = idx
+        if not fm and ln.lstrip().startswith("func ") and "(" in ln:
+            cand_ln, gsig_end = _join_signature_lines(lines, idx, max_lookahead=12, need_brace=False)
+            fm = _GO_FUNC_RE.match(cand_ln)
         if fm:
             recv, fname, fargs = fm.group(1), fm.group(2), fm.group(3).strip()
-            fend = _find_brace_end(lines, idx)
+            fend = _find_brace_end(lines, gsig_end)
             body = lines[idx:fend]
             local_k = "%s.%s" % (recv, fname) if recv else fname
             irf.symbols.append(IRSymbol(
@@ -1027,7 +1125,7 @@ def _extract_go(rel_path: str, text: str) -> IRFile:
                 args=fargs[:48],
                 docstring=_leading_doc_comment(lines, idx, lang="go"),
                 body_sha1=_sha1_lines(body),
-                raw_calls=_extract_calls_from_lines(body[1:]),
+                raw_calls=_extract_calls_from_lines(lines[gsig_end + 1:fend]),
             ))
     return irf
 
@@ -1094,9 +1192,13 @@ def _extract_rust(rel_path: str, text: str) -> IRFile:
             continue
 
         fnm = _RUST_FN_RE.match(ln)
+        rsig_end = idx
+        if not fnm and "fn " in ln and "(" in ln and not ln.lstrip().startswith("//"):
+            cand_ln, rsig_end = _join_signature_lines(lines, idx, max_lookahead=12, need_brace=False)
+            fnm = _RUST_FN_RE.match(cand_ln)
         if fnm:
             fname, fargs = fnm.group(1), fnm.group(2).strip()
-            fend = _find_brace_end(lines, idx)
+            fend = _find_brace_end(lines, rsig_end)
             body = lines[idx:fend]
             local_k = "%s.%s" % (cur_impl, fname) if cur_impl else fname
             irf.symbols.append(IRSymbol(
@@ -1111,7 +1213,7 @@ def _extract_rust(rel_path: str, text: str) -> IRFile:
                 args=fargs[:48],
                 docstring=_leading_doc_comment(lines, idx, lang="rust"),
                 body_sha1=_sha1_lines(body),
-                raw_calls=_extract_calls_from_lines(body[1:]),
+                raw_calls=_extract_calls_from_lines(lines[rsig_end + 1:fend]),
             ))
     return irf
 
@@ -1194,11 +1296,23 @@ def _extract_generic_lexical(rel_path: str, text: str, lang: str) -> IRFile:
     irf = IRFile(rel_path=rel_path, mod_key="", lang=lang, file_sha1=_sha1_text(text), line_count=len(lines))
     for idx, ln in enumerate(lines):
         m = _CLIKE_FUNC_RE.match(ln)
+        csig_end = idx
+        if not m and "(" in ln:
+            ls = ln.lstrip()
+            if (
+                ls
+                and not ls.startswith(("//", "/*", "*", "#", "[", "@"))
+                and not ls.endswith(";")
+            ):
+                first_tok = ls.split("(", 1)[0].split()[0] if ls.split("(", 1)[0].split() else ""
+                if first_tok not in _CONTROL_FLOW_PREFIXES:
+                    cand_ln, csig_end = _join_signature_lines(lines, idx, max_lookahead=12, need_brace=True)
+                    m = _CLIKE_FUNC_RE.match(cand_ln)
         if m:
             fname = m.group(1)
             if fname in _JS_KEYWORDS:
                 continue
-            fend = _find_brace_end(lines, idx)
+            fend = _find_brace_end(lines, csig_end)
             body = lines[idx:fend]
             irf.symbols.append(IRSymbol(
                 sym_id="",
@@ -1212,7 +1326,7 @@ def _extract_generic_lexical(rel_path: str, text: str, lang: str) -> IRFile:
                 args=m.group(2).strip()[:48],
                 docstring=_leading_doc_comment(lines, idx, lang=lang),
                 body_sha1=_sha1_lines(body),
-                raw_calls=_extract_calls_from_lines(body[1:]),
+                raw_calls=_extract_calls_from_lines(lines[csig_end + 1:fend]),
             ))
     return irf
 

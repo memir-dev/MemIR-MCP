@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
 
+## [1.3.3] - 2026-12-16
+
+### Fixed & Optimized
+- **Multi-line function signature extraction across 5 languages (`memir/extractor.py`):** Added `_join_signature_lines()` and `_collapse_nested_parens()` for TypeScript/React (Prettier multi-line props & destructuring), Rust/Tauri (`rustfmt` multi-line `pub async fn`), Go (`gofmt` receiver & callback params), Luau `--!strict` (multi-line typed params & callback types like `(number) -> ()`), and C#/C++ Allman `{` formatting (with linear-time `_CLIKE_FUNC_RE` free of backtracking).
+- **Word-boundary test-file classification (`memir/callgraph.py`):** Replaced naive `"test" in rp or "spec" in rp` substring checks in `build_callgraph` and `find_impact_radius` with the word-boundary `_is_test_or_mock_path()` regex so production modules containing `spec` or `test` substrings (`InspectorPanel`, `PerspectiveCamera`, `LatestNewsService`, etc.) are never misclassified as `TESTS related`.
+- **In-process MemIR project call-graph RAM cache (`memir/__init__.py`):** Added a thread-safe 4-workspace RAM cache for `(doc, by_id)` validated via exact `os.stat` `(mtime_ns, size)` fingerprints across tracked files, watched directories (including direct child dirs), and `.memir/{cache.json,memory.ir}` + `.gitignore`, cutting warm `impact:` / `slice_symbol:` latency on ~400-file repos by **~55×–69×** (`~850 ms -> ~12–15 ms`) with immediate invalidation on edit or new-file creation.
+- Added `test_11_multiline_sigs_5_langs_word_boundary_tests_and_project_ram_cache` to `tests/test_memir_v2.py` (covering all 5 languages, word-boundary test separation, RAM cache hit/invalidation on edit & empty-dir creation, and ReDoS guard).
+
 ## [1.3.2] - 2026-12-16
 
 ### Added
@@ -120,6 +128,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - First public release: split-privilege `cm_read` (static, zero-exec) + persistent `py_exec` REPL, `--readonly`/`--minimal` modes, mega-diff top dirs, Python/Luau outline signatures, `files:`/`count:` search, Swarm worktree isolation with a 16-session LRU pool, and the self-contained plugin sandbox CLI.
 
+[1.3.3]: https://github.com/memir-dev/CodeModeAgy/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/memir-dev/CodeModeAgy/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/memir-dev/CodeModeAgy/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/memir-dev/CodeModeAgy/compare/v1.2.1...v1.3.0

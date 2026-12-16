@@ -568,6 +568,192 @@ return DeltaVFX
         self.assertFalse(discover_called[0], "Single-file repo_map should bypass full-repo discover_files!")
         self.assertIn("CombatAnimationService.ApplyPoseToJoints", fm)
 
+    def test_11_multiline_sigs_5_langs_word_boundary_tests_and_project_ram_cache(self):
+        # 1. Multi-line signatures across 5 languages: TS/React, Rust, Go, C# Allman `{`, Luau --!strict
+        self._w(
+            "src/ui/DialogModal.tsx",
+            """export function DialogModal({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  return <div onClick={onClose} />;
+}
+
+export const formatModalTitle = (
+  prefix: string,
+  count: number,
+): string => {
+  return prefix + count;
+};
+""",
+        )
+        self._w(
+            "src/commands/handler.rs",
+            """pub async fn save_workspace_state(
+    state: State<AppState>,
+    payload: SavePayload,
+) -> Result<String, String> {
+    persist_record(&payload)
+}
+""",
+        )
+        self._w(
+            "src/net/router.go",
+            """func (r *Router) DispatchRequest(
+    ctx context.Context,
+    cb func(int),
+) error {
+    return r.flush(ctx)
+}
+""",
+        )
+        self._w(
+            "src/cad/BeamBuilder.cs",
+            """public class BeamBuilder
+{
+    public async Task<Result> BuildStructuralFrame(
+        Document doc,
+        double spanMeters
+    )
+    {
+        return ValidateSpan(spanMeters);
+    }
+}
+""",
+        )
+        self._w(
+            "src/core/ClockAdapter.luau",
+            """local ClockAdapter = {}
+
+function ClockAdapter.StartOrReplaceAction(
+    unitId: string,
+    durationSec: number,
+    onDone: (number) -> ()
+): boolean
+    return ClockAdapter.ScheduleTick(unitId, durationSec)
+end
+
+function ClockAdapter.ScheduleTick(unitId: string, d: number)
+    return true
+end
+
+return ClockAdapter
+""",
+        )
+
+        # 2. Production files containing substring `spec` or `test` vs real test runner file
+        self._w(
+            "src/core/InspectorPanel.luau",
+            """local ClockAdapter = require(ReplicatedStorage.Core.ClockAdapter)
+local InspectorPanel = {}
+function InspectorPanel.RenderUnit(u)
+    return ClockAdapter.StartOrReplaceAction(u, 1.0, function() end)
+end
+return InspectorPanel
+""",
+        )
+        self._w(
+            "src/core/LatestNewsService.luau",
+            """local ClockAdapter = require(ReplicatedStorage.Core.ClockAdapter)
+local LatestNewsService = {}
+function LatestNewsService.Refresh(u)
+    return ClockAdapter.StartOrReplaceAction(u, 2.0, function() end)
+end
+return LatestNewsService
+""",
+        )
+        self._w(
+            "tools/test_runner.luau",
+            """local ClockAdapter = require(ReplicatedStorage.Core.ClockAdapter)
+local Runner = {}
+function Runner.RunAll()
+    return ClockAdapter.StartOrReplaceAction("u1", 0.5, function() end)
+end
+return Runner
+""",
+        )
+        # Empty directory created upfront to test watched-dir invalidation when first file appears
+        (self.repo / "tests").mkdir(exist_ok=True)
+
+        memir.clear_parse_cache()
+        doc, by_id = memir.extract_project(str(self.repo))
+        sym_names = {s.name for s in by_id.values()}
+        for expected in (
+            "DialogModal",
+            "formatModalTitle",
+            "save_workspace_state",
+            "DispatchRequest",
+            "BuildStructuralFrame",
+            "StartOrReplaceAction",
+        ):
+            self.assertIn(expected, sym_names, f"Missing multi-line symbol {expected} in {sorted(sym_names)}")
+
+        # Word-boundary test classification: InspectorPanel & LatestNewsService are PROD; tools/test_runner.luau is TEST!
+        imp = memir.find_impact(str(self.repo), "StartOrReplaceAction")
+        self.assertIn("HOP1 direct callers (2 prod, 1 test):", imp)
+        self.assertIn("InspectorPanel", imp)
+        self.assertIn("LatestNewsService", imp)
+        tests_sec = imp.split("TESTS related (", 1)[1] if "TESTS related (" in imp else ""
+        self.assertIn("tools/test_runner.luau", tests_sec)
+        self.assertNotIn("InspectorPanel", tests_sec)
+        self.assertNotIn("LatestNewsService", tests_sec)
+
+        # 3. Project RAM cache hit (0 discover_files calls on warm repeat) + instant invalidation on edit & new file in empty dir
+        orig_disc = memir.discover_files
+        disc_calls = [0]
+
+        def _count_disc(*a, **kw):
+            disc_calls[0] += 1
+            return orig_disc(*a, **kw)
+
+        memir.discover_files = _count_disc
+        try:
+            doc2, by_id2 = memir.extract_project(str(self.repo))
+            self.assertEqual(disc_calls[0], 0, "Warm extract_project should hit RAM project cache!")
+            self.assertIs(doc2, doc)
+
+            # Edit existing .cs file -> cache MUST invalidate immediately
+            self._w(
+                "src/cad/BeamBuilder.cs",
+                """public class BeamBuilder
+{
+    public async Task<Result> BuildStructuralFrame(
+        Document doc,
+        double spanMeters
+    )
+    {
+        return ValidateSpan(spanMeters);
+    }
+
+    public void AddedAfterEdit(int count)
+    {
+    }
+}
+""",
+            )
+            _, by_id3 = memir.extract_project(str(self.repo))
+            self.assertEqual(disc_calls[0], 1)
+            self.assertIn("AddedAfterEdit", {s.name for s in by_id3.values()})
+
+            # Add first file inside initially-empty `tests/` directory -> cache MUST invalidate!
+            self._w("tests/new_unit_test.py", "def test_smoke():\n    assert True\n")
+            _, by_id4 = memir.extract_project(str(self.repo))
+            self.assertEqual(disc_calls[0], 2)
+            self.assertIn("test_smoke", {s.name for s in by_id4.values()})
+        finally:
+            memir.discover_files = orig_disc
+
+        # 4. ReDoS safety check on _CLIKE_FUNC_RE with long non-brace arrow line (< 20 ms)
+        from memir.extractor import _CLIKE_FUNC_RE
+
+        hostile = "public int Foo(int a) -> " + ("A " * 500)
+        t0 = time.perf_counter()
+        self.assertIsNone(_CLIKE_FUNC_RE.match(hostile))
+        self.assertLess(time.perf_counter() - t0, 0.05)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

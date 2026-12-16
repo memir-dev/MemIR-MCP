@@ -337,8 +337,8 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
     # Sort caller/callee lists deterministically (production code before test files, then hotter symbols)
     def _is_test_id(cid: str) -> int:
         sym = by_id.get(cid)
-        rp = (sym.rel_path if sym else cid).lower()
-        return 1 if ("test" in rp or "spec" in rp) else 0
+        rp = sym.rel_path if sym else cid
+        return 1 if _is_test_or_mock_path(rp) else 0
 
     for s in by_id.values():
         s.callers.sort(key=lambda cid: (_is_test_id(cid), -len(by_id[cid].callers) if cid in by_id else 0, cid))
@@ -918,8 +918,7 @@ def find_impact_radius(
     primary = hits[:3]
 
     def _is_test_path(rp: str) -> bool:
-        low = rp.lower()
-        return "test" in low or "spec" in low
+        return _is_test_or_mock_path(rp)
 
     out: List[str] = [
         "@impact %s [static heuristic; verify dynamic dispatch/callbacks via tests]" % t,
