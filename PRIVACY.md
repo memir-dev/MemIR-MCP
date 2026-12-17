@@ -1,17 +1,17 @@
-# Privacy Policy — CodeModeAgy
+# Privacy Policy — MemIR-MCP
 
-**Effective Date:** December 16, 2026  
-**Project:** CodeModeAgy & MemIR (`memir-dev/CodeModeAgy`)  
+**Effective Date:** December 17, 2026  
+**Project:** MemIR-MCP & MemIR (`memir-dev/MemIR-MCP`)  
 **License:** MIT License  
-**Repository:** https://github.com/memir-dev/CodeModeAgy
+**Repository:** https://github.com/memir-dev/MemIR-MCP
 
 ---
 
 ## Summary (Plain English)
 
-**CodeModeAgy is a 100% local, zero-dependency Model Context Protocol (MCP) stdio server.**
+**MemIR-MCP is a 100% local, zero-dependency Model Context Protocol (MCP) stdio server.**
 
-- **We collect zero personal data.** CodeModeAgy has no cloud backend, no remote servers, no user accounts, no cookies, no analytics, no telemetry, and no crash reporting.
+- **We collect zero personal data.** MemIR-MCP has no cloud backend, no remote servers, no user accounts, no cookies, no analytics, no telemetry, and no crash reporting.
 - **No data is shared with `memir-dev` or any third party.** All indexing, searching, and execution happen exclusively on your local machine.
 - **Secret files are blocked by default.** `.env`, private keys (`*.pem`, `*.key`, `id_rsa`, `id_ed25519`), credential JSONs, and `.ssh`/`.aws`/`.gnupg`/`.kube`/`.git` paths are blocked from read/search/diff/map output unless you explicitly set `CODEMODE_ALLOW_SECRETS=1`.
 - **Hard lockdown controls built in.** Run with `--readonly` to physically disable Python execution (`py_exec`) and writes (`ir_write`), and `--workspace-root <dir>` to pin all operations to a single project directory.
@@ -20,16 +20,16 @@
 
 ## 1. Data Collection Practices
 
-CodeModeAgy **does not collect, log, store, or transmit** any personal information, usage telemetry, IP addresses, device identifiers, source code, or prompts to `memir-dev` or any external server.
+MemIR-MCP **does not collect, log, store, or transmit** any personal information, usage telemetry, IP addresses, device identifiers, source code, or prompts to `memir-dev` or any external server.
 
-- **Implicit collection:** None. CodeModeAgy makes **zero** outbound HTTP/network requests during installation verification or runtime operation.
+- **Implicit collection:** None. MemIR-MCP makes **zero** outbound HTTP/network requests during installation verification or runtime operation.
 - **Explicit collection:** None. Tool arguments (such as `cwd`, search queries, or file slices) are supplied locally by your MCP client over local `stdin`/`stdout` JSON-RPC 2.0 solely to fulfill the requested tool call on your machine.
 
 ---
 
 ## 2. Local Data Accessed & Tool Annotation Alignment
 
-CodeModeAgy operates strictly on local workspace files authorized by your MCP host configuration. Every tool's actual behavior aligns with its declared MCP tool annotations:
+MemIR-MCP operates strictly on local workspace files authorized by your MCP host configuration. Every tool's actual behavior aligns with its declared MCP tool annotations:
 
 | MCP Tool | Server | MCP Annotations | Local Data Accessed & Behavior |
 |---|---|---|---|
@@ -58,7 +58,7 @@ Developers who explicitly need to inspect local `.env` or secret files in a trus
 
 ## 4. Third-Party Sharing, Remote HTTP & MCP Host Boundary
 
-- **Zero third-party sharing by CodeModeAgy:** CodeModeAgy does not send data to `memir-dev`, analytics vendors, ad networks, or third-party APIs.
+- **Zero third-party sharing by MemIR-MCP:** MemIR-MCP does not send data to `memir-dev`, analytics vendors, ad networks, or third-party APIs.
 - **Local stdio & self-hosted Streamable HTTP (`--http`) boundary:** Tool responses are returned either over local standard I/O (`stdin`/`stdout`) or — when you explicitly launch the optional self-hosted Streamable HTTP transport (`server.py --http`) — over authenticated HTTP (`Authorization: Bearer <token>`, default `--readonly`, DNS-rebinding `Host`/`Origin` validation, rate-limited) directly to your configured MCP client (e.g., Anthropic Claude / Claude Desktop / Claude Code / Claude Web via your own HTTPS reverse proxy, Google Antigravity, Cursor, or Codex). Once returned to your AI client, prompt/response handling is governed exclusively by your agreement and privacy policy with that AI provider.
 - **Zero-spill output cap:** Tool responses are bounded to `<= 8,800 B` UTF-8 by default to prevent accidental dumping of entire repositories or large files into model prompts.
 
@@ -66,19 +66,20 @@ Developers who explicitly need to inspect local `.env` or secret files in a trus
 
 ## 5. Data Storage, Retention & Deletion
 
-CodeModeAgy practices **zero remote data retention** (no remote storage exists). All state remains strictly local on your machine:
+MemIR-MCP practices **zero remote data retention** (no remote storage exists). All state remains strictly local on your machine:
 
 | Local Artifact | Location | Purpose | Retention & How to Delete |
 |---|---|---|---|
 | Parse cache & session RAM | Process memory only | Fast incremental RepoMap & persistent `py_exec` variables | Ephemeral — cleared on `py_reset(session="*")` or when the MCP server exits. |
 | Optional MemIR workspace cache/memory/checkpoint | `<project>/.memir/` (`cache.json`, `memory.ir`, `snapshot.json`, `index.json`, `checkpoint.ir`) | Optional function summaries, `!RULE`/`!BUG` memory, LOD 2 snapshots, disk index, and compact (`<= 1,200 B`) secret-filtered edit/verify checkpoint | `checkpoint.ir` is written only by mutating `py_exec` helpers (`apply_edits`/`undo_edits`/`run_checks`) and is strictly disabled (`0` writes) in `--readonly`. Delete anytime with `rm -rf .memir`. |
 | Optional Antigravity `SessionStart` & Context Guard state | `~/.gemini/config/plugins/code-mode/.last_workspace`, `.compact_epoch`, `<artifactDir>/scratch/cm_ctx_guard_*.json` | Written **only** by the optional Antigravity hooks (`session_start.py` / `context_guard.py`, never by Core MCP `server.py` or `cm_read`). `context_guard.py` reads the tail of the local `transcriptPath` provided by Antigravity solely to compute local token/cache alerts and never writes inside your repository. | Local files only; never transmitted; ignored by `server.py` when `--workspace-root` is set. Delete anytime or run `python install_antigravity.py --uninstall`. |
+| Optional Claude Code `SessionStart` hook & multi-agent installer backups | `claude_code_hook.py` (0 disk writes) · `~/.memir-mcp/backups/` (config backups created only by `install_agents.py --write` / `--uninstall`) | `claude_code_hook.py` reads only `stdin` (`cwd`/`source`) and optional local `.memir/` files (secret-filtered) to emit `<= 1.5 KB` startup/compact context with `0` disk writes and never reads `transcript_path`. `install_agents.py` stores pre-edit config backups outside your repo in `~/.memir-mcp/backups/`. | Local only; never transmitted. Delete `~/.memir-mcp/backups/` anytime or run `python install_agents.py --agent <name> --uninstall`. |
 
 ---
 
 ## 6. Authentication, Permissions & User Control
 
-- **No accounts or OAuth tokens:** CodeModeAgy requires no login, no API keys, and no OAuth credentials.
+- **No accounts or OAuth tokens:** MemIR-MCP requires no login, no API keys, and no OAuth credentials.
 - **Full user control & instant revocation:**
   - Restrict the server to read-only static exploration at any time by adding `--readonly` (removes `py_exec` / `py_reset` / `ir_write` from `tools/list` and rejects calls to them).
   - Restrict the server to a single directory by adding `--workspace-root /path/to/project` (or setting `CODEMODE_WORKSPACE_ROOT`).
@@ -90,8 +91,8 @@ CodeModeAgy practices **zero remote data retention** (no remote storage exists).
 
 For privacy questions, data-handling feedback, or security concerns:
 
-- **GitHub Issues (public support & privacy inquiries):** https://github.com/memir-dev/CodeModeAgy/issues
-- **Private Security & Privacy Advisories:** https://github.com/memir-dev/CodeModeAgy/security/advisories/new
+- **GitHub Issues (public support & privacy inquiries):** https://github.com/memir-dev/MemIR-MCP/issues
+- **Private Security & Privacy Advisories:** https://github.com/memir-dev/MemIR-MCP/security/advisories/new
 - **Security Policy:** See [SECURITY.md](SECURITY.md)
 
 ---

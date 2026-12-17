@@ -1,17 +1,23 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO_URL="https://github.com/memir-dev/CodeModeAgy.git"
+REPO_URL="https://github.com/memir-dev/MemIR-MCP.git"
 TOOLS_DIR="${HOME}/.gemini/tools"
-TARGET_DIR="${TOOLS_DIR}/CodeModeAgy"
+TARGET_DIR="${TOOLS_DIR}/MemIR-MCP"
+for legacy in CodeModeAgy code-mode-antigravity; do
+  if [ -d "${TOOLS_DIR}/${legacy}" ] && [ ! -d "${TARGET_DIR}" ]; then
+    TARGET_DIR="${TOOLS_DIR}/${legacy}"
+    break
+  fi
+done
 
 mkdir -p "${TOOLS_DIR}"
 
 if [ -d "${TARGET_DIR}/.git" ]; then
-  echo "[CodeModeAgy] Updating existing checkout at ${TARGET_DIR} ..."
+  echo "[MemIR-MCP] Updating existing checkout at ${TARGET_DIR} ..."
   git -C "${TARGET_DIR}" pull --ff-only
 else
-  echo "[CodeModeAgy] Cloning ${REPO_URL} -> ${TARGET_DIR} ..."
+  echo "[MemIR-MCP] Cloning ${REPO_URL} -> ${TARGET_DIR} ..."
   git clone "${REPO_URL}" "${TARGET_DIR}"
 fi
 

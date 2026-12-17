@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Optional Antigravity Context & Cache Guard Hook for CodeModeAgy (0 external deps, Python 3.8+ stdlib).
+"""Optional Antigravity Context & Cache Guard Hook for MemIR-MCP (0 external deps, Python 3.8+ stdlib).
 
 Handles two Antigravity lifecycle events:
   - PreInvocation : O(1) tail-read of `transcriptPath` -> computes real `effective_context`
@@ -239,7 +239,7 @@ def unwrap_tool_call(raw_name, raw_args):
         tname = str(_unquote_json_str(args.get("ToolName") or args.get("tool_name") or "")).strip()
         inner_raw = args.get("Arguments") if "Arguments" in args else args.get("arguments")
         inner_args = _parse_maybe_json_dict(inner_raw)
-        if srv in ("code-mode", "codemode", "codemodeagy"):
+        if srv in ("code-mode", "codemode", "codemodeagy", "memir-mcp", "memir"):
             if tname in ("cm_read", "py_exec", "py_reset"):
                 return tname, inner_args
         if tname:

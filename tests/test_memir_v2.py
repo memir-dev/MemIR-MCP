@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Zero-dependency test suite for MemIR v2.0 & CodeModeAgy v1.3.0 upgrades (Phases 1-5)."""
+"""Zero-dependency test suite for MemIR v2.0 & MemIR-MCP v1.3.0 upgrades (Phases 1-5)."""
 from __future__ import annotations
 
 import json

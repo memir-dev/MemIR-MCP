@@ -104,7 +104,7 @@ def main(argv=None):
             if path.is_dir():
                 candidates.append((path.name, path))
     else:
-        candidates.append(("CodeModeAgy (this repo)", ROOT))
+        candidates.append(("MemIR-MCP (this repo)", ROOT))
 
     results = []
     for label, path in candidates:

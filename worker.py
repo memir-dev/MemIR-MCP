@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Persistent Python worker for CodeModeAgy v1.3.1.
+"""Persistent Python worker for MemIR-MCP v1.4.0.
 
 Features:
   - Preserves variables, imports, and functions across calls

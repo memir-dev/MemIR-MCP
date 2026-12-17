@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Zero-dependency Remote Streamable HTTP MCP transport for CodeModeAgy (Python 3.8+ stdlib).
+"""Zero-dependency Remote Streamable HTTP MCP transport for MemIR-MCP (Python 3.8+ stdlib).
 
 Implements MCP Streamable HTTP (2025-06-18):
   - POST   /mcp    : JSON-RPC 2.0 request -> JSON response (202 Accepted for notifications)
@@ -468,7 +468,7 @@ class CodeModeMCPHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(
                 401,
                 {"error": "Missing or invalid Authorization: Bearer token."},
-                extra_headers={"WWW-Authenticate": 'Bearer realm="CodeModeAgy"'},
+                extra_headers={"WWW-Authenticate": 'Bearer realm="MemIR-MCP"'},
                 close_conn=True,
             )
             return False
@@ -477,7 +477,7 @@ class CodeModeMCPHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(
                 401,
                 {"error": "Invalid bearer token."},
-                extra_headers={"WWW-Authenticate": 'Bearer realm="CodeModeAgy"'},
+                extra_headers={"WWW-Authenticate": 'Bearer realm="MemIR-MCP"'},
                 close_conn=True,
             )
             return False

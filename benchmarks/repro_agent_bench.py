@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Independent, zero-dependency reproducibility benchmark kit for CodeModeAgy + MemIR.
+"""Independent, zero-dependency reproducibility benchmark kit for MemIR-MCP + MemIR.
 
 Allows any third party to independently verify compression ratios, scan latencies,
 static call-site recall (including explicit dynamic-dispatch caveats), and live
@@ -291,7 +291,7 @@ def cmd_score_transcripts(baseline_path: str, candidate_path: str, as_json: bool
 
 
 def main(argv: List[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Independent reproducibility benchmark kit for CodeModeAgy + MemIR")
+    p = argparse.ArgumentParser(description="Independent reproducibility benchmark kit for MemIR-MCP + MemIR")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pg = sub.add_parser("generate-fixture", help="Generate deterministic polyglot benchmark repo")

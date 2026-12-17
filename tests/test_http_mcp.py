@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Zero-dependency test suite for CodeModeAgy Remote Streamable HTTP MCP transport (`http_server.py`)."""
+"""Zero-dependency test suite for MemIR-MCP Remote Streamable HTTP MCP transport (`http_server.py`)."""
 from __future__ import annotations
 
 import http.client
@@ -246,7 +246,7 @@ class TestStreamableHTTPMCP(unittest.TestCase):
             sid = init_hdrs.get("Mcp-Session-Id")
             self.assertTrue(sid and len(sid) == 32, init_hdrs)
             self.assertEqual(init_hdrs.get("X-Content-Type-Options"), "nosniff")
-            self.assertEqual(json.loads(init_data)["result"]["serverInfo"]["name"], "CodeModeAgy")
+            self.assertEqual(json.loads(init_data)["result"]["serverInfo"]["name"], "MemIR-MCP")
 
             # Notification -> 202 Accepted
             notif_body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")

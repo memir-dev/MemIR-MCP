@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive automated test suite for MemIR v1.0 & unified CodeModeAgy map integration.
+"""Comprehensive automated test suite for MemIR v1.0 & unified MemIR-MCP map integration.
 
 Covers Phases 1-3:
 1. Pure ASCII tokenizer-native output (zero Unicode box-drawing chars) & round-trip parser
@@ -9,7 +9,7 @@ Covers Phases 1-3:
 5. Tier-2 .memir/cache.json local-key stability, body_sha1 [stale], and read-only guarantees
 6. .memir/memory.ir delta (+/~/-), LOD 2 snapshots/delta, pack_handoff, and <verb>_<entity> lint
 7. Selective TranslatorAdapters (data_api Python+Node, scene_ci CI+3D), @memir:begin..end preservation, conflict guard
-8. Path traversal security, 240-file scale <= 8,800 B cap, live MCP stdio JSON-RPC (MemIR + CodeModeAgy)
+8. Path traversal security, 240-file scale <= 8,800 B cap, live MCP stdio JSON-RPC (MemIR + MemIR-MCP)
 """
 from __future__ import annotations
 
@@ -441,13 +441,13 @@ end
         finally:
             mro.close()
 
-        # 3. Unified CodeModeAgy server.py cm_read(op='map') & symbol-ID cm_read(op='slices')
+        # 3. Unified MemIR-MCP server.py cm_read(op='map') & symbol-ID cm_read(op='slices')
         cp = _McpProc(ROOT / "server.py")
         try:
             tlist = cp.rpc("tools/list")["result"]["tools"]
             for t in tlist:
                 sz = len(json.dumps(t, separators=(",", ":")).encode("utf-8"))
-                self.assertLessEqual(sz, 1280, f"CodeModeAgy {t['name']} schema exceeded 1280 B: {sz}")
+                self.assertLessEqual(sz, 1280, f"MemIR-MCP {t['name']} schema exceeded 1280 B: {sz}")
             cmap = cp.rpc("tools/call", {"name": "cm_read", "arguments": {"op": "map", "cwd": str(self.repo)}})["result"]
             self.assertFalse(cmap["isError"])
             self.assertIn("engine:OrderEngine.create_order", cmap["content"][0]["text"])

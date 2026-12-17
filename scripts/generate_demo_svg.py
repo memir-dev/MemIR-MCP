@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Generate zero-dependency animated docs/demo.svg for CodeModeAgy README.
+"""Generate zero-dependency animated docs/demo.svg for MemIR-MCP README.
 
 Shows the complete end-to-end AI workflow after a user sends a prompt:
-  Step 1: Prompt -> AI calls read-only cm_read(op="map") -> laser scan folds 292 junk files
-  Step 2: Camera zooms 2.55x into ApplyDamage -> cm_read traces 4 exact callers + MemIR !RULE/!BUG
-  Step 3: AI switches to py_exec -> atomic 2-file patch + inline pytest verify in 1 round-trip
-  Step 4: AI replies with verified fix + clear breakdown of what cm_read, MemIR & py_exec each did
+  Step 1: Prompt -> AI calls read-only cm_read(op="map") -> MemIR v2 folds 292 junk files (RAM-cached)
+  Step 2: Camera zooms 2.55x into ApplyDamage -> cm_read(impact:) traces 2-hop callers + !RULE/!BUG
+  Step 3: AI switches to py_exec -> atomic 2-file patch + pytest verify + .memir/checkpoint.ir
+  Step 4: AI replies with verified fix + clear breakdown of cm_read, MemIR v2 & py_exec
 
 Pure CSS @keyframes + SVG (zero JavaScript, zero external fonts) for 100% compatibility
 inside GitHub README <img> tags across Chrome, Edge, Firefox, and Safari.
@@ -350,7 +350,7 @@ def build_svg() -> str:
         + box(208, 217, 156, 82, "#231b0e", "#d29922", rx=10, sw=2.0)
         + txt(286, 240, "CombatService", size=10.8, fill="#f2cc60", weight="700", anchor="middle")
         + txt(286, 262, ":ApplyDamage", size=12.6, fill="#ffffff", weight="700", anchor="middle")
-        + txt(286, 282, "L42-88 · 1-hop focus", size=9.6, fill="#c9d1d9", weight="500", anchor="middle")
+        + txt(286, 282, "L42-88 · 2-hop impact", size=9.6, fill="#c9d1d9", weight="500", anchor="middle")
     )
     hub_s3 = (
         '<circle cx="286" cy="258" r="115" fill="url(#glow-emerald)" class="s3-ok"/>'
@@ -414,7 +414,7 @@ def build_svg() -> str:
         # Right side: auto-verify result
         + txt(426, 448, "AUTO-VERIFY (pytest -q)", cls="sans", size=9.2, fill="#8b949e", weight="700", anchor="middle")
         + txt(426, 472, "26 / 26 PASSED", cls="sans", size=17.0, fill="#56d364", weight="800", anchor="middle")
-        + txt(426, 487, "0.42s · undo_edits() in RAM", cls="mono", size=9.0, fill="#7ee787", weight="500", anchor="middle"),
+        + txt(426, 487, "0.42s · checkpoint.ir saved", cls="mono", size=9.0, fill="#7ee787", weight="500", anchor="middle"),
     )
 
     world_23_inner = f"""
@@ -464,20 +464,20 @@ def build_svg() -> str:
         + box(40, 332, 492, 46, "#0f1c2b", "#388bfd", rx=7, sw=1.1)
         + box(50, 344, 78, 22, "#132c47", "#58a6ff", rx=5, sw=1.0)
         + txt(89, 359, "cm_read", cls="mono", size=10.2, fill="#79c0ff", weight="700", anchor="middle")
-        + txt(140, 352, "Read-Only Map & Exact Callers (0 exec)", cls="sans", size=10.8, fill="#f0f6fc", weight="700")
-        + txt(140, 369, "Replaced blind grep loops; safe for auto-allow & Plan Mode.", cls="sans", size=9.9, fill="#9eb0c4", weight="400")
+        + txt(140, 352, "Read-Only Map, 2-Hop Impact & Session Dedup", cls="sans", size=10.8, fill="#f0f6fc", weight="700")
+        + txt(140, 369, "Zero exec, SHA-1 repeat dedup, 749 resident tok (348 in --readonly).", cls="sans", size=9.8, fill="#9eb0c4", weight="400")
         # Row B: MemIR
         + box(40, 386, 492, 46, "#181326", "#a371f7", rx=7, sw=1.1)
         + box(50, 398, 78, 22, "#291c42", "#d2a8ff", rx=5, sw=1.0)
-        + txt(89, 413, "MemIR", cls="mono", size=10.2, fill="#d2a8ff", weight="700", anchor="middle")
-        + txt(140, 406, "ASCII Context Compressor + Pinned Memory", cls="sans", size=10.8, fill="#f0f6fc", weight="700")
-        + txt(140, 423, "Shrank 10.77 MB -> 8.59 KB & kept !RULE / !BUG across turns.", cls="sans", size=9.9, fill="#b7a9cc", weight="400")
+        + txt(89, 413, "MemIR v2", cls="mono", size=9.8, fill="#d2a8ff", weight="700", anchor="middle")
+        + txt(140, 406, "ASCII Call-Graph, Section Maps & /compact Memory", cls="sans", size=10.8, fill="#f0f6fc", weight="700")
+        + txt(140, 423, "Shrank 10.77 MB -> 8.59 KB & kept !RULE / checkpoint.ir across turns.", cls="sans", size=9.8, fill="#b7a9cc", weight="400")
         # Row C: py_exec
         + box(40, 440, 492, 46, "#0e2219", "#3fb950", rx=7, sw=1.1)
         + box(50, 452, 78, 22, "#133624", "#56d364", rx=5, sw=1.0)
         + txt(89, 467, "py_exec", cls="mono", size=10.2, fill="#7ee787", weight="700", anchor="middle")
-        + txt(140, 460, "Persistent Python REPL (Edit + Test in 1 Call)", cls="sans", size=10.8, fill="#f0f6fc", weight="700")
-        + txt(140, 477, "Batched 2 file patches + undo snapshot + pytest verification.", cls="sans", size=9.9, fill="#9ec2ad", weight="400"),
+        + txt(140, 460, "Persistent Python REPL (Edit + Test + Checkpoint)", cls="sans", size=10.8, fill="#f0f6fc", weight="700")
+        + txt(140, 477, "Batched 2 file patches, pytest check & auto-saved checkpoint.ir.", cls="sans", size=9.8, fill="#9ec2ad", weight="400"),
     )
 
     # ------------------------------------------------------------------
@@ -485,7 +485,7 @@ def build_svg() -> str:
     # ------------------------------------------------------------------
     c1_lines = [
         (0, '$ cm_read(op="map", cwd="/repo")', "#79c0ff", "700"),
-        (0, "# readOnlyHint: true · 0 exec · 141ms", "#56d364", "500"),
+        (0, "# readOnlyHint: true · 0 exec · dedup", "#56d364", "500"),
         (0, "@proj game | 306F -> 8.59KB (1,284x)", "#d2a8ff", "600"),
         (0, "F src/combat/CombatService.luau (184L)", "#7ee787", "700"),
         (1, "fn ApplyDamage(t, raw) L42-88 [hot:10]", "#e6edf3", "600"),
@@ -493,7 +493,7 @@ def build_svg() -> str:
     ]
     c2_lines = [
         (0, '$ cm_read(op="map",', "#79c0ff", "700"),
-        (2, 'pattern="callers:ApplyDamage")', "#79c0ff", "700"),
+        (2, 'pattern="impact:ApplyDamage")', "#79c0ff", "700"),
         (0, "-> WaveRunner:114 · BossAI:209 [edit]", "#f2cc60", "600"),
         (0, "-> TrapSystem:77  · TurretAI:51", "#f2cc60", "500"),
         (0, "!RULE clamp raw >= 0 pre-armor", "#d2a8ff", "600"),
@@ -505,15 +505,15 @@ def build_svg() -> str:
         (1, '{"path": "CombatService.luau", ...},', "#a5d6ff", "400"),
         (1, '{"path": "BossAI.luau", ...}', "#a5d6ff", "400"),
         (0, '], verify="pytest -q")', "#e6edf3", "400"),
-        (0, "[OK] 2 files patched · 26/26 passed", "#56d364", "700"),
+        (0, "[OK] 2 patched · 26/26 pass · @ckpt", "#56d364", "700"),
     ]
     c4_lines = [
         (0, "# Full Run Comparison (same 306F repo)", "#8b949e", "600"),
         (0, "Baseline : 9 calls · 7 turns · 74.2k", "#ffa198", "600"),
-        (0, "CodeMode : 2 calls · 4 turns · 42.9k", "#7ee787", "700"),
-        (0, "# Security & Scope Boundary:", "#8b949e", "500"),
-        (0, "cm_read  : 100% static · Plan-safe", "#79c0ff", "600"),
-        (0, "py_exec  : disable via --readonly", "#d2a8ff", "600"),
+        (0, "MemIR-MCP: 2 calls · 4 turns · 42.9k", "#7ee787", "700"),
+        (0, "# Footprint & Security Boundary:", "#8b949e", "500"),
+        (0, "tools/list: 749 tok (348 --readonly)", "#79c0ff", "600"),
+        (0, "py_exec   : disable via --readonly", "#d2a8ff", "600"),
     ]
 
     stagger_css = "\n    ".join([
@@ -526,10 +526,10 @@ def build_svg() -> str:
     # Pre-scan raw baseline teaser lines inside right code box (0% -> 10.5%) before laser fires!
     raw_code_lines = [
         (0, "# AI receives your prompt...", "#8b949e", "600"),
-        (0, "# Without CodeModeAgy (Baseline):", "#ffa198", "600"),
+        (0, "# Without MemIR-MCP (Baseline):", "#ffa198", "600"),
         (0, '$ grep "ApplyDamage" -> 48 noisy hits', "#f85149", "500"),
         (0, "$ read_file x6 -> context disk spill!", "#f85149", "500"),
-        (0, "# With CodeModeAgy -> calling cm_read:", "#79c0ff", "700"),
+        (0, "# With MemIR-MCP -> calling cm_read:", "#79c0ff", "700"),
         (0, ">>> Firing MemIR laser scan...", "#38bdf8", "700"),
     ]
     stagger_css += "\n    " + stage_stagger_css("c0", len(raw_code_lines), 0.3, 10.8, step_pct=0.95, fade_in=1.0, fade_out=0.8)
@@ -986,16 +986,16 @@ def build_svg() -> str:
   <circle cx="22" cy="22" r="5.5" fill="#ff5f56"/>
   <circle cx="40" cy="22" r="5.5" fill="#ffbd2e"/>
   <circle cx="58" cy="22" r="5.5" fill="#27c93f"/>
-  {txt(78, 26, "CodeModeAgy", cls="sans", size=13.5, fill="#f0f6fc", weight="700")}
-  {box(181, 12, 48, 20, "#1c2430", "#30363d", rx=10, sw=1.0)}
-  {txt(205, 25.5, "v1.1.2", cls="mono", size=9.6, fill="#79c0ff", weight="600", anchor="middle")}
-  {txt(240, 26, "How AI Works With It", cls="sans", size=11.3, fill="#8b949e", weight="500")}
+  {txt(78, 26, "MemIR-MCP", cls="sans", size=13.5, fill="#f0f6fc", weight="700")}
+  {box(170, 12, 48, 20, "#1c2430", "#30363d", rx=10, sw=1.0)}
+  {txt(194, 25.5, "v1.4.0", cls="mono", size=9.6, fill="#79c0ff", weight="600", anchor="middle")}
+  {txt(229, 26, "Split-Privilege MCP · 749 tok", cls="sans", size=11.0, fill="#8b949e", weight="500")}
 
   <!-- 4-Step Segmented Stepper with Sliding Glass Indicator -->
   {box(416, 8, 528, 28, "#0c1017", "#262c36", rx=14, sw=1.1)}
   <rect class="step-slider" x="418" y="10" width="128" height="24" rx="12" fill="#102838" stroke="#38bdf8" stroke-width="1.3"/>
   {txt(482, 25.5, "1. Map Repo", cls="sans", size=10.6, fill="#f0f6fc", weight="600", anchor="middle")}
-  {txt(614, 25.5, "2. Trace Callers", cls="sans", size=10.6, fill="#f0f6fc", weight="600", anchor="middle")}
+  {txt(614, 25.5, "2. Trace Impact", cls="sans", size=10.6, fill="#f0f6fc", weight="600", anchor="middle")}
   {txt(746, 25.5, "3. Patch & Test", cls="sans", size=10.6, fill="#f0f6fc", weight="600", anchor="middle")}
   {txt(878, 25.5, "4. AI Reply", cls="sans", size=10.6, fill="#f0f6fc", weight="600", anchor="middle")}
 
@@ -1016,7 +1016,7 @@ def build_svg() -> str:
   <g class="st2">
     {box(742, 61, 192, 24, "#261d0e", "#d29922", rx=12, sw=1.1)}
     <circle cx="757" cy="73" r="3.5" fill="#f2cc60"/>
-    {txt(768, 77, "AI -> cm_read (Callers)", cls="sans", size=10.3, fill="#f2cc60", weight="700")}
+    {txt(768, 77, "AI -> cm_read (Impact)", cls="sans", size=10.3, fill="#f2cc60", weight="700")}
   </g>
   <g class="st3">
     {box(742, 61, 192, 24, "#0f2b1e", "#3fb950", rx=12, sw=1.1)}
@@ -1042,7 +1042,7 @@ def build_svg() -> str:
   </g>
   <g class="st2">
     <circle cx="30" cy="118" r="3.5" fill="#f2cc60"/>
-    {txt(42, 122, "ZOOMED 2.55×  ·  1-HOP CALL GRAPH + MEMIR MEMORY", cls="sans", size=10.2, fill="#f2cc60", weight="700")}
+    {txt(42, 122, "ZOOMED 2.55×  ·  2-HOP IMPACT GRAPH + MEMIR MEMORY", cls="sans", size=10.2, fill="#f2cc60", weight="700")}
     {txt(542, 122, "4 CALLERS + RULES", cls="mono", size=9.6, fill="#d2a8ff", weight="600", anchor="end")}
   </g>
   <g class="st3">
@@ -1195,12 +1195,12 @@ def build_svg() -> str:
   <g class="st2">
     {box(16, 522, 928, 36, "#221a0d", "#d29922", rx=8, sw=1.2)}
     <circle cx="34" cy="540" r="4" fill="#f2cc60"/>
-    {txt(48, 544, "2. DEEP DIVE: AI zooms into ApplyDamage via cm_read(callers:) — instantly mapping all 4 callers, 2 callees, and saved !RULE / !BUG memory.", cls="sans", size=11.1, fill="#f2cc60", weight="600")}
+    {txt(48, 544, "2. DEEP DIVE: AI zooms into ApplyDamage via cm_read(impact:) — mapping 2-hop callers, callees, and saved !RULE / !BUG memory.", cls="sans", size=11.1, fill="#f2cc60", weight="600")}
   </g>
   <g class="st3">
     {box(16, 522, 928, 36, "#0d251b", "#3fb950", rx=8, sw=1.2)}
     <circle cx="34" cy="540" r="4" fill="#56d364"/>
-    {txt(48, 544, "3. ATOMIC FIX + VERIFY: AI invokes py_exec once to patch CombatService + BossAI, save undo snapshot, and pass 26/26 tests automatically.", cls="sans", size=11.1, fill="#7ee787", weight="600")}
+    {txt(48, 544, "3. ATOMIC FIX + CHECKPOINT: AI invokes py_exec once to patch 2 files, pass 26/26 tests, and save .memir/checkpoint.ir for /compact.", cls="sans", size=11.1, fill="#7ee787", weight="600")}
   </g>
   <g class="st4">
     {box(16, 522, 928, 36, "#0e291d", "#56d364", rx=8, sw=1.3)}
@@ -1211,8 +1211,8 @@ def build_svg() -> str:
   <!-- Bottom Chrome Footer -->
   <path d="M 1 566 L 959 566 L 959 588 Q 959 599 948 599 L 12 599 Q 1 599 1 588 Z" fill="#131820"/>
   <line x1="0" y1="566" x2="960" y2="566" stroke="#262c36"/>
-  {txt(20, 587, "github.com/memir-dev/CodeModeAgy · Zero-Dependency MCP Server (Python 3.8+ stdlib)", cls="mono", size=10.5, fill="#8b949e")}
-  {txt(940, 587, "Antigravity · Claude Code · Cursor · Codex", cls="sans", size=10.8, fill="#58a6ff", weight="600", anchor="end")}
+  {txt(20, 587, "github.com/memir-dev/MemIR-MCP · 0 Deps (Python 3.8+ stdlib) · 749 resident tok", cls="mono", size=10.2, fill="#8b949e")}
+  {txt(940, 587, "Claude Code · Cursor · Codex · Antigravity · +6", cls="sans", size=10.5, fill="#58a6ff", weight="600", anchor="end")}
 </svg>
 """
 

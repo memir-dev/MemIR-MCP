@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Unit tests for CodeModeAgy server mode / sandbox flag parsing (incl. the `--guard` alias)."""
+"""Unit tests for MemIR-MCP server mode / sandbox flag parsing (incl. the `--guard` alias)."""
 from __future__ import annotations
 
 import os

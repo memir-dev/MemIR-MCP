@@ -1,4 +1,4 @@
-# CodeModeAgy v1.3.3 (`cm_read` + `py_exec`) — Split-Privilege, MemIR & Context-Budget Routing
+# MemIR-MCP v1.4.0 (`cm_read` + `py_exec`) — Split-Privilege, MemIR & Context-Budget Routing
 
 > **Golden Rule:** Built-in `read_file` is locally allowlisted (**0 ms cloud review**, `<=800L` / `46 KB`). Use parallel `read_file` for `1–2` known small files in 1 step. For batched reads/searches/maps/slices/diffs, Plan Mode, or read-only workers, use **`cm_read`** (`readOnlyHint: true`, 0 exec). For multi-file edits + `verify`, `.venv` `run_checks`, or RAM logic, use **`py_exec`**.
 

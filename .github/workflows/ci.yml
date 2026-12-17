@@ -37,7 +37,7 @@ jobs:
       - name: Run MemIR v1.1 unit, translator & MCP test suite
         run: python -u tests/test_memir.py
 
-      - name: Run MemIR v2.0 & CodeModeAgy v1.3 ergonomics test suite
+      - name: Run MemIR v2.0 & MemIR-MCP v1.3 ergonomics test suite
         run: python -u tests/test_memir_v2.py
 
       - name: Run Remote Streamable HTTP & Sandbox MCP test suite
@@ -53,7 +53,11 @@ jobs:
       - name: Run Context & Cache Guard, cm_read dedup & auto-checkpoint suite
         run: python -u tests/test_context_guard.py
 
+      - name: Run Multi-Agent installer & Claude Code hook suite
+        run: python -u tests/test_multi_agent.py
+
       - name: Verify installer & doctor health check
         run: |
           python -u install_antigravity.py --write
           python -u install_antigravity.py --doctor
+          python -u install_agents.py --detect

@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Comprehensive regression suite for CodeModeAgy Context & Cache Guard, cm_read dedup & auto-checkpoint."""
+"""Comprehensive regression suite for MemIR-MCP Context & Cache Guard, cm_read dedup & auto-checkpoint."""
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -373,9 +373,9 @@ class TestContextGuardAndCache(unittest.TestCase):
             sizes = {t["name"]: len(json.dumps(t, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) for t in tools}
             for nm, sz in sizes.items():
                 self.assertLessEqual(sz, 1280, (nm, sz))
-            # Ensure zero schema bloat (identical to v1.3.1 baseline: cm_read=1236, py_exec=1140, py_reset=490 -> 2866B)
-            self.assertEqual(sizes, {"cm_read": 1236, "py_exec": 1140, "py_reset": 490})
-            self.assertEqual(sum(sizes.values()), 2866)
+            # Ensure zero schema bloat (MemIR-MCP: cm_read=1236, py_exec=1138, py_reset=488 -> 2862B sum / 2866B JSON array)
+            self.assertEqual(sizes, {"cm_read": 1236, "py_exec": 1138, "py_reset": 488})
+            self.assertEqual(sum(sizes.values()), 2862)
 
             slice_args = {"op": "slices", "cwd": self.repo, "ranges": ["src/big_module.py:1-120"]}
             # Hit 1 -> FULL output (>= 1500B)
@@ -689,7 +689,7 @@ class TestContextGuardAndCache(unittest.TestCase):
                 return json.loads(line)
 
             init = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e"}})
-            self.assertEqual(init["result"]["serverInfo"]["version"], "1.3.3")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.0")
 
             # E2E 3 consecutive cm_read(op="slices") >= 1500B: 1=FULL, 2=STUB, 3=FULL (2nd-hit auto-heal)
             s_args = {"op": "slices", "cwd": self.repo, "ranges": ["src/big_module.py:1-120"]}

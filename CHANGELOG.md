@@ -1,9 +1,23 @@
 # Changelog
 
-All notable changes to CodeModeAgy are documented here.
+All notable changes to MemIR-MCP (formerly CodeModeAgy) are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
+
+## [1.4.0] - 2026-12-17
+
+### Added
+- **Unified Multi-Agent Installer & Doctor (`install_agents.py`, 0 external deps, Python 3.8+ stdlib):**
+  - Supports **10 AI coding hosts** via one CLI (`--detect`, `--write`, `--dry-run`, `--uninstall`, `--doctor`, `--scope user|project`, `--workspace-root`, `--python`, `--readonly` / `--sandbox` / `--split` / `--minimal`): `antigravity` (thin wrapper to `install_antigravity.py`), `claude-code`, `cursor`, `codex`, `gemini-cli`, `windsurf`, `opencode`, `vscode`, `claude-desktop`, and `roo-code`.
+  - **Host-tailored compact routing rules (`~1.5–2.6 KB`):** Uses each agent's native tool names (`Read`/`Edit`/`Bash` for Claude Code, `apply_patch`/shell for Codex, `.mdc` frontmatter for Cursor, etc.), automatically omits `py_exec` guidance under `--readonly`, adds explicit `cwd="<project_root>"` guidance on user-scope installs without `--workspace-root`, and uses `<!-- BEGIN MEMIR-MCP -->` / `<!-- END MEMIR-MCP -->` markers (auto-migrating legacy `CODEMODEAGY` markers) (auto-deleting empty orphan files on `--uninstall` while preserving user-authored content).
+  - **Cross-platform safety & config hygiene:** Resolves `--workspace-root` to `os.path.realpath`; defaults `claude-desktop` safely to `--readonly` unless `--workspace-root` is explicitly provided (failing closed if `--sandbox`/`--split` is requested without `--workspace-root`); escapes Windows paths in Codex `config.toml` (`\\`) on a fresh top-level `[mcp_servers.code-mode]` table; fails closed on JSONC files containing `//` or `/* */` comments (printing a ready-to-paste snippet) while safely supporting trailing-comma-only files; registers Claude Code project hooks in `.claude/settings.local.json`; isolates `gemini-cli` strictly from Antigravity plugin files; avoids orphan `~/.cursor/rules/*.mdc` files; and only touches existing Roo Code `globalStorage` on `--scope user`.
+- **Native Claude Code `SessionStart` Hook (`claude_code_hook.py`, `< 20 ms`, 0 disk writes):**
+  - `source: "startup" | "resume"`: injects a compact `<= 1,500 B` workspace snapshot (git status, stack manifests, 2-level layout, mode-aware routing hint).
+  - `source: "compact"`: injects a 1-shot `<= 1,500 B` post-compaction restore bundle from `.memir/memory.ir`, `.memir/checkpoint.ir`, and `.memir/tasks/` passed through `context_guard.py`'s secret/`.env`/`.git`/symlink filters (zero prefix cache-bust).
+  - `source: "clear"`: emits nothing to honor explicit context resets.
+  - Supports `--readonly` (never mentions `py_exec`), uses Windows `cmd.exe /s /c`-safe quoted command formatting (`"<python>" -u "<hook>" --mode ...`), and fails open silently on invalid inputs.
+- `tests/test_multi_agent.py` (9-group suite covering all 10 hosts, Windows TOML parsing via `tomllib`, JSONC fail-closed, `claude-desktop` safe defaults, `gemini-cli`/Antigravity isolation, POSIX `shlex.quote` & Windows shell metacharacter guards, live native-shell execution of space-containing hook paths, and all 4 Claude Code `SessionStart` sources; added to CI).
 
 ## [1.3.3] - 2026-12-16
 
@@ -128,14 +142,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - First public release: split-privilege `cm_read` (static, zero-exec) + persistent `py_exec` REPL, `--readonly`/`--minimal` modes, mega-diff top dirs, Python/Luau outline signatures, `files:`/`count:` search, Swarm worktree isolation with a 16-session LRU pool, and the self-contained plugin sandbox CLI.
 
-[1.3.3]: https://github.com/memir-dev/CodeModeAgy/compare/v1.3.2...v1.3.3
-[1.3.2]: https://github.com/memir-dev/CodeModeAgy/compare/v1.3.1...v1.3.2
-[1.3.1]: https://github.com/memir-dev/CodeModeAgy/compare/v1.3.0...v1.3.1
-[1.3.0]: https://github.com/memir-dev/CodeModeAgy/compare/v1.2.1...v1.3.0
-[1.2.1]: https://github.com/memir-dev/CodeModeAgy/compare/v1.2.0...v1.2.1
-[1.2.0]: https://github.com/memir-dev/CodeModeAgy/compare/4504cba...v1.2.0
-[1.1.2]: https://github.com/memir-dev/CodeModeAgy/compare/0a5676b...4504cba
-[1.1.1]: https://github.com/memir-dev/CodeModeAgy/compare/fc2e1d8...0a5676b
-[1.1.0]: https://github.com/memir-dev/CodeModeAgy/compare/1ec51b9...fc2e1d8
-[1.0.1]: https://github.com/memir-dev/CodeModeAgy/compare/9003220...1ec51b9
-[1.0.0]: https://github.com/memir-dev/CodeModeAgy/commit/9003220
+[1.4.0]: https://github.com/memir-dev/MemIR-MCP/compare/v1.3.3...v1.4.0
+[1.3.3]: https://github.com/memir-dev/MemIR-MCP/compare/v1.3.2...v1.3.3
+[1.3.2]: https://github.com/memir-dev/MemIR-MCP/compare/v1.3.1...v1.3.2
+[1.3.1]: https://github.com/memir-dev/MemIR-MCP/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/memir-dev/MemIR-MCP/compare/v1.2.1...v1.3.0
+[1.2.1]: https://github.com/memir-dev/MemIR-MCP/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/memir-dev/MemIR-MCP/compare/4504cba...v1.2.0
+[1.1.2]: https://github.com/memir-dev/MemIR-MCP/compare/0a5676b...4504cba
+[1.1.1]: https://github.com/memir-dev/MemIR-MCP/compare/fc2e1d8...0a5676b
+[1.1.0]: https://github.com/memir-dev/MemIR-MCP/compare/1ec51b9...fc2e1d8
+[1.0.1]: https://github.com/memir-dev/MemIR-MCP/compare/9003220...1ec51b9
+[1.0.0]: https://github.com/memir-dev/MemIR-MCP/commit/9003220

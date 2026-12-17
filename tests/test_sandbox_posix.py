@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""POSIX-only regression tests for the CodeModeAgy `--sandbox` path resolver.
+"""POSIX-only regression tests for the MemIR-MCP `--sandbox` path resolver.
 
 Covers audit finding NEW-1: on POSIX the kernel expands symlinks left-to-right
 *before* evaluating `..`, so a pre-existing in-workspace symlink such as

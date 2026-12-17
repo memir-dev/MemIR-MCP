@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Installer & diagnostics for CodeModeAgy MCP server and plugin rules.
+"""Installer & diagnostics for MemIR-MCP server and plugin rules.
 
 Usage:
   python install_antigravity.py                       # Dry run: print JSON snippet & detected paths
@@ -591,7 +591,7 @@ def do_doctor():
     if os.path.isfile(plugin_cli):
         try:
             cp = subprocess.run([PYTHON, "-u", plugin_cli, "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
-            cli_ok = cp.returncode == 0 and "CodeModeAgy CLI" in cp.stdout
+            cli_ok = cp.returncode == 0 and "MemIR-MCP CLI" in cp.stdout
             cli_detail = plugin_cli if cli_ok else (cp.stderr.strip() or "exit %d" % cp.returncode)
         except Exception as exc:
             cli_detail = str(exc)

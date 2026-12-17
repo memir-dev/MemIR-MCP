@@ -1,17 +1,17 @@
-# Security Policy — CodeModeAgy
+# Security Policy — MemIR-MCP
 
 ## Supported Versions
 
 | Version | Supported |
 |---|---|
-| `1.1.x` | Yes |
-| `< 1.1.0` | No (upgrade to latest `1.1.x` for symlink/junction, secret-file, and `--workspace-root` hardening) |
+| `1.4.x` | Yes |
+| `< 1.4.0` | No (upgrade to latest `1.4.x` for symlink/junction, secret-file, and `--workspace-root` hardening) |
 
 ---
 
 ## Security Architecture & Trust Boundaries
 
-CodeModeAgy uses an explicit **split-privilege architecture** so MCP hosts (Claude Desktop, Claude Code, Google Antigravity, Cursor, Codex) can separate safe read-only code navigation from local execution:
+MemIR-MCP uses an explicit **split-privilege architecture** so MCP hosts (Claude Desktop, Claude Code, Google Antigravity, Cursor, Codex) can separate safe read-only code navigation from local execution:
 
 1. **Static Read-Only Surface (`cm_read`, `ir_read`):**
    - Annotated with `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`.
@@ -43,7 +43,7 @@ CodeModeAgy uses an explicit **split-privilege architecture** so MCP hosts (Clau
       "command": "python",
       "args": [
         "-u",
-        "/path/to/CodeModeAgy/server.py",
+        "/path/to/MemIR-MCP/server.py",
         "--readonly",
         "--workspace-root",
         "/path/to/your/project"
@@ -62,7 +62,7 @@ CodeModeAgy uses an explicit **split-privilege architecture** so MCP hosts (Clau
       "command": "python",
       "args": [
         "-u",
-        "/path/to/CodeModeAgy/server.py",
+        "/path/to/MemIR-MCP/server.py",
         "--workspace-root",
         "/path/to/your/project"
       ]
@@ -79,7 +79,7 @@ For untrusted third-party repositories where you still want `py_exec`, run the M
 
 Please **do not** disclose security vulnerabilities in public GitHub issues.
 
-- Report privately via **GitHub Security Advisories**: https://github.com/memir-dev/CodeModeAgy/security/advisories/new
+- Report privately via **GitHub Security Advisories**: https://github.com/memir-dev/MemIR-MCP/security/advisories/new
 - Include: affected version/commit, OS & Python version, reproduction steps or PoC, and potential impact.
 - We aim to acknowledge reports within **72 hours** and release a verified fix promptly.
 
