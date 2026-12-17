@@ -1,0 +1,57 @@
+name: Feature Request
+description: Propose a new capability or ergonomic improvement for MemIR-MCP
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        MemIR-MCP keeps **zero third-party runtime dependencies** (Python `>= 3.8` stdlib only) and guards its compact `tools/list` schema budget (`2,866 B` / `749` `o200k_base` tokens in `--split`). Please include both the real-world problem and any expected schema/layer impact below.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Real-World Problem
+      description: What concrete workflow, language, or token/latency bottleneck are you hitting?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Sketch the behavior, CLI flags, helper signature, or MemIR operation you have in mind.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: layer
+    attributes:
+      label: Architectural Scope
+      description: Which layer of MemIR-MCP does this belong in?
+      options:
+        - Core (server.py / worker.py / cm_helpers.py / memir/)
+        - Optional (context_guard.py / claude_code_hook.py / install_agents.py / install_antigravity.py)
+        - Experimental (http_server.py / benchmarks / new transport)
+        - Docs / Accessibility
+    validations:
+      required: true
+
+  - type: textarea
+    id: schema_impact
+    attributes:
+      label: "Impact on tools/list Schema Token Budget & Dependencies"
+      description: "Will this add tools, parameters, or description bytes to tools/list? Can it be implemented using Python >= 3.8 stdlib only?"
+      placeholder: |
+        - `tools/list` byte/token impact: 0 B (helper-only) / +N B (reason...)
+        - Runtime dependencies: Python stdlib only
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or simpler options you evaluated.
+    validations:
+      required: false

@@ -1,0 +1,104 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in MemIR-MCP
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **MemIR-MCP**.
+        **Privacy reminder:** Never paste `.env` contents, API keys, Bearer tokens, credentials, or private repository secrets into issue descriptions or logs.
+        If this is a security vulnerability, **do not** open a public issue — report it privately via [SECURITY.md](https://github.com/memir-dev/MemIR-MCP/blob/main/SECURITY.md).
+
+  - type: dropdown
+    id: mcp_host
+    attributes:
+      label: MCP Host
+      description: Which AI coding host or client were you using?
+      options:
+        - Claude Code
+        - Cursor
+        - Codex
+        - Google Antigravity
+        - Gemini CLI
+        - Windsurf
+        - OpenCode
+        - VS Code
+        - Claude Desktop
+        - Roo Code
+        - HTTP (Streamable HTTP)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: python_version
+    attributes:
+      label: Python Version
+      description: Output of `python --version`
+      placeholder: "e.g., Python 3.12.7"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: server_mode
+    attributes:
+      label: Server Mode
+      description: How was MemIR-MCP started?
+      options:
+        - "--split (default)"
+        - "--readonly"
+        - "--sandbox / --guard"
+        - "--http"
+        - "--minimal"
+        - "Standalone memir/server.py"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: MemIR-MCP Version or Commit
+      placeholder: "e.g., v1.4.0 or git commit SHA"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands, MCP tool calls, or repo structure needed to reproduce the issue.
+      placeholder: |
+        1. Start server with `python -u server.py --split --workspace-root ...`
+        2. Call `cm_read(op=...)` or `py_exec(code=...)`
+        3. Observe error...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs / Traceback
+      description: Paste relevant output here. Redact `.env` values, tokens, auth headers, and private local paths first.
+      render: text
+    validations:
+      required: false
