@@ -176,9 +176,9 @@ class TestContextGuardAndCache(unittest.TestCase):
         self.assertIn("High Cache-Tax Zone", sm2["metadata"]["user_markdown"])
         self.assertIn("Cold-Cache Miss", sm2["metadata"]["user_markdown"])
 
-        # 4) Idle >= 270s TTL cliff at 235K -> systemMessage STILL ""
+        # 4) Idle >= 270s (< 300s cold breaker) TTL cliff at 235K -> systemMessage STILL ""
         _write_jsonl(tp, [_make_step(3, t0 + 30, 5000, 230000)])
-        r3 = context_guard.handle_pre_invocation(payload, now_ts=t0 + 330)
+        r3 = context_guard.handle_pre_invocation(payload, now_ts=t0 + 315)
         sm3 = r3["injectSteps"][0]["systemMessage"]
         self.assertEqual(sm3["systemMessage"], "")
         self.assertIn("Cache TTL Cliff", sm3["metadata"]["user_markdown"])
@@ -547,6 +547,8 @@ class TestContextGuardAndCache(unittest.TestCase):
         self.assertIn("code-mode-context-guard", hdata)
         self.assertIn("PreInvocation", hdata["code-mode-context-guard"])
         self.assertIn("PreToolUse", hdata["code-mode-context-guard"])
+        self.assertIn("Stop", hdata["code-mode-context-guard"])
+        self.assertIn("call_mcp_tool", hdata["code-mode-context-guard"]["PreToolUse"][0]["matcher"])
 
         p_doc = subprocess.run([sys.executable, "-u", inst_script, "--doctor"], env=inst_env, capture_output=True, text=True, timeout=25)
         self.assertEqual(p_doc.returncode, 0, p_doc.stdout + p_doc.stderr)
@@ -689,7 +691,7 @@ class TestContextGuardAndCache(unittest.TestCase):
                 return json.loads(line)
 
             init = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e"}})
-            self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.0")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.1")
 
             # E2E 3 consecutive cm_read(op="slices") >= 1500B: 1=FULL, 2=STUB, 3=FULL (2nd-hit auto-heal)
             s_args = {"op": "slices", "cwd": self.repo, "ranges": ["src/big_module.py:1-120"]}

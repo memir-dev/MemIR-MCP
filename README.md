@@ -6,7 +6,7 @@ Local zero-dependency MCP server combining a read-only ASCII RepoMap (`cm_read`)
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#install)
-[![Version 1.4.0](https://img.shields.io/badge/version-1.4.0-2ea44f)](#tools-and-helpers)
+[![Version 1.4.1](https://img.shields.io/badge/version-1.4.1-2ea44f)](#tools-and-helpers)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#security-and-limits)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -32,7 +32,7 @@ Works over stdio with Claude Code, Cursor, Codex, Google Antigravity, Gemini CLI
 
 Agent sessions usually slow down on three mechanical problems: heavy MCP `tools/list` schemas eating thousands of context tokens before the first prompt, blind grep loops across noisy repositories, and serial tool calls that dump huge logs into chat history.
 
-`MemIR-MCP` splits exploration from execution. The agent reads structure cheaply through `cm_read` (with session-level SHA-1 dedup so repeated reads return a ~150 B stub instead of re-printing 6 KB) and batches multi-file patches plus tests in a single `py_exec` call. When you run `/compact`, `.memir/checkpoint.ir` and `.memir/memory.ir` keep the modified files, last test result, and project rules so the next turn picks up without re-scanning the repo.
+`MemIR-MCP` splits exploration from execution. The agent reads structure cheaply through `cm_read` (with session-level SHA-1 dedup so repeated reads return a ~150 B stub instead of re-printing 6 KB) and batches multi-file patches plus tests in a single `py_exec` call. Optional lifecycle hooks (`v1.4.1`) also protect your prompt-cache budget: a detached desktop toast warns 90s before the 5-minute TTL cliff so you can Warm `/compact`, a `$0.00` **Cold-Cache Circuit Breaker** pauses accidental 1-line prompts after idle TTL expiry (`>= 180K` context, bypassable anytime with `!` or re-submitting within 120s), a `>= 120K` **GUI/Browser Isolation Gate** warns before running multi-step `cua-driver`/Playwright bursts on heavy code history, and a secret-scrubbed **`session_handoff.ir`** (`<= 4,200 B`, `$0.00` LLM tokens, carrying 1-shot `@pending_prompt`, `@active_files`, 5 recent prompts, and recent outcomes inside a `<= 5.5 KB` `SessionStart` snapshot) lets you open a **New Chat** and type `.` (`~$0.02`) instead of paying `~$1.20` for a cold `/compact`.
 
 ---
 
@@ -85,7 +85,7 @@ Requires Python `>= 3.8` (no packages to install). Installing [ripgrep (`rg`)](h
 
 ### Multi-agent installer (10 hosts)
 
-`install_agents.py` previews changes by default (`--dry-run`). Pass `--write` to apply. It backs up touched files to `~/.memir-mcp/backups/`, writes host-native routing rules, wires Claude Code's `SessionStart` hook (`startup`, `resume`, and post-`/compact` restore), and migrates old `CODEMODEAGY` rule markers automatically.
+`install_agents.py` previews changes by default (`--dry-run`). Pass `--write` to apply. It backs up touched files to `~/.memir-mcp/backups/`, writes host-native routing rules, wires Claude Code's `SessionStart` + `UserPromptSubmit` + `Stop` hooks (auto-resume `session_handoff.ir`, post-`/compact` restore, and `$0.00` Cold-Cache Circuit Breaker), and migrates old `CODEMODEAGY` rule markers automatically.
 
 ```bash
 git clone https://github.com/memir-dev/MemIR-MCP.git
@@ -100,7 +100,7 @@ python install_agents.py --agent claude-code,cursor --doctor                    
 python install_agents.py --agent claude-code --uninstall                         # Remove cleanly (keeps your own rules)
 ```
 
-Supported `--agent` targets: `antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, `windsurf`, `opencode`, `vscode`, `claude-desktop`, `roo-code`. Pass `--no-hooks` to skip the Claude Code hook, or `--python python3` for portable project configs.
+Supported `--agent` targets: `antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, `windsurf`, `opencode`, `vscode`, `claude-desktop`, `roo-code`. Pass `--no-hooks` to skip Claude Code hooks, `--cache-ttl <sec>` / `--no-cold-breaker` / `--no-toast` to tune cache guards, or `--python python3` for portable project configs.
 
 <details>
 <summary>Manual JSON config (any stdio MCP host)</summary>
@@ -168,10 +168,11 @@ curl -fsSL https://raw.githubusercontent.com/memir-dev/MemIR-MCP/main/install.sh
 
 Persisted mode flags:
 ```bash
-python install_antigravity.py --write --readonly  # cm_read only
-python install_antigravity.py --write --lazy      # 0 B eager budget; immune to eviction
-python install_antigravity.py --write --eager     # Direct mcp_code-mode_py_exec calls
-python install_antigravity.py --uninstall         # Backs up config & plugin before removal
+python install_antigravity.py --write --readonly               # cm_read only (0 repo writes)
+python install_antigravity.py --write --lazy                   # 0 B eager budget; immune to eviction
+python install_antigravity.py --write --eager                  # Direct mcp_code-mode_py_exec calls
+python install_antigravity.py --write --cache-ttl 3600         # Tune cache TTL (or --no-cold-breaker / --no-toast)
+python install_antigravity.py --uninstall                      # Backs up config & plugin before removal
 ```
 
 `--auto` picks `eager` when you have fewer than 8 MCP servers configured and `lazy` (`call_mcp_tool`) at 8 or more, avoiding `customization_budget` eviction. Open a new chat or restart Antigravity after installing.
@@ -323,6 +324,12 @@ Full details are in [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md).
 | `CODEMODE_ALLOWED_HOSTS` / `_ORIGINS` | loopback default \| CSV | Allowed `Host` / `Origin` values in `--http` mode |
 | `CODEMODE_HTTP_RPM` | `120` (default) | Per-IP rate limit (requests/min) in `--http` mode |
 | `CODEMODE_TOOL_LOADING` | `auto` (default) \| `eager` \| `lazy` | Override Antigravity tool loading mode during install |
+| `CODEMODE_CACHE_TTL_SECONDS` | `300` (default, 5m) \| `<sec>` | Idle prompt-cache TTL for Cold-Cache Circuit Breaker & Warm-Compact Toast |
+| `CODEMODE_COLD_BREAKER_TOKENS` | `180000` (default) \| `0` (off) | Context threshold for `$0.00` Cold-Cache Circuit Breaker |
+| `CODEMODE_GUI_GATE_TOKENS` | `120000` (default) \| `0` (off) | Context threshold for `PreToolUse` GUI/browser isolation gate |
+| `CODEMODE_TTL_TOAST` | `1` (default) \| `0` (off) | Enable/disable detached OS desktop toast ~90s before TTL expiry |
+| `CODEMODE_HANDOFF_TTL_HOURS` | `24` (default) \| `<hours>` | Max age for auto-resuming `session_handoff.ir` on `New Chat` |
+| `CODEMODE_NO_CLIPBOARD` | `0` (default) \| `1` (off) | Disable copying cold-blocked user prompts to OS clipboard |
 | `CODE_MODE_ALLOW_OUTSIDE_CWD` | `0` (default) \| `1` | Allow `apply_edits` outside `cwd` (disabled under `--workspace-root`/`--sandbox`) |
 | `MEMIR_WORKSPACE_ROOT` | unset \| `<dir>` | Pin standalone `memir/server.py` to one workspace root |
 | `PYTHONUTF8` | `1` (auto-set in workers) | Keep UTF-8 I/O consistent on Windows |
@@ -363,10 +370,11 @@ python -u test_client.py               # 43-group MCP JSON-RPC, Swarm, --sandbox
 python -u tests/test_memir.py          # 11-group MemIR call-graph, cache, handoff, translator & privacy suite
 python -u tests/test_memir_v2.py       # 11-group MemIR v2 (5-lang multi-line sigs, 2-hop impact, RAM cache, 4kL map)
 python -u tests/test_http_mcp.py       # Streamable HTTP, Bearer auth, DNS-rebinding & HTTP sandbox suite
-python -u tests/test_context_guard.py  # 10-group Context & Cache Guard + .memir/checkpoint.ir suite
-python -u tests/test_multi_agent.py    # 9-group 10-host installer, Codex TOML, JSONC & Claude Code SessionStart hook
-python -u tests/test_modes.py          # Server mode & flag parsing
-python -u tests/test_sandbox_posix.py  # POSIX-only: --sandbox symlink + '..' traversal test
+python -u tests/test_context_guard.py     # 10-group Context & Cache Guard + .memir/checkpoint.ir suite
+python -u tests/test_multi_agent.py       # 9-group 10-host installer, Codex TOML, JSONC & Claude Code hooks
+python -u tests/test_cold_cache_guard.py  # 6-group Cold-Cache Breaker, secret-scrubbed handoff, GUI gate & TTL watcher
+python -u tests/test_modes.py             # Server mode & flag parsing
+python -u tests/test_sandbox_posix.py     # POSIX-only: --sandbox symlink + '..' traversal test
 ```
 
 GitHub Actions CI runs on a 5-job matrix (`ubuntu-latest` and `windows-latest` with Python `3.10` and `3.12`, plus `macos-latest` with Python `3.12`).

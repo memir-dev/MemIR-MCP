@@ -1,4 +1,4 @@
-# MemIR-MCP v1.4.0 (`cm_read` + `py_exec`) — Split-Privilege, MemIR & Context-Budget Routing
+# MemIR-MCP v1.4.1 (`cm_read` + `py_exec`) — Split-Privilege, MemIR & Context-Budget Routing
 
 > **Golden Rule:** Built-in `read_file` is locally allowlisted (**0 ms cloud review**, `<=800L` / `46 KB`). Use parallel `read_file` for `1–2` known small files in 1 step. For batched reads/searches/maps/slices/diffs, Plan Mode, or read-only workers, use **`cm_read`** (`readOnlyHint: true`, 0 exec). For multi-file edits + `verify`, `.venv` `run_checks`, or RAM logic, use **`py_exec`**.
 
@@ -14,9 +14,11 @@
 ## Context & Cache Discipline (Economic 160K Ceiling)
 
 1. **2-Step Trace (No Serial Read Streaks):** On `>=15`-file repos, never chain `>2` sequential single-file reads. Step 1: `cm_read(op="map", pattern="impact:<sym>")` (2-hop callers + tests). Step 2: batch all target bodies in 1 `cm_read(op="slices", ranges=["f1:fn1", "f2:fn2", ...], max_chars=24000)`.
-2. **File-Pointer Swarm (Cut 90% Coordinator `Out` & Board Bloat):** Before `/swarm`, write full specs into `.memir/tasks/<worker>.md` in 1 batch, then send ONLY a **2-line file pointer** in `swarm` / `post_message` (never paste long specs into board messages). Require every worker to write detailed logs/reports to `.memir/tasks/<worker>.out.md` and post `<=8` summary lines + file path to the board. Prefer `/compact` before `/swarm` when context `>=170K`.
-3. **Batch Edits & Capped Checks:** Avoid scattered multi-turn `edit_file` streaks; group `>=2` hunks/files + `verify` into 1 `py_exec` `apply_edits(...)` call (when `py_exec` is enabled). Run verbose test/build commands through `py_exec` `run_checks()` instead of raw `run_command` to prevent stdout spills.
-4. **Compact & Resume (`checkpoint.ir` + `handoff:`):** `apply_edits`/`undo_edits`/`run_checks` auto-update `.memir/checkpoint.ir` (`<=1.2 KB`, disabled in `--readonly`). After `/compact`, resume from the injected checkpoint (or call 1 `cm_read(op="map", pattern="handoff:<task>")` on any MCP host); never re-read unchanged files. Identical `cm_read` calls dedup automatically (re-call once to force full output).
+2. **File-Pointer Swarm (Cut 90% Board Bloat):** Write worker specs to `.memir/tasks/<worker>.md` in 1 batch and send ONLY a 2-line file pointer in `swarm`/`post_message`. Workers write logs to `.memir/tasks/<worker>.out.md` and post `<=8` summary lines. Prefer `/compact` before `/swarm` at `>=170K`.
+3. **Batch Edits & Capped Checks:** Group `>=2` hunks/files + `verify` into 1 `py_exec` `apply_edits(...)` call (when enabled). Run verbose test/build suites via `py_exec` `run_checks()` instead of raw `run_command`.
+4. **Compact & Resume (`checkpoint.ir` + `handoff:`):** `apply_edits`/`undo_edits`/`run_checks` auto-update `.memir/checkpoint.ir` (`<=1.2 KB`, off in `--readonly`). After `/compact`, resume from the injected checkpoint (or `cm_read(op="map", pattern="handoff:<task>")`); never re-read unchanged files. Identical `cm_read` calls dedup automatically (re-call once for full output).
+5. **Warm `/compact` vs Cold `New Chat` (`@pending_prompt`):** Never run `/compact` after an idle TTL expiry (`>5m` on `>=180K`); open a **New Chat** — `session_handoff.ir` auto-resumes via `SessionStart`. If `[prior-session handoff]` includes `@pending_prompt` and the user sends `.`, `ok`, or `tiep`/`tiếp`, execute `@pending_prompt` immediately using restored `@active_files`/`@state`.
+6. **Mega-Turn Stage Boundary:** On multi-stage turns (`>40` tool steps on high context), persist state to `.memir/` and pause at stage boundaries (after unit tests pass, before GUI/browser runs or long benchmarks) so the user can Warm `/compact`.
 
 ## Quick Signatures & Rules
 

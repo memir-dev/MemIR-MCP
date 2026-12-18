@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Zero-dependency helper library for MemIR-MCP v1.4.0.
+"""Zero-dependency helper library for MemIR-MCP v1.4.1.
 
 Preloaded into persistent `py_exec` sessions by `worker.py` (and runnable via CLI):
   - Search & navigation : find_files, grep, fuzzy_files, git, batch_search, tree (.gitignore-aware)
@@ -4672,7 +4672,7 @@ def _main_cli(argv):
 
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "MemIR-MCP CLI v1.4.0 (Swarm / subagent / Terminal Sandbox fallback):\n"
+            "MemIR-MCP CLI v1.4.1 (Swarm / subagent / Terminal Sandbox fallback):\n"
             "  python cm_helpers.py [--cwd DIR] outline <file1> [file2 ...]\n"
             "  python cm_helpers.py [--cwd DIR] search  '<q1>' ['<q2>' ...] | --stdin  (prefixes: files:|count:|text:|glob:|fuzzy:|git:|regex:)\n"
             "  python cm_helpers.py [--cwd DIR] slices  '<json_specs>' | path:1-40 ... | --stdin\n"

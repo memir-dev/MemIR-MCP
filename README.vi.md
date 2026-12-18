@@ -6,7 +6,7 @@ MCP server chạy cục bộ 0 dependency, kết hợp bản đồ mã nguồn t
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#cài-đặt)
-[![Version 1.4.0](https://img.shields.io/badge/version-1.4.0-2ea44f)](#các-tool-và-helper)
+[![Version 1.4.1](https://img.shields.io/badge/version-1.4.1-2ea44f)](#các-tool-và-helper)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#bảo-mật-và-giới-hạn)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -32,7 +32,7 @@ Chạy qua stdio trên Claude Code, Cursor, Codex, Google Antigravity, Gemini CL
 
 Các phiên code với AI thường chậm và tốn token ở ba chỗ: schema `tools/list` của nhiều MCP server ngốn hàng chục nghìn token ngay trước khi chat bắt đầu, agent chạy vòng lặp grep mù trên repo hàng trăm file, và các lệnh gọi lẻ xả log dài vào lịch sử hội thoại.
 
-`MemIR-MCP` tách riêng đọc và ghi. Agent đọc cấu trúc repo rẻ qua `cm_read` (có cache dedup theo SHA-1 trong phiên để tránh in lại 6 KB khi gọi lặp), rồi gom sửa nhiều file và chạy test vào một lượt `py_exec`. Khi bạn chạy `/compact`, `.memir/checkpoint.ir` và `.memir/memory.ir` giữ lại danh sách file vừa sửa, kết quả test gần nhất và các quy ước dự án để phiên sau đi tiếp mà không phải quét lại từ đầu.
+`MemIR-MCP` tách riêng đọc và ghi. Agent đọc cấu trúc repo rẻ qua `cm_read` (có cache dedup theo SHA-1 trong phiên để tránh in lại 6 KB khi gọi lặp), rồi gom sửa nhiều file và chạy test vào một lượt `py_exec`. Tầng hook tùy chọn (`v1.4.1`) bảo vệ trực diện hóa đơn prompt-cache: thông báo desktop ngầm nhắc trước vách đá TTL 90 giây để kịp bấm Warm `/compact`, **Cầu dao Cache Lạnh (`$0.00`)** chặn các câu hỏi ngắn sau khi nghỉ quá TTL (`>= 180K`, vượt mượt bất kỳ lúc nào bằng dấu `!` đầu câu hoặc gửi lại trong 120s), **Cổng cách ly GUI/Browser (`>= 120K`)** cảnh báo trước khi chạy `cua-driver`/Playwright trên nền code nặng, và **`session_handoff.ir`** (`<= 4,200 B`, đã lọc secret, tốn `$0.00` token, giữ trọn `@pending_prompt` 1-shot, `@active_files`, 5 prompt gần nhất và kết luận phiên trước trong gói `SessionStart <= 5.5 KB`) giúp bạn mở **New Chat** rồi gõ `.` (`~$0.02`) thay vì mất `~$1.20` gõ `/compact` lạnh.
 
 ---
 
@@ -85,7 +85,7 @@ Cần Python `>= 3.8` (không cần cài gói ngoài). Có sẵn [ripgrep (`rg`)
 
 ### Bộ cài chung cho 10 agent
 
-Mặc định `install_agents.py` chỉ chạy thử (`--dry-run`). Thêm `--write` để ghi thật. Tool tự sao lưu file cũ vào `~/.memir-mcp/backups/`, chèn quy tắc ngắn gọn theo đúng tên tool của từng host, gắn hook `SessionStart` cho Claude Code (`startup`, `resume`, và khôi phục sau `/compact`), đồng thời tự dọn marker cũ `CODEMODEAGY` khi nâng cấp.
+Mặc định `install_agents.py` chỉ chạy thử (`--dry-run`). Thêm `--write` để ghi thật. Tool tự sao lưu file cũ vào `~/.memir-mcp/backups/`, chèn quy tắc ngắn gọn theo đúng tên tool của từng host, gắn bộ 3 hook `SessionStart` + `UserPromptSubmit` + `Stop` cho Claude Code (tự nối mạch `session_handoff.ir`, khôi phục sau `/compact`, và Cầu dao Cache Lạnh `$0.00`), đồng thời tự dọn marker cũ `CODEMODEAGY` khi nâng cấp.
 
 ```bash
 git clone https://github.com/memir-dev/MemIR-MCP.git
@@ -100,7 +100,7 @@ python install_agents.py --agent claude-code,cursor --doctor                    
 python install_agents.py --agent claude-code --uninstall                         # Gỡ sạch (giữ nguyên luật của bạn)
 ```
 
-Danh sách `--agent` hỗ trợ: `antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, `windsurf`, `opencode`, `vscode`, `claude-desktop`, `roo-code`. Thêm `--no-hooks` để bỏ hook Claude Code, hoặc `--python python3` nếu muốn file cấu hình dự án dùng chung giữa nhiều máy.
+Danh sách `--agent` hỗ trợ: `antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, `windsurf`, `opencode`, `vscode`, `claude-desktop`, `roo-code`. Hỗ trợ thêm `--no-hooks`, `--cache-ttl <sec>`, `--no-cold-breaker`, `--no-toast`, hoặc `--python python3` cho cấu hình dự án đa máy.
 
 <details>
 <summary>Cấu hình JSON thủ công (cho mọi MCP stdio host)</summary>
@@ -168,10 +168,11 @@ curl -fsSL https://raw.githubusercontent.com/memir-dev/MemIR-MCP/main/install.sh
 
 Các cờ được lưu lại qua các lần cập nhật:
 ```bash
-python install_antigravity.py --write --readonly  # Chỉ mở cm_read
-python install_antigravity.py --write --lazy      # 0 B ngân sách eager; tránh bị evict
-python install_antigravity.py --write --eager     # Gọi thẳng mcp_code-mode_py_exec
-python install_antigravity.py --uninstall         # Sao lưu config & plugin rồi gỡ sạch
+python install_antigravity.py --write --readonly               # Chỉ mở cm_read (0 ghi đĩa vào repo)
+python install_antigravity.py --write --lazy                   # 0 B ngân sách eager; tránh bị evict
+python install_antigravity.py --write --eager                  # Gọi thẳng mcp_code-mode_py_exec
+python install_antigravity.py --write --cache-ttl 3600         # Tuỳ chỉnh TTL (hoặc --no-cold-breaker / --no-toast)
+python install_antigravity.py --uninstall                      # Sao lưu config & plugin rồi gỡ sạch
 ```
 
 `--auto` tự chọn `eager` khi máy cài dưới 8 MCP server và `lazy` (`call_mcp_tool`) khi có từ 8 server trở lên để không vượt `customization_budget`. Mở chat mới hoặc khởi động lại Antigravity sau khi cài.
@@ -323,6 +324,12 @@ Xem chi tiết đầy đủ tại [PRIVACY.md](PRIVACY.md) và [SECURITY.md](SEC
 | `CODEMODE_ALLOWED_HOSTS` / `_ORIGINS` | mặc định loopback \| CSV | Danh sách `Host` / `Origin` hợp lệ cho `--http` |
 | `CODEMODE_HTTP_RPM` | `120` (mặc định) | Giới hạn request/phút theo IP ở chế độ `--http` |
 | `CODEMODE_TOOL_LOADING` | `auto` (mặc định) \| `eager` \| `lazy` | Ghi đè chế độ nạp tool Antigravity khi cài đặt |
+| `CODEMODE_CACHE_TTL_SECONDS` | `300` (mặc định, 5p) \| `<sec>` | Thời gian TTL cache cho Cầu dao Cache Lạnh & chuông báo Toast |
+| `CODEMODE_COLD_BREAKER_TOKENS` | `180000` (mặc định) \| `0` (tắt) | Ngưỡng token kích hoạt Cầu dao Cache Lạnh `$0.00` |
+| `CODEMODE_GUI_GATE_TOKENS` | `120000` (mặc định) \| `0` (tắt) | Ngưỡng token kích hoạt cổng cách ly tool GUI/Browser |
+| `CODEMODE_TTL_TOAST` | `1` (mặc định) \| `0` (tắt) | Bật/tắt thông báo OS Toast trước vách đá TTL 90 giây |
+| `CODEMODE_HANDOFF_TTL_HOURS` | `24` (mặc định) \| `<hours>` | Thời hạn hiệu lực của `session_handoff.ir` khi mở `New Chat` |
+| `CODEMODE_NO_CLIPBOARD` | `0` (mặc định) \| `1` (tắt) | Tắt sao chép tự động prompt bị chặn cache lạnh vào clipboard OS |
 | `CODE_MODE_ALLOW_OUTSIDE_CWD` | `0` (mặc định) \| `1` | Cho phép `apply_edits` ngoài `cwd` (bị tắt dưới `--workspace-root`/`--sandbox`) |
 | `MEMIR_WORKSPACE_ROOT` | trống \| `<dir>` | Khóa `memir/server.py` độc lập trong một thư mục gốc |
 | `PYTHONUTF8` | `1` (tự bật trong worker) | Giữ xuất nhập UTF-8 ổn định trên Windows |
@@ -363,10 +370,11 @@ python -u test_client.py               # 43 nhóm test MCP JSON-RPC, Swarm, --sa
 python -u tests/test_memir.py          # 11 nhóm test MemIR call-graph, cache, handoff, bộ dịch & quyền riêng tư
 python -u tests/test_memir_v2.py       # 11 nhóm test MemIR v2 (chữ ký nhiều dòng 5 ngôn ngữ, impact 2-hop, RAM cache)
 python -u tests/test_http_mcp.py       # Test Streamable HTTP, Bearer auth, DNS-rebinding & HTTP sandbox
-python -u tests/test_context_guard.py  # 10 nhóm test Context & Cache Guard + .memir/checkpoint.ir
-python -u tests/test_multi_agent.py    # 9 nhóm test bộ cài 10 agent, Codex TOML, JSONC & hook Claude Code
-python -u tests/test_modes.py          # Test parse chế độ server và cờ dòng lệnh
-python -u tests/test_sandbox_posix.py  # Chỉ POSIX: test hồi quy symlink + '..' của --sandbox
+python -u tests/test_context_guard.py     # 10 nhóm test Context & Cache Guard + .memir/checkpoint.ir
+python -u tests/test_multi_agent.py       # 9 nhóm test bộ cài 10 agent, Codex TOML, JSONC & bộ hook Claude Code
+python -u tests/test_cold_cache_guard.py  # 6 nhóm test Cầu dao Cache Lạnh, handoff lọc secret, cổng GUI & TTL watcher
+python -u tests/test_modes.py             # Test parse chế độ server và cờ dòng lệnh
+python -u tests/test_sandbox_posix.py     # Chỉ POSIX: test hồi quy symlink + '..' của --sandbox
 ```
 
 GitHub Actions CI kiểm thử trên ma trận 5 môi trường (`ubuntu-latest` và `windows-latest` với Python `3.10` và `3.12`, cùng `macos-latest` với Python `3.12`).

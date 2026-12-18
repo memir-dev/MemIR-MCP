@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Comprehensive test suite for MemIR-MCP v1.4.0 Multi-Agent Support (`install_agents.py` & `claude_code_hook.py`)."""
+"""Comprehensive test suite for MemIR-MCP v1.4.1 Multi-Agent Support (`install_agents.py` & `claude_code_hook.py`)."""
 import json
 import os
 import shutil
@@ -206,14 +206,21 @@ class TestMultiAgentSupport(unittest.TestCase):
         hook_cmd = ss[1]["hooks"][0]["command"]
         self.assertIn(spaced_py, hook_cmd)
         self.assertTrue(hook_cmd.endswith("--mode split"))
+        self.assertIn("UserPromptSubmit", sdata["hooks"])
+        self.assertIn("Stop", sdata["hooks"])
+        self.assertIn("--event UserPromptSubmit", sdata["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"])
+        self.assertIn("--event Stop", sdata["hooks"]["Stop"][0]["hooks"][0]["command"])
 
-        # Idempotent re-run -> still 1 marker block & 2 SessionStart hooks
+        # Idempotent re-run -> still 1 marker block, 2 SessionStart hooks, 1 UserPromptSubmit, 1 Stop
         ok2, _ = install_agents.install_agent(
             "claude-code", scope="user", python_cmd=spaced_py, write_mode=True, home_dir=self.home, project_dir=self.proj
         )
         self.assertTrue(ok2)
         self.assertEqual(_read_text(claude_md).count(install_agents.MD_BEGIN), 1)
-        self.assertEqual(len(_read_json(settings_json)["hooks"]["SessionStart"]), 2)
+        sdata2 = _read_json(settings_json)
+        self.assertEqual(len(sdata2["hooks"]["SessionStart"]), 2)
+        self.assertEqual(len(sdata2["hooks"]["UserPromptSubmit"]), 1)
+        self.assertEqual(len(sdata2["hooks"]["Stop"]), 1)
 
         # Project-scope install -> uses .claude/settings.local.json (NOT settings.json)
         ok_p, _ = install_agents.install_agent(
@@ -238,7 +245,10 @@ class TestMultiAgentSupport(unittest.TestCase):
         self.assertNotIn("code-mode", _read_json(claude_json)["mcpServers"])
         self.assertIn("other", _read_json(claude_json)["mcpServers"])
         self.assertEqual(_read_text(claude_md).strip(), "# My Custom Rules\nAlways write unit tests.")
-        self.assertEqual(len(_read_json(settings_json)["hooks"]["SessionStart"]), 1)
+        sdata_after = _read_json(settings_json)
+        self.assertEqual(len(sdata_after["hooks"]["SessionStart"]), 1)
+        self.assertNotIn("UserPromptSubmit", sdata_after["hooks"])
+        self.assertNotIn("Stop", sdata_after["hooks"])
 
         u_proj, _ = install_agents.uninstall_agent("claude-code", scope="project", write_mode=True, home_dir=self.home, project_dir=self.proj)
         self.assertTrue(u_proj)

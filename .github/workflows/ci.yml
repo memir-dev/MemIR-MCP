@@ -56,6 +56,9 @@ jobs:
       - name: Run Multi-Agent installer & Claude Code hook suite
         run: python -u tests/test_multi_agent.py
 
+      - name: Run Cold-Cache Circuit Breaker, local handoff, GUI gate & TTL watcher suite
+        run: python -u tests/test_cold_cache_guard.py
+
       - name: Verify installer & doctor health check
         run: |
           python -u install_antigravity.py --write

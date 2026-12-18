@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Unified zero-dependency multi-agent installer & doctor for MemIR-MCP v1.4.0 (Python 3.8+ stdlib).
+"""Unified zero-dependency multi-agent installer & doctor for MemIR-MCP v1.4.1 (Python 3.8+ stdlib).
 
 Supports 10 AI coding agents with dry-run default, atomic backups, clean uninstall, and host-tailored rules:
-  - antigravity    : Delegates to install_antigravity.py (full plugin + SessionStart + ContextGuard hooks)
-  - claude-code    : ~/.claude.json or .mcp.json + CLAUDE.md block + native SessionStart hook (startup + compact restore)
+  - antigravity    : Delegates to install_antigravity.py (full plugin + SessionStart + ContextGuard + Stop hooks)
+  - claude-code    : ~/.claude.json or .mcp.json + CLAUDE.md block + native SessionStart + UserPromptSubmit + Stop hooks
   - cursor         : ~/.cursor/mcp.json or .cursor/mcp.json + .cursor/rules/memir-mcp.mdc (project scope)
   - codex          : ~/.codex/config.toml or .codex/config.toml (Windows-safe TOML block) + AGENTS.md block
   - gemini-cli     : ~/.gemini/settings.json or .gemini/settings.json + GEMINI.md block (never touches Antigravity plugin)
@@ -43,7 +43,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 SERVER_PY = os.path.join(BASE, "server.py")
 CLAUDE_HOOK_PY = os.path.join(BASE, "claude_code_hook.py")
 ANTIGRAVITY_INSTALLER = os.path.join(BASE, "install_antigravity.py")
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 ALL_AGENTS = (
     "antigravity",
@@ -386,7 +386,7 @@ def build_rules_block(agent, mode="split", scope="user", workspace_root=None):
             "## Workflow & Context Discipline",
             "1. **2-Step Trace (No Serial Read Streaks):** On `>=15`-file repos, call `cm_read(op=\"map\", pattern=\"impact:<sym>\")` (2-hop callers + tests), then batch all target bodies in 1 `cm_read(op=\"slices\", ranges=[\"f1:fn1\", \"f2:fn2\"], max_chars=24000)`.",
             "2. **MemIR v2 Queries:** `cm_read(op=\"map\")` (LOD 0 hot nodes + section map `S` on `>=800L` files), `pattern=\"callers:<sym>\"`, `pattern=\"impact:<sym>\"` (static heuristic — confirm dynamic dispatch via tests), `pattern=\"handoff:<task>\"` (`@dirty` + `@ckpt`), and `stale|lint|memory|delta`.",
-            "3. **Session Dedup:** Identical `cm_read` calls return a short `[cm_read unchanged]` stub; re-call once to force full output.",
+            "3. **Session Dedup & Cold Cache:** Identical `cm_read` calls return a short `[cm_read unchanged]` stub (re-call once for full output). Never run `/compact` after an idle cache-TTL expiry (`>5m` on `>=180K`); open a **New Chat** instead.",
         ])
     else:
         lines.extend([
@@ -406,7 +406,8 @@ def build_rules_block(agent, mode="split", scope="user", workspace_root=None):
             "1. **2-Step Trace (No Serial Read Streaks):** On `>=15`-file repos, call `cm_read(op=\"map\", pattern=\"impact:<sym>\")` (2-hop callers + tests), then batch all target bodies in 1 `cm_read(op=\"slices\", ranges=[\"f1:fn1\", \"f2:fn2\"], max_chars=24000)`.",
             "2. **Batch Edits & Zero-Spill Checks:** Group `>=2` hunks/files + `verify` into 1 `py_exec` `apply_edits(...)` call (duplicate `path` entries auto-merge; aliases `old`/`new`/`hunks`; revert with `undo_edits()`). Run noisy tests through `run_checks(...)` (`<=8.8 KB`, full logs stay in `_last_out`/`_last_err` via `grep_out()`).",
             "3. **Compact & Resume:** `apply_edits`/`run_checks` auto-update `.memir/checkpoint.ir` (`<=1.2 KB`). After compaction or in a new session, call `cm_read(op=\"map\", pattern=\"handoff:<task>\")` to resume without re-reading unchanged files. Identical `cm_read` calls dedup automatically (re-call once for full output).",
-            "4. **RAM & Naming:** Free heavy variables via `drop_vars('var')` or `py_exec(..., reset=True)`. Prefer `<verb>_<entity>` function names; static `callers:`/`impact:` are heuristics — verify dynamic dispatch via tests.",
+            "4. **Warm `/compact` vs Cold `New Chat` (`@pending_prompt`) & Stage Boundaries:** Never run `/compact` after an idle TTL expiry (`>5m` on `>=180K`); open a **New Chat** (`session_handoff.ir` auto-resumes, and if `@pending_prompt` is present when the user sends `.`/`ok`/`tiep`, execute `@pending_prompt` immediately). On multi-stage turns (`>40` steps), persist state to `.memir/` and pause at stage boundaries so the user can Warm `/compact`.",
+            "5. **RAM & Naming:** Free heavy variables via `drop_vars('var')` or `py_exec(..., reset=True)`. Prefer `<verb>_<entity>` function names; static `callers:`/`impact:` are heuristics — verify dynamic dispatch via tests.",
         ])
 
     if scope == "user" and not workspace_root:
@@ -462,10 +463,22 @@ _WIN_UNSAFE_SHELL_CHARS = ('"', "\r", "\n", "\x00", "`", "$")
 _POSIX_UNSAFE_SHELL_CHARS = ("\r", "\n", "\x00")
 
 
-def build_claude_hook_command(python_cmd, mode="split", hook_py=CLAUDE_HOOK_PY, platform_name=None):
+VALID_CLAUDE_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse")
+
+
+def build_claude_hook_command(
+    python_cmd,
+    mode="split",
+    hook_py=CLAUDE_HOOK_PY,
+    platform_name=None,
+    event="SessionStart",
+    cache_ttl=None,
+    no_cold_breaker=False,
+    no_toast=False,
+):
     """Build cross-platform (Windows cmd.exe /s /c + POSIX sh) quoted hook command safely.
 
-    - Validates `mode` against VALID_MODES.
+    - Validates `mode` against VALID_MODES and `event` against VALID_CLAUDE_HOOK_EVENTS.
     - On POSIX: uses `shlex.quote` on both paths so `$`, backticks, spaces, and quotes never expand.
     - On Windows: rejects `"`, CR/LF, NUL, backticks, and `$` (fail-closed against cmd.exe & Git Bash
       quote breakout/expansion), wraps both paths in double quotes, and places an unquoted trailing
@@ -473,8 +486,23 @@ def build_claude_hook_command(python_cmd, mode="split", hook_py=CLAUDE_HOOK_PY, 
     """
     if mode not in VALID_MODES:
         raise ValueError("Unsupported hook mode: %r" % (mode,))
+    if event not in VALID_CLAUDE_HOOK_EVENTS:
+        raise ValueError("Unsupported Claude hook event: %r" % (event,))
     plat = platform_name or sys.platform
-    flag = "--readonly" if mode == "readonly" else "--mode %s" % mode
+    mid_parts = []
+    if event != "SessionStart":
+        mid_parts.append("--event %s" % event)
+    if cache_ttl is not None:
+        ttl_i = int(cache_ttl)
+        if ttl_i < 1:
+            raise ValueError("Invalid cache_ttl: %r" % (cache_ttl,))
+        mid_parts.append("--cache-ttl %d" % ttl_i)
+    if no_cold_breaker:
+        mid_parts.append("--no-cold-breaker")
+    if no_toast:
+        mid_parts.append("--no-toast")
+    mode_flag = "--readonly" if mode == "readonly" else "--mode %s" % mode
+    tail_flags = " ".join(mid_parts + [mode_flag])
     if plat == "win32":
         for label, val in (("python_cmd", python_cmd), ("hook_py", hook_py)):
             if not isinstance(val, str) or not val.strip():
@@ -482,14 +510,14 @@ def build_claude_hook_command(python_cmd, mode="split", hook_py=CLAUDE_HOOK_PY, 
             for bad in _WIN_UNSAFE_SHELL_CHARS:
                 if bad in val:
                     raise ValueError("Unsafe shell character %r in %s for Windows hook command" % (bad, label))
-        return '"%s" -u "%s" %s' % (python_cmd, hook_py, flag)
+        return '"%s" -u "%s" %s' % (python_cmd, hook_py, tail_flags)
     for label, val in (("python_cmd", python_cmd), ("hook_py", hook_py)):
         if not isinstance(val, str) or not val.strip():
             raise ValueError("Empty %s" % label)
         for bad in _POSIX_UNSAFE_SHELL_CHARS:
             if bad in val:
                 raise ValueError("Unsafe control character %r in %s for POSIX hook command" % (bad, label))
-    return "%s -u %s %s" % (shlex.quote(python_cmd), shlex.quote(hook_py), flag)
+    return "%s -u %s %s" % (shlex.quote(python_cmd), shlex.quote(hook_py), tail_flags)
 
 
 def _is_codemode_claude_hook_entry(entry):
@@ -506,50 +534,60 @@ def _is_codemode_claude_hook_entry(entry):
     return False
 
 
-def _upsert_claude_session_start_hook(settings_data, hook_cmd):
+def _upsert_claude_hooks(settings_data, hook_cmds_by_event):
     hooks_root = settings_data.setdefault("hooks", {})
     if not isinstance(hooks_root, dict):
         return False, "settings.json 'hooks' field is not an object"
-    ss_list = hooks_root.get("SessionStart")
-    if ss_list is None:
-        ss_list = []
-        hooks_root["SessionStart"] = ss_list
-    if not isinstance(ss_list, list):
-        return False, "settings.json 'hooks.SessionStart' field is not a list"
-
-    new_entry = {
-        "matcher": "",
-        "hooks": [
-            {
-                "type": "command",
-                "command": hook_cmd,
-                "timeout": 10,
-            }
-        ],
-    }
-    kept = [e for e in ss_list if not _is_codemode_claude_hook_entry(e)]
-    kept.append(new_entry)
-    hooks_root["SessionStart"] = kept
+    for ev_name, hook_cmd in hook_cmds_by_event.items():
+        ev_list = hooks_root.get(ev_name)
+        if ev_list is None:
+            ev_list = []
+            hooks_root[ev_name] = ev_list
+        if not isinstance(ev_list, list):
+            return False, "settings.json 'hooks.%s' field is not a list" % ev_name
+        new_entry = {
+            "matcher": "",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": hook_cmd,
+                    "timeout": 10,
+                }
+            ],
+        }
+        kept = [e for e in ev_list if not _is_codemode_claude_hook_entry(e)]
+        kept.append(new_entry)
+        hooks_root[ev_name] = kept
     return True, None
 
 
-def _remove_claude_session_start_hook(settings_data):
+def _upsert_claude_session_start_hook(settings_data, hook_cmd):
+    return _upsert_claude_hooks(settings_data, {"SessionStart": hook_cmd})
+
+
+def _remove_claude_hooks(settings_data):
     hooks_root = settings_data.get("hooks")
     if not isinstance(hooks_root, dict):
         return False
-    ss_list = hooks_root.get("SessionStart")
-    if not isinstance(ss_list, list):
-        return False
-    kept = [e for e in ss_list if not _is_codemode_claude_hook_entry(e)]
-    if len(kept) == len(ss_list):
-        return False
-    if kept:
-        hooks_root["SessionStart"] = kept
-    else:
-        hooks_root.pop("SessionStart", None)
+    removed_any = False
+    for ev_name in VALID_CLAUDE_HOOK_EVENTS:
+        ev_list = hooks_root.get(ev_name)
+        if not isinstance(ev_list, list):
+            continue
+        kept = [e for e in ev_list if not _is_codemode_claude_hook_entry(e)]
+        if len(kept) != len(ev_list):
+            removed_any = True
+            if kept:
+                hooks_root[ev_name] = kept
+            else:
+                hooks_root.pop(ev_name, None)
     if not hooks_root:
         settings_data.pop("hooks", None)
-    return True
+    return removed_any
+
+
+def _remove_claude_session_start_hook(settings_data):
+    return _remove_claude_hooks(settings_data)
 
 
 # ---------------------------------------------------------------------------
@@ -739,6 +777,12 @@ def _run_antigravity_wrapper(args, action):
             cmd.append("--minimal")
         elif args.mode == "split":
             cmd.append("--split")
+        if getattr(args, "cache_ttl", None) is not None:
+            cmd.extend(["--cache-ttl", str(int(args.cache_ttl))])
+        if getattr(args, "no_cold_breaker", False):
+            cmd.append("--no-cold-breaker")
+        if getattr(args, "no_toast", False):
+            cmd.append("--no-toast")
     env = None
     if getattr(args, "home_dir", None):
         iso_home = os.path.abspath(os.path.expanduser(args.home_dir))
@@ -810,6 +854,9 @@ def install_agent(
     shared_hooks=False,
     home_dir=None,
     project_dir=None,
+    cache_ttl=None,
+    no_cold_breaker=False,
+    no_toast=False,
 ):
     """Install MemIR-MCP for one agent. Returns (ok, logs)."""
     home = _get_home(home_dir)
@@ -818,6 +865,9 @@ def install_agent(
     py_cmd = python_cmd or sys.executable
     eff_mode = mode or "split"
     logs = []
+    if cache_ttl is not None and int(cache_ttl) < 1:
+        logs.append("[ERROR] --cache-ttl must be a positive integer (got %r)" % (cache_ttl,))
+        return False, logs
 
     if ws_root and write_mode and not os.path.isdir(ws_root):
         logs.append("[ERROR] --workspace-root directory does not exist: %s" % ws_root)
@@ -849,7 +899,16 @@ def install_agent(
         )
 
     server_args = build_server_args(mode=eff_mode, workspace_root=ws_root)
+    guard_env = {}
+    if cache_ttl is not None:
+        guard_env["CODEMODE_CACHE_TTL_SECONDS"] = str(int(cache_ttl))
+    if no_cold_breaker:
+        guard_env["CODEMODE_COLD_BREAKER_TOKENS"] = "0"
+    if no_toast:
+        guard_env["CODEMODE_TTL_TOAST"] = "0"
     std_entry = {"command": py_cmd, "args": server_args}
+    if guard_env:
+        std_entry["env"] = dict(guard_env)
     rules_block = build_rules_block(agent, mode=eff_mode, scope=scope, workspace_root=ws_root)
     ok = True
 
@@ -867,7 +926,17 @@ def install_agent(
 
         if not no_hooks:
             try:
-                hook_cmd = build_claude_hook_command(py_cmd, mode=eff_mode)
+                hook_cmds = {
+                    ev_name: build_claude_hook_command(
+                        py_cmd,
+                        mode=eff_mode,
+                        event=ev_name,
+                        cache_ttl=cache_ttl,
+                        no_cold_breaker=no_cold_breaker,
+                        no_toast=no_toast,
+                    )
+                    for ev_name in ("SessionStart", "UserPromptSubmit", "Stop")
+                }
             except ValueError as exc:
                 logs.append("[ERROR] Refused unsafe Claude Code hook command: %s" % exc)
                 return False, logs
@@ -878,12 +947,13 @@ def install_agent(
                     hook_snippet = json.dumps(
                         {
                             "hooks": {
-                                "SessionStart": [
+                                ev_name: [
                                     {
                                         "matcher": "",
-                                        "hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}],
+                                        "hooks": [{"type": "command", "command": cmd_s, "timeout": 10}],
                                     }
                                 ]
+                                for ev_name, cmd_s in hook_cmds.items()
                             }
                         },
                         ensure_ascii=False,
@@ -892,18 +962,23 @@ def install_agent(
                     logs.append("Paste manually into %s:\n%s" % (settings_path, hook_snippet))
                 ok = False
             else:
-                h_ok, h_err = _upsert_claude_session_start_hook(sdata, hook_cmd)
+                h_ok, h_err = _upsert_claude_hooks(sdata, hook_cmds)
                 if not h_ok:
                     logs.append("[SKIP] %s — %s" % (settings_path, h_err))
                     ok = False
                 elif not write_mode:
-                    logs.append("[DRY-RUN] Would register SessionStart hook in %s: %s" % (settings_path, hook_cmd))
+                    logs.append(
+                        "[DRY-RUN] Would register Claude Code hooks (SessionStart, UserPromptSubmit, Stop) in %s"
+                        % settings_path
+                    )
                 else:
                     bak = _backup_file(settings_path, home)
                     if bak:
                         logs.append("[BACKUP] %s" % bak)
                     _atomic_write_text(settings_path, json.dumps(sdata, ensure_ascii=False, indent=2) + "\n")
-                    logs.append("[OK] Registered Claude Code SessionStart hook: %s" % settings_path)
+                    logs.append(
+                        "[OK] Registered Claude Code hooks (SessionStart + UserPromptSubmit + Stop): %s" % settings_path
+                    )
         return ok, logs
 
     if agent == "cursor":
@@ -1071,19 +1146,19 @@ def uninstall_agent(agent, scope="user", write_mode=False, home_dir=None, projec
                 logs.append("[SKIP] %s — %s" % (sp, err_msg))
                 ok = False
                 continue
-            if _remove_claude_session_start_hook(sdata):
+            if _remove_claude_hooks(sdata):
                 if not write_mode:
-                    logs.append("[DRY-RUN] Would remove MemIR-MCP SessionStart hook from %s" % sp)
+                    logs.append("[DRY-RUN] Would remove MemIR-MCP hooks from %s" % sp)
                 else:
                     bak = _backup_file(sp, home)
                     if bak:
                         logs.append("[BACKUP] %s" % bak)
                     if not sdata:
                         os.unlink(sp)
-                        logs.append("[OK] Removed hook and deleted empty settings file: %s" % sp)
+                        logs.append("[OK] Removed hooks and deleted empty settings file: %s" % sp)
                     else:
                         _atomic_write_text(sp, json.dumps(sdata, ensure_ascii=False, indent=2) + "\n")
-                        logs.append("[OK] Removed MemIR-MCP SessionStart hook from %s" % sp)
+                        logs.append("[OK] Removed MemIR-MCP hooks (SessionStart/UserPromptSubmit/Stop) from %s" % sp)
         return ok, logs
 
     if agent == "cursor":
@@ -1230,18 +1305,39 @@ def doctor_agent(agent, scope="user", home_dir=None, project_dir=None):
         c2, d2 = _check_md(md_p)
         hook_ok = False
         hook_detail = "not registered"
+        guard_detail = "ColdCacheBreaker=off, SessionHandoff=off, GUIGate=available (PreToolUse bridge)"
         for sp in sp_list:
             if os.path.isfile(sp):
                 sdata, ek, _ = load_json_safe(sp)
-                if ek is None:
-                    ss = ((sdata.get("hooks") or {}).get("SessionStart") or []) if isinstance(sdata.get("hooks"), dict) else []
-                    if any(_is_codemode_claude_hook_entry(e) for e in ss):
-                        hook_ok = True
-                        hook_detail = "registered in %s" % sp
+                if ek is None and isinstance(sdata.get("hooks"), dict):
+                    hmap = sdata.get("hooks") or {}
+                    has_ss = any(_is_codemode_claude_hook_entry(e) for e in (hmap.get("SessionStart") or []))
+                    has_up = any(_is_codemode_claude_hook_entry(e) for e in (hmap.get("UserPromptSubmit") or []))
+                    has_st = any(_is_codemode_claude_hook_entry(e) for e in (hmap.get("Stop") or []))
+                    if has_ss or has_up or has_st:
+                        hook_ok = has_ss and has_up and has_st
+                        ev_tags = [ev for ev, present in (("SessionStart", has_ss), ("UserPromptSubmit", has_up), ("Stop", has_st)) if present]
+                        hook_detail = "%s in %s" % ("+".join(ev_tags), sp)
+                        up_cmds = [
+                            str(h.get("command") or "")
+                            for e in (hmap.get("UserPromptSubmit") or [])
+                            if _is_codemode_claude_hook_entry(e)
+                            for h in (e.get("hooks") or [])
+                            if isinstance(h, dict)
+                        ]
+                        cb_disabled = any("--no-cold-breaker" in c for c in up_cmds)
+                        guard_detail = (
+                            "ColdCacheBreaker=%s, SessionHandoff=%s, GUIGate=ready (>=120K)"
+                            % (
+                                "enabled" if (has_up and not cb_disabled) else "disabled",
+                                "enabled" if (has_ss and has_st) else "partial",
+                            )
+                        )
                         break
         lines.append("  [%s] MCP   : %s" % ("PASS" if c1 else "FAIL", d1))
         lines.append("  [%s] Rules : %s" % ("PASS" if c2 else "FAIL", d2))
-        lines.append("  [%s] Hook  : %s" % ("PASS" if hook_ok else "WARN", hook_detail))
+        lines.append("  [%s] Hooks : %s" % ("PASS" if hook_ok else "WARN", hook_detail))
+        lines.append("  [%s] Guard : %s" % ("PASS" if hook_ok else "INFO", guard_detail))
         ok = c1 and c2
     elif agent == "cursor":
         mcp_p = os.path.join(home, ".cursor", "mcp.json") if scope == "user" else os.path.join(proj, ".cursor", "mcp.json")
@@ -1361,8 +1457,11 @@ def _parse_args(argv=None):
     mode_g.add_argument("--sandbox", action="store_true", help="Split mode with CPython audit-hook guardrail on py_exec")
     mode_g.add_argument("--minimal", action="store_true", help="Minimal mode (py_exec + py_reset only)")
 
-    p.add_argument("--no-hooks", action="store_true", help="Skip installing native hooks (e.g. Claude Code SessionStart)")
+    p.add_argument("--no-hooks", action="store_true", help="Skip installing native hooks (Claude Code SessionStart/UserPromptSubmit/Stop)")
     p.add_argument("--shared-hooks", action="store_true", help="For Claude Code --scope project, write hooks to .claude/settings.json instead of settings.local.json")
+    p.add_argument("--cache-ttl", dest="cache_ttl", type=int, default=None, help="Prompt-cache idle TTL in seconds for Cold-Cache Circuit Breaker (default: 300)")
+    p.add_argument("--no-cold-breaker", action="store_true", help="Disable Cold-Cache Circuit Breaker hook enforcement")
+    p.add_argument("--no-toast", action="store_true", help="Disable detached OS desktop toast before cache-TTL cliff")
     p.add_argument("--write", action="store_true", help="Apply install changes to disk (default for install is dry-run)")
     p.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk (also works with --uninstall)")
     p.add_argument("--uninstall", action="store_true", help="Remove MemIR-MCP config, rules, and hooks cleanly (applies immediately unless --dry-run)")
@@ -1407,6 +1506,10 @@ def main(argv=None):
     agents, err = _resolve_agents_arg(args.agent, home_dir, project_dir)
     if err:
         print("Error:", err, file=sys.stderr)
+        return 2
+
+    if args.cache_ttl is not None and args.cache_ttl < 1:
+        print("Error: --cache-ttl must be a positive integer seconds (got %r)" % (args.cache_ttl,), file=sys.stderr)
         return 2
 
     explicit_mode = args.split or args.readonly or args.sandbox or args.minimal
@@ -1461,6 +1564,9 @@ def main(argv=None):
             shared_hooks=args.shared_hooks,
             home_dir=home_dir,
             project_dir=project_dir,
+            cache_ttl=args.cache_ttl,
+            no_cold_breaker=args.no_cold_breaker,
+            no_toast=args.no_toast,
         )
         for ln in logs:
             print(" ", ln)

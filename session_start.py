@@ -1,13 +1,15 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Ultra-fast Antigravity SessionStart workspace snapshot hook for MemIR-MCP v1.4.0.
+"""Ultra-fast Antigravity SessionStart workspace snapshot hook for MemIR-MCP v1.4.1.
 
 Reads hook JSON payload from stdin, resolves the active workspace (ignoring home/system roots
-and plugin install dirs), and emits a compact <=1.5KB startup snapshot:
+and plugin install dirs), and emits a compact <=1.5KB startup snapshot (<=2.2KB when attaching
+a fresh `<24h` 0-token `[prior-session handoff]` from `session_handoff.ir`):
   - Workspace path & detected project manifest (package.json, pyproject.toml, Cargo.toml, etc.)
   - Hardened git branch + dirty count (<=800ms timeout, --no-optional-locks)
   - Shallow 2-level directory summary
   - Warning if any workspace rule file exceeds Antigravity's ~12KB truncation limit
+  - Optional `[prior-session handoff]` auto-resume (`<=24h` TTL) so `New Chat` replaces cold `/compact`
 
 Always fails closed to `{}` on missing workspace or any error so startup is never slowed/broken.
 """
@@ -17,7 +19,12 @@ import shutil
 import subprocess
 import sys
 
+BASE = os.path.dirname(os.path.abspath(__file__))
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+
 MAX_SNAPSHOT_BYTES = 1500
+MAX_SNAPSHOT_WITH_HANDOFF_BYTES = 5500
 RULE_FILE_MAX_BYTES = 12000
 SKIP_DIRS = {
     ".git",
@@ -194,7 +201,8 @@ def _manifest_summary(ws_dir, top_names):
     top_set = set(top_names)
     if "package.json" in top_set:
         try:
-            pkg = json.load(open(os.path.join(ws_dir, "package.json"), "r", encoding="utf-8-sig"))
+            with open(os.path.join(ws_dir, "package.json"), "r", encoding="utf-8-sig") as fh:
+                pkg = json.load(fh)
             name = pkg.get("name") or "node-pkg"
             scripts = list((pkg.get("scripts") or {}).keys())[:6]
             s_txt = (" scripts=[" + ",".join(scripts) + "]") if scripts else ""
@@ -399,7 +407,19 @@ def _record_last_workspace(ws_dir):
         pass
 
 
-def build_snapshot(ws_dir, max_bytes=MAX_SNAPSHOT_BYTES):
+def _load_handoff_section(ws_dir, now_ts=None):
+    try:
+        import context_guard
+
+        ho = context_guard.load_recent_handoff(ws_dir, now_ts=now_ts, consume_pending=True)
+        if ho:
+            return "[prior-session handoff]\n" + ho
+    except Exception:
+        pass
+    return None
+
+
+def build_snapshot(ws_dir, max_bytes=None, include_handoff=True, now_ts=None):
     if not ws_dir or not os.path.isdir(ws_dir) or _is_home_or_system_root(ws_dir):
         return None
     _record_last_workspace(ws_dir)
@@ -423,12 +443,25 @@ def build_snapshot(ws_dir, max_bytes=MAX_SNAPSHOT_BYTES):
         _detect_eager_eviction_risk(),
     ]
     sections = [s for s in sections if s]
-    if len(sections) <= 1:
+    handoff_sec = _load_handoff_section(ws_dir, now_ts=now_ts) if include_handoff else None
+    if len(sections) <= 1 and not handoff_sec:
         return None
-    text = "\n".join(sections)
-    if len(text.encode("utf-8", errors="replace")) > max_bytes:
+
+    eff_cap = max_bytes if max_bytes is not None else (
+        MAX_SNAPSHOT_WITH_HANDOFF_BYTES if handoff_sec else MAX_SNAPSHOT_BYTES
+    )
+    base_text = "\n".join(sections)
+    if handoff_sec:
+        base_budget = min(1300, max(500, eff_cap - 4200))
+        if len(base_text.encode("utf-8", errors="replace")) > base_budget:
+            base_text = _slice_utf8(base_text, base_budget).rstrip()
+        text = base_text + "\n" + handoff_sec
+    else:
+        text = base_text
+
+    if len(text.encode("utf-8", errors="replace")) > eff_cap:
         suffix = "\n... [snapshot capped]"
-        text = _slice_utf8(text, max_bytes - len(suffix.encode("utf-8"))) + suffix
+        text = _slice_utf8(text, eff_cap - len(suffix.encode("utf-8"))) + suffix
     return text
 
 
@@ -467,7 +500,8 @@ def _read_stdin_nonblocking(max_bytes=65536, timeout_sec=0.20):
 
 
 def main():
-    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     try:
         raw = _read_stdin_nonblocking()
         if not raw:

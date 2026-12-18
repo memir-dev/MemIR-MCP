@@ -5,6 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
 
+## [1.4.1] - 2026-12-18
+
+### Added
+- **`$0.00` Cold-Cache Circuit Breaker (`context_guard.py`, `claude_code_hook.py`):**
+  - Intercepts cold-cache resumes before sending hundreds of thousands of uncached tokens when `effective_context >= 180,000` (`CODEMODE_COLD_BREAKER_TOKENS`, `0` = off) and idle time `>= 300s` (`CODEMODE_CACHE_TTL_SECONDS`, `--cache-ttl <sec>`): terminates at `$0.00` on Antigravity `PreInvocation` (`invocationNum == 0`, `terminationBehavior: "terminate"`) and blocks at `$0.00` on Claude Code `UserPromptSubmit` (`{"decision": "block"}`), saving active work state + `@pending_prompt` to `session_handoff.ir` first and copying non-command prompts to the OS clipboard (`CODEMODE_NO_CLIPBOARD=1` to disable; `/compact` and `/clear` never overwrite clipboard).
+  - **Zero-Friction Bypasses (0 prefix cache pollution):** Passing a leading `!` on the prompt or re-submitting within `120s` bypasses immediately with `systemMessage: ""` (Antigravity) / empty `stdout` (Claude Code) and clears `@pending_prompt` from `session_handoff.ir`.
+- **`0-Token` Local Session Handoff (`session_handoff.ir`, `<= 4,200 B`, `< 10 ms`, 100% Python stdlib):**
+  - Extracts `@handoff`, 1-shot `@pending_prompt` (`<= 800 B`, so sending `.` / `ok` / `tiep` in **New Chat** executes the paused prompt immediately), up to 10 workspace-bounded `@active_files`, up to 5 `@recent_prompts` (`<= 320 B` each, code/log-stripped), `@prev_outcome` (`<= 600 B`) + `@last_outcome` (`<= 1,600 B`), and `@state` (`.memir/checkpoint.ir` + `.memir/memory.ir`) from the last `256 KB` of `transcript.jsonl`, capped at `<= 4,200 B` and scrubbed through `redact_secrets()` (`Bearer`, `sk-`, `ghp_`, `github_pat_`, `AIza`, `AKIA`, `xox*`, PEM private keys, credentialed DB connection strings, `token=/password=/secret=/api_key=` pairs, and secret-file paths -> `[REDACTED]`).
+  - **Clean-Repo & `--readonly` Hygiene:** Writes `<repo>/.memir/session_handoff.ir` only when `<repo>/.memir/` already exists; falls back to `~/.memir-mcp/handoffs/<workspace_hash>.ir` on clean repos, writes `0` bytes inside `<repo>` under `--readonly`, and prefers the newest `mtime` across repo vs. fallback files on load.
+  - **Auto-Resume on `New Chat` (`SessionStart`, `<= 5.5 KB`) & `cm_read` (`+0 B` schema delta):** `session_start.py` and `claude_code_hook.py` (`source == "startup"`, skipped on `source == "clear"` or `> 24h` age) inject `[prior-session handoff]` (`<= 5,500 B` total, tracking 1-shot `@pending_prompt` consumption outside the repo via `cm_consumed_pending.json` with `0` repository writes), and `memir/handoff.py` (`pack_handoff`) merges `@active_files`, `@recent_prompts`, `@prev_outcome`, and `@last_outcome` into `cm_read(op="map", pattern="handoff:<task>")` for Cursor, Codex, and Windsurf.
+- **Detached Single-Instance Warm-Compact OS Toast Watcher (`--watch-ttl`):**
+  - Spawns a fully detached background timer (`DEVNULL` stdio + `close_fds=True` + Windows `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW` / POSIX `start_new_session=True`, safe Windows `OpenProcess` PID check — zero 210s IDE pipe hangs, forwarding `--cache-ttl`) when `effective_context >= 180K`, alerting via native Windows/macOS/Linux notification ~90s before cache TTL expiry and auto-exiting after `/compact` (`< 150K`).
+- **GUI / Browser Isolation Gate (`PreToolUse >= 120K`) & Mega-Turn Rules:**
+  - Unwraps both Eager (`mcp_cua-driver_*`, `browser_*`, `playwright*`, `puppeteer*`, `computer*`, `chrome_devtools*`) and Lazy (`call_mcp_tool`) calls, prompting `decision: "ask"` at `>= 120,000` context (`CODEMODE_GUI_GATE_TOKENS`) with an atomic `O_CREAT|O_EXCL` `300s` session debounce; expanded Antigravity `hooks.json` `PreToolUse` matcher and added `Stop` hook.
+  - Added **Warm `/compact` vs Cold `New Chat`** and **Mega-Turn Stage Boundary** rules to `plugin/rules/AGENTS.md` (`<= 6.4 KB`) and `install_agents.py`, plus `--cache-ttl`, `--cold-breaker` / `--no-cold-breaker`, `--toast` / `--no-toast` installer flags, Windows Directory Junction `realpath` compatibility, updated `--doctor`, and `tests/test_cold_cache_guard.py` in CI.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

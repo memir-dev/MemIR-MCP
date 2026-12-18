@@ -1,20 +1,27 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Optional Antigravity Context & Cache Guard Hook for MemIR-MCP (0 external deps, Python 3.8+ stdlib).
+"""Optional Antigravity Context & Cache Guard Hook for MemIR-MCP v1.4.1 (0 external deps, Python 3.8+ stdlib).
 
-Handles two Antigravity lifecycle events:
-  - PreInvocation : O(1) tail-read of `transcriptPath` -> computes real `effective_context`
-                    (`input_tokens + cache_read_tokens + cache_creation_tokens`), unwraps Eager & Lazy
-                    `call_mcp_tool` calls, emits 0-token `metadata.user_markdown` alerts (`systemMessage: ""`
-                    on 100% of normal steps -> zero double-cache-bust!), and performs a 1-shot post-`/compact`
-                    checkpoint restore (`<= 1,500 B` from `.memir/memory.ir`, `.memir/checkpoint.ir`, `.memir/tasks/`).
-  - PreToolUse    : High-context `ask` gate before launching `swarm` (`effective_context >= 170K` or
-                    `>= 120K` with `>= 270s` idle TTL cliff) with 90s/batch debounce so `swarm x5` only prompts once.
+Handles three Antigravity lifecycle events (and shared helpers for `claude_code_hook.py`):
+  - PreInvocation : O(1) tail-read (256 KB) of `transcriptPath` -> computes real `effective_context`
+                    (`input_tokens + cache_read_tokens + cache_creation_tokens`), enforces the $0.00
+                    Cold-Cache Circuit Breaker (`>= 180K` & `>= TTL` idle at turn start, with `!` prefix
+                    and 120s 2nd-submit zero-friction bypasses), maintains 0-token `session_handoff.ir`,
+                    spawns a detached single-instance Warm-Compact TTL Toast watcher, emits 0-token
+                    `metadata.user_markdown` alerts (`systemMessage: ""` on 100% of normal steps -> zero
+                    double-cache-bust!), and performs a 1-shot post-`/compact` checkpoint restore.
+  - PreToolUse    : High-context `ask` gates for `swarm` (`>= 170K` or `>= 120K` + `>= 270s` idle, 90s
+                    batch debounce) and multi-step GUI/browser automation (`cua-driver`, `browser_*`,
+                    `playwright`, `puppeteer`, `computer`, `chrome_devtools` at `>= 120K`, 300s session
+                    debounce across both Eager and Lazy `call_mcp_tool`).
+  - Stop          : Atomically refreshes `session_handoff.ir` (`<= 1,800 B`, secret-scrubbed) and arms
+                    the detached TTL Toast watcher when `effective_context >= 180K`.
 
 Strict architectural boundaries:
-  - Lives ONLY in the optional Antigravity hook layer; Core MCP (`server.py`, `worker.py`, `cm_helpers.py`, `memir/`)
-    never reads `transcript.jsonl`.
-  - Never writes inside the target repository (0 repo disk writes, safe under `--readonly`).
+  - Lives ONLY in the optional hook layer; Core MCP (`server.py`, `worker.py`, `cm_helpers.py`, `memir/`)
+    never imports this module or reads `transcript.jsonl`.
+  - Respects `--readonly` (`0` bytes ever written inside the target repository) and clean-repo hygiene
+    (never creates `.memir/` in a repository that does not already have `.memir/`).
   - Fails open to `{}` on missing transcript or any unexpected error (<20ms target latency).
 """
 from datetime import datetime, timezone
@@ -22,12 +29,14 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 
-TAIL_READ_BYTES = 220 * 1024
+TAIL_READ_BYTES = 256 * 1024
 WARM_COMPACT_THRESHOLD = 155_000
 HIGH_TAX_THRESHOLD = 220_000
 SWARM_ASK_THRESHOLD = 170_000
@@ -42,6 +51,29 @@ SCATTERED_EDIT_STREAK = 3
 NUDGE_COOLDOWN_STEPS = 12
 SMALL_REPO_FILE_THRESHOLD = 15
 RESTORE_MAX_BYTES = 1500
+
+# v1.4.1 Cold-Cache Circuit Breaker, Local Handoff, Detached Watcher & GUI Gate defaults
+COLD_BREAKER_DEFAULT_TOKENS = 180_000
+CACHE_TTL_DEFAULT_SEC = 300.0
+COLD_BYPASS_WINDOW_SEC = 120.0
+HANDOFF_MIN_CTX_TOKENS = 100_000
+HANDOFF_MAX_BYTES = 4200
+HANDOFF_PROMPT_MAX_BYTES = 320
+HANDOFF_PREV_OUTCOME_MAX_BYTES = 600
+HANDOFF_OUTCOME_MAX_BYTES = 1600
+HANDOFF_THROTTLE_SEC = 25.0
+HANDOFF_TTL_DEFAULT_HOURS = 24.0
+GUI_GATE_DEFAULT_TOKENS = 120_000
+GUI_DEBOUNCE_SEC = 300.0
+WATCHER_MIN_CTX_TOKENS = 180_000
+WATCHER_COMPACT_EXIT_TOKENS = 150_000
+WATCHER_LEAD_DEFAULT_SEC = 90.0
+
+_CLI_OVERRIDES = {
+    "cache_ttl": None,
+    "no_cold_breaker": False,
+    "no_toast": False,
+}
 
 _META_TOOLS = {
     "update_focus",
@@ -67,6 +99,49 @@ _EDIT_TOOLS = {
 }
 
 _SWARM_LAUNCH_ACTIONS = {"", "add", "title"}
+
+_GUI_SERVER_KEYWORDS = (
+    "cua-driver",
+    "cua_driver",
+    "playwright",
+    "puppeteer",
+    "chrome_devtools",
+    "chrome-devtools",
+    "browsermcp",
+    "browser-use",
+    "browser_use",
+)
+
+_GUI_TOOL_PREFIXES = (
+    "cua-driver",
+    "cua_driver",
+    "cua_",
+    "browser_",
+    "playwright_",
+    "puppeteer_",
+    "computer_",
+    "chrome_devtools",
+    "chrome-devtools",
+    "mcp_cua-driver_",
+    "mcp_cua_driver_",
+    "mcp_cua_",
+    "mcp_browser",
+    "mcp_playwright",
+    "mcp_puppeteer",
+    "mcp_computer",
+    "mcp_chrome_devtools",
+    "mcp_chrome-devtools",
+)
+
+_STATIC_DOC_TOOL_KEYWORDS = (
+    "read_url",
+    "fetch_url",
+    "web_search",
+    "search_web",
+    "context7",
+    "resolve-library-id",
+    "get-library-docs",
+)
 
 _SKIP_SCAN_DIRS = {
     ".git",
@@ -111,9 +186,32 @@ _SENSITIVE_EXACT = {
 _SENSITIVE_EXTS = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk")
 _SAFE_ENV_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults", ".schema", ".spec", ".md", ".txt")
 _SECRET_LINE_RE = re.compile(
-    r"(?i)(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|bearer\s+[A-Za-z0-9._-]{12,}|"
-    r"sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,})"
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|bearer\s+[A-Za-z0-9._-]{8,}|"
+    r"sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{8,}|"
+    r"AIza[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{8,})"
 )
+
+# Multi-pattern secret scrubber for transcript-derived handoff text (Invariant #5)
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 _-]+KEY-----[\s\S]*?(?:-----END [A-Z0-9 _-]+KEY-----|$)"
+)
+_DB_CONN_URI_RE = re.compile(
+    r"(?i)\b(?:postgres(?:ql)?|mongodb(?:\+srv)?|redis(?:s)?|mysql|mariadb|amqp(?:s)?|mssql)://"
+    r"[^/\s:@\"'`]*:[^@\s\"'`]+@[^\s\"'`,;)\]}]+"
+)
+_BEARER_TOKEN_RE = re.compile(
+    r"(?i)\bBearer\s+(?:sk-[A-Za-z0-9_-]{6,}|[A-Za-z0-9._~+/=-]{8,})"
+)
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{8,}|"
+    r"AIza[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{8,})"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|"
+    r"secret|token|password|passwd)\s*[:=]\s*(?:'[^']*'|\"[^\"]*\"|[^\s,;)\]}]+)"
+)
+_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_UNCLOSED_FENCE_RE = re.compile(r"```[\s\S]*$")
 
 
 def _slice_utf8(text, max_bytes):
@@ -134,7 +232,11 @@ def _ascii_clean(text):
 
 
 def _is_sensitive_rel(rel_path):
-    p = str(rel_path or "").replace("\\", "/")
+    p = str(rel_path or "").replace("\\", "/").strip()
+    if not p:
+        return False
+    # Strip trailing :line or :line:col suffix if attached
+    p = re.sub(r":\d+(?::\d+)?$", "", p)
     parts = [seg.strip().lower() for seg in p.split("/") if seg.strip()]
     if not parts:
         return False
@@ -150,11 +252,59 @@ def _is_sensitive_rel(rel_path):
     return False
 
 
+def redact_secrets(text):
+    """Scrub credentials, tokens, PEM keys, DB URIs, and sensitive file paths -> `[REDACTED]`."""
+    if not text:
+        return ""
+    s = str(text)
+    s = _PEM_BLOCK_RE.sub("[REDACTED]", s)
+    s = _DB_CONN_URI_RE.sub("[REDACTED]", s)
+    s = _BEARER_TOKEN_RE.sub("[REDACTED]", s)
+    s = _KNOWN_TOKEN_RE.sub("[REDACTED]", s)
+    s = _KV_SECRET_RE.sub("[REDACTED]", s)
+
+    def _replace_path_tok(match):
+        tok = match.group(0)
+        core = tok.strip("\"'`()[]{},;")
+        if "=" in core:
+            k, v = core.split("=", 1)
+            if _is_sensitive_rel(v):
+                return k + "=[REDACTED]"
+        if _is_sensitive_rel(core):
+            return "[REDACTED]"
+        return tok
+
+    s = re.sub(r"[^\s,;()\[\]\"'`]+", _replace_path_tok, s)
+    return s
+
+
+def _strip_code_and_logs(text):
+    """Strip fenced code blocks and long stack/log dumps before compacting handoff lines."""
+    if not text:
+        return ""
+    s = redact_secrets(str(text))
+    s = _CODE_FENCE_RE.sub(" ", s)
+    if "```" in s:
+        s = _UNCLOSED_FENCE_RE.sub(" ", s)
+    cleaned_lines = []
+    for raw_ln in s.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        # Skip raw traceback / hex dump / huge single-token log lines
+        if len(ln) > 320 and " " not in ln[:120]:
+            continue
+        cleaned_lines.append(ln)
+    merged = " ".join(cleaned_lines)
+    merged = re.sub(r"\s+", " ", merged).strip()
+    return redact_secrets(merged)
+
+
 def _sanitize_checkpoint_line(line):
     s = _ascii_clean(line).strip()
     if not s:
         return ""
-    if _SECRET_LINE_RE.search(s):
+    if _SECRET_LINE_RE.search(s) or _DB_CONN_URI_RE.search(s):
         return "[redacted sensitive line]"
     # Filter any sensitive filename token on the line (including key=path or path:line)
     for tok in re.split(r"[\s,;()\[\]=:'\"`]+", s):
@@ -164,6 +314,9 @@ def _sanitize_checkpoint_line(line):
 
 
 def _parse_iso_ts(val):
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        return (fv / 1000.0) if fv > 1e12 else fv
     if not val or not isinstance(val, str):
         return None
     s = val.strip()
@@ -235,8 +388,12 @@ def unwrap_tool_call(raw_name, raw_args):
     args = _parse_maybe_json_dict(raw_args)
 
     if name == "call_mcp_tool":
-        srv = str(_unquote_json_str(args.get("ServerName") or args.get("server_name") or "")).strip().lower()
-        tname = str(_unquote_json_str(args.get("ToolName") or args.get("tool_name") or "")).strip()
+        srv = str(
+            _unquote_json_str(args.get("ServerName") or args.get("server_name") or args.get("server") or "")
+        ).strip().lower()
+        tname = str(
+            _unquote_json_str(args.get("ToolName") or args.get("tool_name") or args.get("tool") or "")
+        ).strip()
         inner_raw = args.get("Arguments") if "Arguments" in args else args.get("arguments")
         inner_args = _parse_maybe_json_dict(inner_raw)
         if srv in ("code-mode", "codemode", "codemodeagy", "memir-mcp", "memir"):
@@ -252,6 +409,40 @@ def unwrap_tool_call(raw_name, raw_args):
     if low.startswith("mcp_codemode_"):
         return name[len("mcp_codemode_") :], args
     return name, args
+
+
+def _is_gui_browser_tool(raw_name, raw_args):
+    """Identify multi-step GUI/browser automation tools across both Eager and Lazy (`call_mcp_tool`) calls."""
+    name = str(raw_name or "").strip()
+    if not name:
+        return False
+    low = name.lower()
+    if any(k in low for k in _STATIC_DOC_TOOL_KEYWORDS):
+        return False
+
+    if low == "call_mcp_tool":
+        args = _parse_maybe_json_dict(raw_args)
+        srv = str(
+            _unquote_json_str(args.get("ServerName") or args.get("server_name") or args.get("server") or "")
+        ).strip().lower()
+        tname = str(
+            _unquote_json_str(args.get("ToolName") or args.get("tool_name") or args.get("tool") or "")
+        ).strip().lower()
+        if any(k in tname for k in _STATIC_DOC_TOOL_KEYWORDS) or any(k in srv for k in ("context7", "code-mode", "memir")):
+            return False
+        if srv == "cua" or srv == "computer" or any(k in srv for k in _GUI_SERVER_KEYWORDS):
+            return True
+        if tname == "computer" or tname.startswith(_GUI_TOOL_PREFIXES):
+            return True
+        return False
+
+    if low == "computer" or low.startswith(_GUI_TOOL_PREFIXES):
+        return True
+    if low.startswith("mcp_"):
+        rest = low[4:]
+        if any(rest.startswith(k + "_") or rest == k for k in _GUI_SERVER_KEYWORDS):
+            return True
+    return False
 
 
 def _extract_tokens(obj):
@@ -275,10 +466,13 @@ def _extract_tokens(obj):
         out_tok = obj.get("completion_tokens", obj.get("candidatesTokenCount", 0))
 
     if in_tok is None and cache_read is None:
-        # Check nested `usage` dict if present
+        # Check nested `usage` dict or Claude Code `message.usage` if present
         usage = obj.get("usage")
         if isinstance(usage, dict):
             return _extract_tokens(usage)
+        msg = obj.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+            return _extract_tokens(msg["usage"])
         return None
     try:
         in_i = max(0, int(in_tok or 0))
@@ -293,24 +487,144 @@ def _extract_tokens(obj):
 
 def _extract_tool_calls(obj):
     raw_tcs = obj.get("tool_calls") or obj.get("toolCalls")
-    if not isinstance(raw_tcs, list):
-        return []
     out = []
-    for item in raw_tcs:
-        if not isinstance(item, dict):
-            continue
-        rname = item.get("name") or item.get("tool_name") or item.get("toolName") or ""
-        rargs = item.get("args") if "args" in item else item.get("arguments")
-        cname, cargs = unwrap_tool_call(rname, rargs)
-        if cname:
-            out.append({"name": cname, "raw_name": str(rname), "args": cargs})
+    if isinstance(raw_tcs, list):
+        for item in raw_tcs:
+            if not isinstance(item, dict):
+                continue
+            rname = item.get("name") or item.get("tool_name") or item.get("toolName") or ""
+            rargs = item.get("args") if "args" in item else item.get("arguments")
+            cname, cargs = unwrap_tool_call(rname, rargs)
+            if cname:
+                out.append({"name": cname, "raw_name": str(rname), "args": cargs})
+        return out
+
+    # Support Claude Code content blocks `[{"type": "tool_use", "name": ..., "input": ...}]`
+    msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                rname = blk.get("name") or ""
+                rargs = blk.get("input") if "input" in blk else blk.get("args")
+                cname, cargs = unwrap_tool_call(rname, rargs)
+                if cname:
+                    out.append({"name": cname, "raw_name": str(rname), "args": cargs})
     return out
+
+
+def _extract_text_blocks(val):
+    """Extract plain text from string or Claude/Antigravity content block list (ignoring tool_use/tool_result)."""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        parts = []
+        for item in val:
+            if isinstance(item, str):
+                if item.strip():
+                    parts.append(item.strip())
+            elif isinstance(item, dict):
+                btype = str(item.get("type") or "").lower()
+                if btype in ("tool_use", "tool_result", "thinking", "redacted_thinking", "image"):
+                    continue
+                if btype in ("text", "input_text", "output_text", ""):
+                    txt = item.get("text") if isinstance(item.get("text"), str) else item.get("content")
+                    if isinstance(txt, str) and txt.strip():
+                        parts.append(txt.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _extract_role_and_text(obj, stype):
+    """Fast extraction of `(role, text)` -> role in ('user', 'assistant', '') without parsing heavy tool outputs."""
+    msg = obj.get("message") if isinstance(obj.get("message"), dict) else None
+    role = str((msg.get("role") if msg else None) or obj.get("role") or "").strip().lower()
+    source = str(obj.get("source") or "").strip().upper()
+
+    if not role:
+        if stype in ("USER", "USER_INPUT", "USER_MESSAGE", "HUMAN") or source == "USER":
+            role = "user"
+        elif stype in ("ASSISTANT", "PLANNER_RESPONSE", "MODEL_RESPONSE", "ASSISTANT_RESPONSE") or source == "MODEL":
+            role = "assistant"
+
+    if role not in ("user", "assistant"):
+        return "", ""
+    if any(k in stype for k in ("TOOL_RESULT", "TOOL_OUTPUT", "TOOL_CALL", "SYSTEM", "COMPACT", "CONTEXT_SUMMARY")):
+        return "", ""
+
+    raw_val = None
+    if msg is not None and "content" in msg:
+        raw_val = msg.get("content")
+    else:
+        for k in ("content", "text", "response", "prompt", "userInput"):
+            if k in obj and obj.get(k):
+                raw_val = obj.get(k)
+                break
+    txt = _extract_text_blocks(raw_val)
+    if not txt:
+        return "", ""
+    if role == "user":
+        if "<CONTEXT_SUMMARY>" in txt[:400]:
+            return "", ""
+        m_req = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", txt, re.DOTALL)
+        if m_req:
+            txt = m_req.group(1).strip()
+        else:
+            txt = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", txt, flags=re.DOTALL).strip()
+        if not txt or txt.lower() in ("/compact", "/clear"):
+            return "", ""
+    return role, txt
+
+
+def _extract_raw_files_from_steps(steps):
+    """Collect up to 14 recently accessed file path candidates from tool calls in `steps`."""
+    seen = []
+    scalar_keys = ("Path", "TargetFile", "AbsolutePath", "file", "path", "file_path", "filePath")
+    list_keys = ("paths", "ranges", "slices", "files")
+    for st in reversed(steps[-25:]):
+        for tc in reversed(st.get("tool_calls") or []):
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                continue
+            cands = []
+            for sk in scalar_keys:
+                v = args.get(sk)
+                if isinstance(v, str) and v.strip():
+                    cands.append(v.strip())
+            for lk in list_keys:
+                lv = args.get(lk)
+                if isinstance(lv, list):
+                    for item in lv[:8]:
+                        if isinstance(item, str) and item.strip():
+                            cands.append(item.strip())
+                        elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                            cands.append(item["path"].strip())
+            for raw_p in cands:
+                p = raw_p.strip()
+                if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'"):
+                    p = p[1:-1].strip()
+                clean_p = re.sub(r":(?:\d+(?:[-:,]\d+)*|[A-Za-z_][A-Za-z0-9_.]*)$", "", p).strip()
+                if len(clean_p) == 1 and len(p) >= 3 and p[1] == ":":
+                    clean_p = p
+                if clean_p and clean_p not in seen:
+                    seen.append(clean_p)
+                    if len(seen) >= 14:
+                        return seen
+    return seen
 
 
 def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
     """O(1) tail-read of `transcript.jsonl` (safe UTF-8 & CRLF, <20ms even on 10MB+ files)."""
+    empty = {
+        "steps": [],
+        "compact_marker_after_last": False,
+        "user_prompts": [],
+        "prev_assistant_text": "",
+        "last_assistant_text": "",
+        "recent_files": [],
+    }
     if not transcript_path or not isinstance(transcript_path, str) or not os.path.isfile(transcript_path):
-        return {"steps": [], "compact_marker_after_last": False}
+        return empty
     try:
         with open(transcript_path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
@@ -322,17 +636,20 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
                 fh.seek(0)
             raw = fh.read()
     except OSError:
-        return {"steps": [], "compact_marker_after_last": False}
+        return empty
 
     if truncated_head:
         nl = raw.find(b"\n")
         if nl != -1:
             raw = raw[nl + 1 :]
         else:
-            return {"steps": [], "compact_marker_after_last": False}
+            return empty
 
     text = raw.decode("utf-8", errors="replace")
     steps = []
+    user_prompts = []
+    assistant_texts = []
+    last_assistant_text = ""
     compact_marker_after_last = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -342,13 +659,13 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
             obj = json.loads(line)
         except ValueError:
             # Salvage token counts & tool_calls if a long line was truncated at the end
-            if '"input_tokens"' in line or '"cache_read_tokens"' in line:
+            if '"input_tokens"' in line or '"cache_read_tokens"' in line or '"cache_read_input_tokens"' in line:
                 m_in = re.search(r'"input_tokens"\s*:\s*(\d+)', line)
-                m_cr = re.search(r'"cache_read_tokens"\s*:\s*(\d+)', line)
+                m_cr = re.search(r'"cache_read_(?:input_)?tokens"\s*:\s*(\d+)', line)
                 m_cc = re.search(r'"cache_creation_(?:input_)?tokens"\s*:\s*(\d+)', line)
                 m_out = re.search(r'"output_tokens"\s*:\s*(\d+)', line)
                 m_si = re.search(r'"step_index"\s*:\s*(\d+)', line)
-                m_ts = re.search(r'"created_at"\s*:\s*"([^"]+)"', line)
+                m_ts = re.search(r'"(?:created_at|timestamp)"\s*:\s*"([^"]+)"', line)
                 if m_in or m_cr:
                     in_i = int(m_in.group(1)) if m_in else 0
                     cr_i = int(m_cr.group(1)) if m_cr else 0
@@ -376,6 +693,20 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
         if not isinstance(obj, dict):
             continue
         stype = str(obj.get("type") or "").upper()
+        if stype != "GENERIC":
+            role, rtxt = _extract_role_and_text(obj, stype)
+            if role == "user":
+                if not user_prompts or user_prompts[-1] != rtxt:
+                    user_prompts.append(rtxt)
+                    if len(user_prompts) > 8:
+                        user_prompts = user_prompts[-5:]
+            elif role == "assistant":
+                last_assistant_text = rtxt
+                if not assistant_texts or assistant_texts[-1] != rtxt:
+                    assistant_texts.append(rtxt)
+                    if len(assistant_texts) > 4:
+                        assistant_texts = assistant_texts[-2:]
+
         toks = _extract_tokens(obj)
         if toks is not None:
             in_i, cr_i, cc_i, out_i, eff = toks
@@ -405,26 +736,117 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
             ):
                 compact_marker_after_last = True
 
-    return {"steps": steps, "compact_marker_after_last": compact_marker_after_last}
+    return {
+        "steps": steps,
+        "compact_marker_after_last": compact_marker_after_last,
+        "user_prompts": user_prompts[-5:],
+        "prev_assistant_text": assistant_texts[-2] if len(assistant_texts) >= 2 else "",
+        "last_assistant_text": last_assistant_text,
+        "recent_files": _extract_raw_files_from_steps(steps),
+    }
 
 
 def _plugin_dir():
     return os.path.join(os.path.expanduser("~"), ".gemini", "config", "plugins", "code-mode")
 
 
-def _is_readonly_mode():
-    env_mode = (os.environ.get("CODEMODE_MODE") or "").strip().lower()
-    if env_mode == "readonly" or (os.environ.get("CODEMODE_READONLY") or "").strip() == "1":
-        return True
+def _load_plugin_prefs():
     prefs_path = os.path.join(_plugin_dir(), ".codemode_prefs.json")
     try:
         with open(prefs_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, dict) and str(data.get("serverMode") or "").strip().lower() == "readonly":
-            return True
+        if isinstance(data, dict):
+            return data
     except (OSError, ValueError):
         pass
+    return {}
+
+
+def _is_readonly_mode(explicit_readonly=False):
+    if explicit_readonly:
+        return True
+    env_mode = (os.environ.get("CODEMODE_MODE") or "").strip().lower()
+    if env_mode == "readonly" or (os.environ.get("CODEMODE_READONLY") or "").strip() == "1":
+        return True
+    data = _load_plugin_prefs()
+    if str(data.get("serverMode") or "").strip().lower() == "readonly":
+        return True
     return False
+
+
+def _get_cold_breaker_tokens():
+    if _CLI_OVERRIDES.get("no_cold_breaker"):
+        return 0
+    raw = (os.environ.get("CODEMODE_COLD_BREAKER_TOKENS") or "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    prefs = _load_plugin_prefs()
+    if prefs.get("coldBreaker") is False:
+        return 0
+    return COLD_BREAKER_DEFAULT_TOKENS
+
+
+def _get_cache_ttl_sec():
+    if _CLI_OVERRIDES.get("cache_ttl") is not None:
+        return max(1.0, float(_CLI_OVERRIDES["cache_ttl"]))
+    raw = (os.environ.get("CODEMODE_CACHE_TTL_SECONDS") or "").strip()
+    if raw:
+        try:
+            return max(1.0, float(raw))
+        except ValueError:
+            pass
+    prefs = _load_plugin_prefs()
+    saved_ttl = prefs.get("cacheTtlSeconds")
+    if isinstance(saved_ttl, (int, float)) and saved_ttl > 0:
+        return float(saved_ttl)
+    return CACHE_TTL_DEFAULT_SEC
+
+
+def _get_handoff_ttl_hours():
+    raw = (os.environ.get("CODEMODE_HANDOFF_TTL_HOURS") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return HANDOFF_TTL_DEFAULT_HOURS
+
+
+def _get_gui_gate_tokens():
+    raw = (os.environ.get("CODEMODE_GUI_GATE_TOKENS") or "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return GUI_GATE_DEFAULT_TOKENS
+
+
+def _is_ttl_toast_enabled():
+    if _CLI_OVERRIDES.get("no_toast"):
+        return False
+    raw = (os.environ.get("CODEMODE_TTL_TOAST") or "").strip().lower()
+    if raw == "0" or raw == "false":
+        return False
+    if raw == "force":
+        return True
+    if (
+        (os.environ.get("CODEMODE_TEST_MODE") or "").strip() == "1"
+        or os.environ.get("PYTEST_CURRENT_TEST")
+        or (os.environ.get("CI") or "").strip().lower() in ("1", "true", "yes")
+    ):
+        return False
+    # Prevent spawning background watcher timers when imported inside in-process unittest suites
+    if not raw and "unittest" in sys.modules:
+        return False
+    if not raw:
+        prefs = _load_plugin_prefs()
+        if prefs.get("ttlToast") is False:
+            return False
+    return True
 
 
 def _resolve_state_dir(payload):
@@ -435,7 +857,10 @@ def _resolve_state_dir(payload):
     if isinstance(art_dir, str) and art_dir.strip():
         cand = os.path.join(os.path.abspath(os.path.expanduser(art_dir.strip())), "scratch")
         return cand
-    return os.path.join(_plugin_dir(), ".guard_state")
+    pdir = _plugin_dir()
+    if os.path.isdir(pdir):
+        return os.path.join(pdir, ".guard_state")
+    return os.path.join(os.path.expanduser("~"), ".memir-mcp", "guard_state")
 
 
 def _state_file_path(payload, transcript_path):
@@ -497,7 +922,7 @@ def _resolve_workspace_from_payload(payload):
     if not isinstance(payload, dict):
         return None
     cands = []
-    for k in ("workspaceDir", "workspaceRoot", "workspacePath", "projectDir"):
+    for k in ("workspaceDir", "workspaceRoot", "workspacePath", "projectDir", "workspace_root", "project_dir"):
         v = payload.get(k)
         if isinstance(v, str) and v.strip():
             cands.append(v.strip())
@@ -525,6 +950,37 @@ def _resolve_workspace_from_payload(payload):
             continue
         return os.path.abspath(p)
     return None
+
+
+def _read_git_branch_head(ws_dir):
+    """Zero-subprocess (<0.3ms) `.git/HEAD` reader strictly bounded within `ws_dir`."""
+    if not ws_dir or not os.path.isdir(ws_dir):
+        return ""
+    try:
+        real_ws = os.path.realpath(ws_dir)
+        dot_git = os.path.join(real_ws, ".git")
+        head_file = None
+        if os.path.isdir(dot_git) and not os.path.islink(dot_git):
+            head_file = os.path.join(dot_git, "HEAD")
+        elif os.path.isfile(dot_git) and not os.path.islink(dot_git):
+            with open(dot_git, "r", encoding="utf-8", errors="replace") as fh:
+                raw_ptr = fh.read(512).strip()
+            if raw_ptr.lower().startswith("gitdir:"):
+                gdir = raw_ptr.split(":", 1)[1].strip()
+                if not os.path.isabs(gdir):
+                    gdir = os.path.abspath(os.path.join(real_ws, gdir))
+                head_file = os.path.join(gdir, "HEAD")
+        if head_file and os.path.isfile(head_file):
+            with open(head_file, "r", encoding="utf-8", errors="replace") as fh:
+                raw_h = fh.read(256).strip()
+            if raw_h.startswith("ref: refs/heads/"):
+                br = raw_h[len("ref: refs/heads/") :].strip()
+                return re.sub(r"[^A-Za-z0-9._/-]+", "", br)[:48]
+            if re.match(r"^[0-9a-fA-F]{7,40}$", raw_h):
+                return raw_h[:7]
+    except OSError:
+        pass
+    return ""
 
 
 def _is_small_repo(ws_dir, threshold=SMALL_REPO_FILE_THRESHOLD):
@@ -597,26 +1053,29 @@ def _count_trailing_streak(steps, predicate):
     return n
 
 
+def _safe_read_ws_file(ws_dir, rel_path, cap=8192):
+    if not ws_dir or not os.path.isdir(ws_dir):
+        return ""
+    try:
+        real_ws = os.path.realpath(ws_dir)
+        cand = os.path.join(ws_dir, rel_path)
+        rp = os.path.realpath(cand)
+        if os.path.commonpath([real_ws, rp]) != real_ws:
+            return ""
+        if not os.path.isfile(rp):
+            return ""
+        with open(rp, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(cap)
+    except (OSError, ValueError):
+        return ""
+
+
 def _build_post_compact_restore(ws_dir, max_bytes=RESTORE_MAX_BYTES):
     """Build compact <=1,500B pure-ASCII recovery bundle from `.memir/memory.ir`, `.memir/checkpoint.ir`, `.memir/tasks/`."""
     lines = ["[code-mode post-/compact restore]"]
     if ws_dir and os.path.isdir(ws_dir):
-        memir_dir = os.path.join(ws_dir, ".memir")
         real_ws = os.path.realpath(ws_dir)
-
-        def _safe_read_file(fp, cap=8192):
-            try:
-                rp = os.path.realpath(fp)
-                if os.path.commonpath([real_ws, rp]) != real_ws:
-                    return ""
-                if not os.path.isfile(rp):
-                    return ""
-                with open(rp, "r", encoding="utf-8", errors="replace") as fh:
-                    return fh.read(cap)
-            except (OSError, ValueError):
-                return ""
-
-        mem_txt = _safe_read_file(os.path.join(memir_dir, "memory.ir"))
+        mem_txt = _safe_read_ws_file(ws_dir, os.path.join(".memir", "memory.ir"))
         if mem_txt:
             wanted = []
             for raw_ln in mem_txt.splitlines():
@@ -626,14 +1085,14 @@ def _build_post_compact_restore(ws_dir, max_bytes=RESTORE_MAX_BYTES):
             if wanted:
                 lines.extend(wanted[:10])
 
-        ckpt_txt = _safe_read_file(os.path.join(memir_dir, "checkpoint.ir"))
+        ckpt_txt = _safe_read_ws_file(ws_dir, os.path.join(".memir", "checkpoint.ir"))
         if ckpt_txt:
             for raw_ln in ckpt_txt.splitlines():
                 s = _sanitize_checkpoint_line(raw_ln)
                 if s and not s.startswith("#"):
                     lines.append(s)
 
-        tasks_dir = os.path.join(memir_dir, "tasks")
+        tasks_dir = os.path.join(ws_dir, ".memir", "tasks")
         try:
             if os.path.isdir(tasks_dir) and os.path.commonpath([real_ws, os.path.realpath(tasks_dir)]) == real_ws:
                 task_files = []
@@ -664,6 +1123,733 @@ def _fmt_k(tokens):
     return "%.1fK" % (float(tokens) / 1000.0)
 
 
+# ---------------------------------------------------------------------------
+# Item A: 0-Token Local Session Handoff (`session_handoff.ir`)
+# ---------------------------------------------------------------------------
+
+def _handoff_fallback_dir():
+    override = (os.environ.get("CODEMODE_HANDOFF_DIR") or "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(os.path.expanduser("~"), ".memir-mcp", "handoffs")
+
+
+def _handoff_fallback_path(ws_dir):
+    if not ws_dir:
+        return None
+    try:
+        real_ws = os.path.normcase(os.path.realpath(os.path.abspath(ws_dir)))
+    except OSError:
+        real_ws = os.path.normcase(os.path.abspath(ws_dir))
+    digest = hashlib.sha1(real_ws.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return os.path.join(_handoff_fallback_dir(), "%s.ir" % digest)
+
+
+def _repo_memir_handoff_path(ws_dir):
+    """Return `<ws_dir>/.memir/session_handoff.ir` ONLY if `<ws_dir>/.memir/` exists strictly inside `ws_dir`."""
+    if not ws_dir or not os.path.isdir(ws_dir):
+        return None
+    try:
+        real_ws = os.path.realpath(ws_dir)
+        memir_dir = os.path.join(ws_dir, ".memir")
+        if not os.path.isdir(memir_dir) or os.path.islink(memir_dir):
+            return None
+        real_memir = os.path.realpath(memir_dir)
+        if os.path.commonpath([real_ws, real_memir]) != real_ws:
+            return None
+        cand = os.path.join(real_memir, "session_handoff.ir")
+        if os.path.exists(cand):
+            if os.path.islink(cand) or os.path.commonpath([real_ws, os.path.realpath(cand)]) != real_ws:
+                return None
+        return cand
+    except (OSError, ValueError):
+        return None
+
+
+def resolve_handoff_write_path(ws_dir, readonly=False):
+    """Choose safe handoff write target obeying Invariant #4 (`0` repo writes in `--readonly` or clean repos)."""
+    if not ws_dir or not os.path.isdir(ws_dir):
+        return None
+    if _is_readonly_mode(explicit_readonly=readonly):
+        # Strictly 0 bytes written inside the repository under --readonly!
+        # Use external runtime fallback only if CODEMODE_HANDOFF_DIR or ~/.memir-mcp is used outside ws_dir.
+        fb = _handoff_fallback_path(ws_dir)
+        if fb:
+            try:
+                real_ws = os.path.realpath(ws_dir)
+                real_fb_parent = os.path.realpath(os.path.dirname(fb))
+                if os.path.commonpath([real_ws, real_fb_parent]) == real_ws:
+                    return None
+            except (OSError, ValueError):
+                pass
+        return fb
+
+    repo_target = _repo_memir_handoff_path(ws_dir)
+    if repo_target is not None:
+        return repo_target
+    return _handoff_fallback_path(ws_dir)
+
+
+PENDING_PROMPT_MAX_BYTES = 800
+PENDING_TTL_DEFAULT_SEC = 1800.0
+
+
+def _normalize_active_files(raw_files, ws_dir):
+    """Normalize tool-accessed file paths strictly within `ws_dir` (excluding `.env`/`.git`/secrets)."""
+    if not raw_files:
+        return []
+    real_ws = None
+    if ws_dir and os.path.isdir(ws_dir):
+        try:
+            real_ws = os.path.realpath(ws_dir)
+        except OSError:
+            real_ws = None
+    out = []
+    seen_low = set()
+    for raw_p in raw_files:
+        p = str(raw_p or "").strip().strip("\"'`")
+        if not p or "*" in p or "?" in p:
+            continue
+        rel = ""
+        if os.path.isabs(p):
+            if not real_ws:
+                continue
+            try:
+                rp = os.path.realpath(p)
+                if os.path.commonpath([real_ws, rp]) != real_ws or rp == real_ws:
+                    continue
+                if os.path.isdir(rp):
+                    continue
+                rel = os.path.relpath(rp, real_ws).replace("\\", "/")
+            except (OSError, ValueError):
+                continue
+        else:
+            cand_rel = p.replace("\\", "/").lstrip("./")
+            if not cand_rel or cand_rel.startswith("..") or "/../" in cand_rel:
+                continue
+            if real_ws:
+                full_cand = os.path.join(real_ws, cand_rel)
+                try:
+                    rp = os.path.realpath(full_cand)
+                    if os.path.commonpath([real_ws, rp]) != real_ws or os.path.isdir(rp):
+                        continue
+                except (OSError, ValueError):
+                    continue
+            rel = cand_rel
+        if not rel or _is_sensitive_rel(rel) or _SECRET_LINE_RE.search(rel):
+            continue
+        low = rel.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            out.append(rel)
+            if len(out) >= 10:
+                break
+    return out
+
+
+def _clean_pending_prompt(prompt_text):
+    if not prompt_text:
+        return ""
+    s = redact_secrets(str(prompt_text)).strip()
+    if not s or s.lower() in ("/compact", "/clear"):
+        return ""
+    s = _CODE_FENCE_RE.sub(" [code] ", s)
+    if "```" in s:
+        s = _UNCLOSED_FENCE_RE.sub(" [code]", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = redact_secrets(s)
+    return _slice_utf8(s, PENDING_PROMPT_MAX_BYTES).strip()
+
+
+def _copy_to_clipboard_best_effort(text):
+    """Copy blocked prompt to OS clipboard (`<15ms` via `clip.exe`/`pbcopy`), disabled in tests/CI."""
+    if not text or not str(text).strip():
+        return False
+    if (os.environ.get("CODEMODE_NO_CLIPBOARD") or "").strip() == "1":
+        return False
+    if (os.environ.get("CODEMODE_FORCE_CLIPBOARD") or "").strip() != "1":
+        if (
+            "unittest" in sys.modules
+            or os.environ.get("PYTEST_CURRENT_TEST")
+            or (os.environ.get("CODEMODE_TEST_MODE") or "").strip() == "1"
+            or (os.environ.get("CI") or "").strip().lower() in ("1", "true", "yes")
+        ):
+            return False
+    raw = str(text)
+    try:
+        if os.name == "nt":
+            clip_bin = shutil.which("clip.exe") or shutil.which("clip")
+            if not clip_bin:
+                return False
+            subprocess.run(
+                [clip_bin],
+                input=raw.encode("utf-16le", errors="replace"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                timeout=0.8,
+            )
+            return True
+        if sys.platform == "darwin":
+            pb = shutil.which("pbcopy")
+            if pb:
+                subprocess.run(
+                    [pb],
+                    input=raw.encode("utf-8", errors="replace"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    timeout=0.8,
+                )
+                return True
+        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
+            if shutil.which(cmd[0]):
+                subprocess.run(
+                    cmd,
+                    input=raw.encode("utf-8", errors="replace"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    timeout=0.8,
+                )
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def build_session_handoff(parsed, ws_dir=None, eff=0, now_ts=None, max_bytes=HANDOFF_MAX_BYTES, pending_prompt=""):
+    """Build pure-stdlib, secret-scrubbed `session_handoff.ir` capped at `<= 4,200 B` UTF-8."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    ts_iso = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not eff:
+        _steps = (parsed or {}).get("steps") or []
+        if _steps and isinstance(_steps[-1], dict):
+            try:
+                eff = int(_steps[-1].get("effective_context") or 0)
+            except (TypeError, ValueError):
+                eff = 0
+    branch = _read_git_branch_head(ws_dir) if ws_dir else ""
+    hdr = "@handoff ts=%s ctx=%s" % (ts_iso, _fmt_k(eff))
+    if branch:
+        hdr += " branch=%s" % branch
+
+    lines = [hdr]
+
+    # Put @pending_prompt right under @handoff so it is NEVER truncated by SessionStart's 5.5KB cap!
+    clean_pending = _clean_pending_prompt(pending_prompt)
+    if clean_pending:
+        lines.append("@pending_prompt")
+        lines.append(clean_pending)
+        lines.append(
+            "@resume_hint Prompt above was paused on cold cache; if user sends '.', 'ok', or 'tiep', "
+            "execute @pending_prompt immediately using the restored context & @active_files below."
+        )
+
+    active_files = _normalize_active_files((parsed or {}).get("recent_files") or [], ws_dir)
+    if active_files:
+        lines.append("@active_files " + ", ".join(active_files))
+
+    prompt_cap = 260 if clean_pending else HANDOFF_PROMPT_MAX_BYTES
+    prev_outcome_cap = 450 if clean_pending else HANDOFF_PREV_OUTCOME_MAX_BYTES
+    outcome_cap = 1450 if clean_pending else HANDOFF_OUTCOME_MAX_BYTES
+
+    raw_prompts = (parsed or {}).get("user_prompts") or []
+    clean_prompts = []
+    for rp in raw_prompts[-5:]:
+        cp = _strip_code_and_logs(rp)
+        if not cp:
+            continue
+        cp = _slice_utf8(cp, prompt_cap).strip()
+        if cp:
+            clean_prompts.append("- " + cp)
+    if clean_prompts:
+        lines.append("@recent_prompts")
+        lines.extend(clean_prompts[:5])
+
+    raw_prev_outcome = (parsed or {}).get("prev_assistant_text") or ""
+    raw_outcome = (parsed or {}).get("last_assistant_text") or ""
+    clean_prev_outcome = _strip_code_and_logs(raw_prev_outcome)
+    clean_outcome = _strip_code_and_logs(raw_outcome)
+    if clean_prev_outcome and clean_prev_outcome != clean_outcome:
+        clean_prev_outcome = _slice_utf8(clean_prev_outcome, prev_outcome_cap).strip()
+        if clean_prev_outcome:
+            lines.append("@prev_outcome")
+            lines.append(clean_prev_outcome)
+    if clean_outcome:
+        clean_outcome = _slice_utf8(clean_outcome, outcome_cap).strip()
+        if clean_outcome:
+            lines.append("@last_outcome")
+            lines.append(clean_outcome)
+
+    state_lines = []
+    if ws_dir and os.path.isdir(ws_dir):
+        ckpt_txt = _safe_read_ws_file(ws_dir, os.path.join(".memir", "checkpoint.ir"), cap=6144)
+        if ckpt_txt:
+            for raw_ln in ckpt_txt.splitlines():
+                rs = redact_secrets(raw_ln)
+                s = _sanitize_checkpoint_line(rs)
+                if s and s.startswith(("@ckpt", "@edited", "@verify", "@tasks")):
+                    state_lines.append(s)
+                    if len(state_lines) >= 6:
+                        break
+        mem_txt = _safe_read_ws_file(ws_dir, os.path.join(".memir", "memory.ir"), cap=6144)
+        if mem_txt:
+            mem_picked = 0
+            for raw_ln in mem_txt.splitlines():
+                rs = redact_secrets(raw_ln)
+                s = _sanitize_checkpoint_line(rs)
+                if s and s.startswith(("!BUG", "!NEXT", "!RULE", "!DECISION")):
+                    state_lines.append(_slice_utf8(s, 180))
+                    mem_picked += 1
+                    if mem_picked >= 6:
+                        break
+    if state_lines:
+        lines.append("@state")
+        lines.extend(state_lines)
+
+    body = redact_secrets("\n".join(lines)).strip() + "\n"
+    if len(body.encode("utf-8", errors="replace")) > max_bytes:
+        body = _slice_utf8(body, max_bytes - 1).rstrip() + "\n"
+    return body
+
+
+def write_session_handoff(
+    parsed,
+    ws_dir,
+    eff=0,
+    now_ts=None,
+    readonly=False,
+    max_bytes=HANDOFF_MAX_BYTES,
+    pending_prompt="",
+):
+    """Atomically write `session_handoff.ir` (returns path written or `None`)."""
+    target = resolve_handoff_write_path(ws_dir, readonly=readonly)
+    if not target:
+        return None
+    content = build_session_handoff(
+        parsed,
+        ws_dir=ws_dir,
+        eff=eff,
+        now_ts=now_ts,
+        max_bytes=max_bytes,
+        pending_prompt=pending_prompt,
+    )
+    _atomic_write_text(target, content)
+    return target
+
+
+def _strip_pending_section(handoff_text):
+    """Remove `@pending_prompt` + its body + `@resume_hint` while keeping full project context."""
+    if "@pending_prompt" not in handoff_text:
+        return handoff_text
+    kept = []
+    skipping_pending = False
+    for ln in handoff_text.splitlines():
+        s = ln.strip()
+        if s == "@pending_prompt":
+            skipping_pending = True
+            continue
+        if s.startswith("@resume_hint"):
+            skipping_pending = False
+            continue
+        if skipping_pending:
+            if s.startswith("@"):  # Next section began
+                skipping_pending = False
+                kept.append(ln)
+            continue
+        kept.append(ln)
+    return "\n".join(kept).strip()
+
+
+def _consume_pending_once_check(ws_dir, handoff_path, mtime_ns, pending_body):
+    """Track 1-shot consumption of `@pending_prompt` OUTSIDE the repo (`0` repo writes on SessionStart)."""
+    try:
+        sdir = _resolve_state_dir({})
+        reg_path = os.path.join(sdir, "cm_consumed_pending.json")
+        reg = _load_state(reg_path)
+        ws_key = hashlib.sha1(
+            os.path.normcase(os.path.realpath(os.path.abspath(ws_dir))).encode("utf-8", errors="replace")
+        ).hexdigest()[:16]
+        sig = hashlib.sha1(("%s:%d:%s" % (handoff_path, int(mtime_ns), pending_body)).encode("utf-8", errors="replace")).hexdigest()[:20]
+        if reg.get(ws_key) == sig:
+            return False  # Already consumed in an earlier New Chat!
+        reg[ws_key] = sig
+        # Bound registry size to 32 workspaces
+        if len(reg) > 32:
+            for old_k in list(reg.keys())[:-32]:
+                reg.pop(old_k, None)
+        _save_state(reg_path, reg)
+        return True
+    except Exception:
+        return True
+
+
+def load_recent_handoff(ws_dir, max_age_hours=None, now_ts=None, consume_pending=False):
+    """Load freshest (`<= TTL`, default 24h) `session_handoff.ir` for `ws_dir` (newest mtime wins; repo `.memir/` breaks ties)."""
+    if not ws_dir or not os.path.isdir(ws_dir):
+        return ""
+    ttl_hours = _get_handoff_ttl_hours() if max_age_hours is None else float(max_age_hours)
+    if ttl_hours <= 0:
+        return ""
+    now = float(now_ts) if now_ts is not None else time.time()
+    max_age_sec = ttl_hours * 3600.0
+
+    candidates = []
+    repo_p = _repo_memir_handoff_path(ws_dir)
+    if repo_p and os.path.isfile(repo_p):
+        candidates.append((0, repo_p))
+    fb_p = _handoff_fallback_path(ws_dir)
+    if fb_p and os.path.isfile(fb_p) and not os.path.islink(fb_p):
+        candidates.append((1, fb_p))
+
+    valid = []
+    for prio, path in candidates:
+        try:
+            st = os.stat(path)
+            age = max(0.0, now - float(st.st_mtime))
+            if age <= max_age_sec:
+                valid.append((prio, float(st.st_mtime), path, age, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))))
+        except OSError:
+            continue
+    if not valid:
+        return ""
+    # Prefer newest mtime first (so a fresh `--readonly` fallback beats a stale `.memir/` handoff); repo `.memir/` breaks ties.
+    valid.sort(key=lambda x: (-round(x[1], 1), x[0]))
+    _, _, chosen, chosen_age, chosen_mtime_ns = valid[0]
+    try:
+        with open(chosen, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(HANDOFF_MAX_BYTES + 512)
+        scrubbed = redact_secrets(raw).strip()
+        if "@pending_prompt" in scrubbed:
+            raw_pttl = (os.environ.get("CODEMODE_PENDING_TTL_SECONDS") or "").strip()
+            pending_ttl = float(raw_pttl) if raw_pttl else PENDING_TTL_DEFAULT_SEC
+            if chosen_age > pending_ttl:
+                scrubbed = _strip_pending_section(scrubbed)
+            elif consume_pending:
+                # Extract pending body and verify 1-shot consumption outside repo
+                m_pb = re.search(r"(?m)^@pending_prompt\n([^\n@]+)", scrubbed)
+                p_body = m_pb.group(1).strip() if m_pb else ""
+                if not p_body or not _consume_pending_once_check(ws_dir, chosen, chosen_mtime_ns, p_body):
+                    scrubbed = _strip_pending_section(scrubbed)
+        return _slice_utf8(scrubbed, HANDOFF_MAX_BYTES)
+    except OSError:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Item B: Cold-Cache Circuit Breaker (Shared across Antigravity & Claude Code)
+# ---------------------------------------------------------------------------
+
+def _estimate_cold_cost_usd(eff_tokens):
+    # Conservative cold uncached input + compaction/turn estimate (~$3.50/MTok blended)
+    return max(0.45, (float(eff_tokens) / 1_000_000.0) * 3.50)
+
+
+def evaluate_cold_breaker(st, eff, idle_sec, now, prompt_text="", is_turn_start=True):
+    """Evaluate Cold-Cache Circuit Breaker.
+
+    Returns `(should_block, block_message, bypassed)`:
+      - `should_block == True` : caller MUST block/terminate at $0.00 before sending cold tokens to LLM.
+      - `should_block == False`: caller MUST proceed cleanly with `systemMessage: ""` (zero prefix pollution).
+    """
+    breaker_tok = _get_cold_breaker_tokens()
+    ttl_sec = _get_cache_ttl_sec()
+    if breaker_tok <= 0 or not is_turn_start:
+        return False, "", False
+    if eff < breaker_tok or idle_sec < ttl_sec:
+        return False, "", False
+
+    # Grace window right after an explicit bypass within the current turn before transcript flushes
+    grace_until = float(st.get("cold_warm_grace_until") or 0.0)
+    if grace_until > 0.0 and now <= grace_until:
+        return False, "", True
+
+    # Bypass #1: `!` prefix on user's prompt
+    p_clean = str(prompt_text or "").lstrip()
+    if p_clean.startswith("!"):
+        st["cold_bypass_until"] = 0.0
+        st["cold_warm_grace_until"] = now + min(ttl_sec, 45.0)
+        return False, "", True
+
+    # Bypass #2: 2nd submit within 120s window
+    bypass_until = float(st.get("cold_bypass_until") or 0.0)
+    armed_at = float(st.get("cold_bypass_armed_at") or 0.0)
+    if bypass_until > 0.0 and armed_at <= now <= bypass_until:
+        st["cold_bypass_until"] = 0.0
+        st["cold_warm_grace_until"] = now + min(ttl_sec, 45.0)
+        return False, "", True
+
+    # Trip circuit breaker: open 120s 2nd-submit bypass window
+    st["cold_bypass_armed_at"] = now
+    st["cold_bypass_until"] = now + COLD_BYPASS_WINDOW_SEC
+    idle_min = int(idle_sec // 60)
+    idle_rem = int(idle_sec % 60)
+    idle_fmt = ("%dm%02ds" % (idle_min, idle_rem)) if idle_min > 0 else ("%ds" % idle_rem)
+    est_usd = _estimate_cold_cost_usd(eff)
+    has_prompt = bool(_clean_pending_prompt(prompt_text))
+    resume_cta = (
+        "open a **New Chat** and send `.` (or `tiep`) to auto-run your saved prompt + full context (~$0.02)"
+        if has_prompt
+        else "open a **New Chat** (~$0.02, auto-resumes `session_handoff.ir`)"
+    )
+    msg = (
+        "[MemIR-MCP Cold-Cache Circuit Breaker] Paused before sending %s cold tokens (idle %s >= %ds cache TTL). "
+        "Sending a turn or cold `/compact` here costs ~$%.2f+ in cache-miss input tokens. "
+        "Your prompt & active context were saved locally to `session_handoff.ir` ($0.00, plus clipboard): %s, "
+        "or **re-submit within 120s** (or prefix `!`) to bypass and stay here."
+        % (_fmt_k(eff), idle_fmt, int(ttl_sec), est_usd, resume_cta)
+    )
+    return True, msg, False
+
+
+# ---------------------------------------------------------------------------
+# Item C: Detached Single-Instance Warm-Compact TTL Watcher (Invariant #6)
+# ---------------------------------------------------------------------------
+
+def _is_pid_alive(pid):
+    """Cross-platform alive check that NEVER calls `os.kill(pid, 0)` on Windows."""
+    try:
+        pid_i = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid_i <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_i)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    else:
+        try:
+            os.kill(pid_i, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+
+def _ensure_ttl_watcher(state_path, st, now):
+    """Spawn a detached single-instance `--watch-ttl` process with zero inherited stdio handles."""
+    if not _is_ttl_toast_enabled():
+        return False
+    ttl_sec = _get_cache_ttl_sec()
+    cur_pid = int(st.get("watcher_pid") or 0)
+    spawn_ts = float(st.get("watcher_spawn_ts") or 0.0)
+    if cur_pid > 0 and (now - spawn_ts) < (ttl_sec + 30.0) and _is_pid_alive(cur_pid):
+        return False
+
+    cmd = [sys.executable, "-u", os.path.abspath(__file__)]
+    if _CLI_OVERRIDES.get("cache_ttl") is not None:
+        cmd.extend(["--cache-ttl", str(int(round(float(_CLI_OVERRIDES["cache_ttl"]))))])
+    cmd.extend(["--watch-ttl", os.path.abspath(state_path)])
+    popen_kw = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        flags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+        popen_kw["creationflags"] = flags
+    else:
+        popen_kw["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kw)
+        st["watcher_pid"] = int(proc.pid)
+        st["watcher_spawn_ts"] = float(now)
+        st["cache_ttl_sec"] = float(ttl_sec)
+        _save_state(state_path, st)
+        return True
+    except OSError:
+        return False
+
+
+def _send_os_toast(title, message):
+    """Best-effort non-blocking native desktop notification (`timeout <= 3s`, no console flash)."""
+    if (os.environ.get("CODEMODE_TOAST_DRY_RUN") or "").strip() == "1":
+        return True
+    clean_title = re.sub(r"[\"'`\r\n]+", " ", str(title or "MemIR-MCP Cache Guard")).strip()[:64]
+    clean_msg = re.sub(r"[\"'`\r\n]+", " ", str(message or "")).strip()[:200]
+    try:
+        if os.name == "nt":
+            ps_bin = shutil.which("powershell.exe") or shutil.which("powershell")
+            if not ps_bin:
+                return False
+            ps_script = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "Add-Type -AssemblyName System.Drawing; "
+                "$n = New-Object System.Windows.Forms.NotifyIcon; "
+                "$n.Icon = [System.Drawing.SystemIcons]::Warning; "
+                "$n.BalloonTipTitle = '%s'; "
+                "$n.BalloonTipText = '%s'; "
+                "$n.Visible = $true; "
+                "$n.ShowBalloonTip(3000); "
+                "Start-Sleep -Milliseconds 1200; "
+                "$n.Dispose()"
+            ) % (clean_title, clean_msg)
+            subprocess.run(
+                [ps_bin, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                timeout=3.0,
+            )
+            return True
+        if sys.platform == "darwin":
+            osa = shutil.which("osascript")
+            if not osa:
+                return False
+            script = 'display notification "%s" with title "%s"' % (clean_msg, clean_title)
+            subprocess.run(
+                [osa, "-e", script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            return True
+        ns = shutil.which("notify-send")
+        if ns:
+            subprocess.run(
+                [ns, clean_title, clean_msg],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _compute_watcher_delay(ttl_sec):
+    raw_lead = (os.environ.get("CODEMODE_WATCHER_LEAD_SECONDS") or "").strip()
+    lead_sec = WATCHER_LEAD_DEFAULT_SEC
+    if raw_lead:
+        try:
+            lead_sec = max(0.0, float(raw_lead))
+        except ValueError:
+            pass
+    if ttl_sec < 40.0:
+        # Short mock TTL support for fast regression tests (< 2s)
+        if raw_lead and 0.0 < lead_sec < ttl_sec:
+            return max(0.05, ttl_sec - lead_sec)
+        return max(0.10, ttl_sec * 0.4)
+    return max(30.0, ttl_sec - lead_sec)
+
+
+def run_ttl_watcher(state_path):
+    """Detached single-instance loop: wakes ~90s before TTL expiry to pre-save handoff & fire OS toast."""
+    if not state_path or not os.path.isfile(state_path):
+        return 0
+    my_pid = os.getpid()
+    st_init = _load_state(state_path)
+    if (
+        _CLI_OVERRIDES.get("cache_ttl") is None
+        and not (os.environ.get("CODEMODE_CACHE_TTL_SECONDS") or "").strip()
+        and isinstance(st_init.get("cache_ttl_sec"), (int, float))
+        and st_init["cache_ttl_sec"] > 0
+    ):
+        ttl_sec = max(1.0, float(st_init["cache_ttl_sec"]))
+    else:
+        ttl_sec = _get_cache_ttl_sec()
+    delay_sec = _compute_watcher_delay(ttl_sec)
+    poll_slice = 0.12 if ttl_sec < 10.0 else 4.0
+
+    for _ in range(400):
+        st = _load_state(state_path)
+        if not st:
+            return 0
+        owner_pid = int(st.get("watcher_pid") or 0)
+        if owner_pid not in (0, my_pid) and _is_pid_alive(owner_pid):
+            return 0
+
+        eff = int(st.get("last_effective_context") or 0)
+        if eff < WATCHER_COMPACT_EXIT_TOKENS:
+            return 0
+
+        act_ts = float(st.get("last_activity_ts") or 0.0)
+        if act_ts <= 0.0:
+            return 0
+        if float(st.get("last_toast_activity_ts") or 0.0) == act_ts:
+            return 0
+
+        now = time.time()
+        if now >= act_ts + ttl_sec:
+            return 0
+
+        target_ts = act_ts + delay_sec
+        rem = target_ts - now
+        if rem > 0.03:
+            time.sleep(min(rem, poll_slice))
+            continue
+
+        # Re-read state right before firing in case a new step or /compact just landed
+        st = _load_state(state_path)
+        if not st:
+            return 0
+        eff = int(st.get("last_effective_context") or 0)
+        act_ts2 = float(st.get("last_activity_ts") or 0.0)
+        now2 = time.time()
+        if eff < WATCHER_COMPACT_EXIT_TOKENS or now2 >= act_ts2 + ttl_sec:
+            return 0
+        if act_ts2 > act_ts + 0.05:
+            continue
+        if float(st.get("last_toast_activity_ts") or 0.0) == act_ts2:
+            return 0
+        if eff < WATCHER_MIN_CTX_TOKENS:
+            return 0
+
+        tp = st.get("transcript_path")
+        ws_dir = st.get("workspace_dir")
+        ro = bool(st.get("readonly", False))
+        if tp and ws_dir and os.path.isfile(tp) and os.path.isdir(ws_dir):
+            parsed = read_transcript_tail(tp)
+            write_session_handoff(parsed, ws_dir, eff=eff, now_ts=now2, readonly=ro)
+
+        st["last_toast_activity_ts"] = act_ts2
+        st["watcher_pid"] = 0
+        _save_state(state_path, st)
+
+        rem_ttl = max(1, int(round((act_ts2 + ttl_sec) - now2)))
+        _send_os_toast(
+            "MemIR-MCP Cache Guard",
+            "%s context expires in ~%ds! Run Warm /compact now (~$0.12) or open New Chat later (handoff saved)."
+            % (_fmt_k(eff), rem_ttl),
+        )
+        return 0
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Antigravity Lifecycle Handlers (`PreInvocation`, `Stop`, `PreToolUse`)
+# ---------------------------------------------------------------------------
+
 def handle_pre_invocation(payload, now_ts=None):
     """Process Antigravity `PreInvocation` hook strictly obeying the Zero Double-Cache-Bust invariant."""
     if not isinstance(payload, dict):
@@ -683,10 +1869,12 @@ def handle_pre_invocation(payload, now_ts=None):
     last_step_idx = int(last["step_index"])
     last_ts = last.get("created_at_ts")
     last_cache_read = int(last.get("cache_read_tokens") or 0)
-    idle_sec = (now - last_ts) if (last_ts is not None and now >= last_ts) else 0.0
 
     state_path = _state_file_path(payload, tp)
     st = _load_state(state_path)
+    if last_ts is None:
+        last_ts = st.get("last_activity_ts")
+    idle_sec = (now - float(last_ts)) if (last_ts is not None and now >= float(last_ts)) else 0.0
 
     prev_eff = int(st.get("last_seen_eff") or 0)
     prev_step_idx = int(steps[-2]["step_index"]) if len(steps) >= 2 else None
@@ -724,15 +1912,23 @@ def handle_pre_invocation(payload, now_ts=None):
         st["last_edit_warn_step"] = -1
         st["swarm_ask_ts"] = 0.0
         st["swarm_ask_step"] = -1
+        st["gui_ask_ts"] = 0.0
+        st["gui_ask_step"] = -1
+        st["cold_bypass_until"] = 0.0
+        st["cold_warm_grace_until"] = 0.0
         _clear_swarm_claim(state_path)
+        _clear_gui_claim(state_path)
         if marker_detected:
             st["compact_restored_from_high_step"] = last_step_idx
             st["last_seen_eff"] = 0
+            st["last_effective_context"] = 0
         else:
             st["compact_restored_step"] = last_step_idx
             st["compact_restored_from_high_step"] = None
             st["last_seen_eff"] = eff
+            st["last_effective_context"] = eff
         st["last_seen_step"] = last_step_idx
+        st["last_activity_ts"] = now
         _save_state(state_path, st)
         _bump_compact_epoch(now)
 
@@ -752,7 +1948,54 @@ def handle_pre_invocation(payload, now_ts=None):
             ]
         }
 
-    # --- Normal step path: systemMessage MUST ALWAYS be "" (Zero Double-Cache-Bust) ---
+    # --- Item B: Cold-Cache Circuit Breaker (Turn start only: invocationNum == 0 or omitted) ---
+    raw_inv = payload.get("invocationNum")
+    try:
+        is_turn_start = True if raw_inv is None else (int(raw_inv) == 0)
+    except (TypeError, ValueError):
+        is_turn_start = True
+    prompt_text = str(payload.get("lastUserInput") or payload.get("prompt") or "")
+
+    should_block, block_msg, _bypassed = evaluate_cold_breaker(
+        st,
+        eff=eff,
+        idle_sec=idle_sec,
+        now=now,
+        prompt_text=prompt_text,
+        is_turn_start=is_turn_start,
+    )
+    if should_block:
+        if ws_dir:
+            write_session_handoff(
+                parsed,
+                ws_dir,
+                eff=eff,
+                now_ts=now,
+                readonly=readonly,
+                pending_prompt=prompt_text,
+            )
+            st["last_handoff_ts"] = now
+        if _clean_pending_prompt(prompt_text):
+            _copy_to_clipboard_best_effort(prompt_text)
+        st["last_seen_eff"] = eff
+        st["last_seen_step"] = last_step_idx
+        st["last_effective_context"] = eff
+        st["workspace_dir"] = ws_dir or ""
+        st["transcript_path"] = tp
+        st["readonly"] = readonly
+        st["cache_ttl_sec"] = float(_get_cache_ttl_sec())
+        _save_state(state_path, st)
+        return {
+            "injectSteps": [{"errorMessage": {"userMessage": block_msg}}],
+            "terminationBehavior": "terminate",
+        }
+
+    # If user bypassed in the old tab (`!` or 2nd-submit), clear any @pending_prompt from session_handoff.ir
+    if _bypassed and ws_dir:
+        write_session_handoff(parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly, pending_prompt="")
+        st["last_handoff_ts"] = now
+
+    # --- Normal step path (including after `!` or 2nd-submit bypass): systemMessage MUST ALWAYS be "" ---
     alerts = []
 
     # 1. Cold-Cache / TTL Cliff alert (priority)
@@ -764,12 +2007,12 @@ def handle_pre_invocation(payload, now_ts=None):
             st["last_ttl_warn_key"] = ttl_bucket
             if cold_miss:
                 alerts.append(
-                    "**Cold-Cache Miss** at `%s` context (`cache_read=0`). Run `/compact` now before the next tool burst to cut miss cost from `~$0.80-$1.30` to `~$0.18`."
+                    "**Cold-Cache Miss** at `%s` context (`cache_read=0`). Open a **New Chat** (auto-resumes `session_handoff.ir`) or run `/compact` now while cache is newly warmed."
                     % _fmt_k(eff)
                 )
             else:
                 alerts.append(
-                    "**Cache TTL Cliff** (`%s` context, idle `%ds >= 270s`). Prefix cache likely expired — run `/compact` before starting a new tool sequence."
+                    "**Cache TTL Cliff** (`%s` context, idle `%ds >= 270s`). Prefix cache is about to expire — run `/compact` immediately while still warm (or open **New Chat** if already cold)."
                     % (_fmt_k(eff), int(idle_sec))
                 )
 
@@ -813,9 +2056,25 @@ def handle_pre_invocation(payload, now_ts=None):
                     % edit_streak
                 )
 
+    # Throttled local handoff snapshot (>= 100K, max once per 25s)
+    if ws_dir and eff >= HANDOFF_MIN_CTX_TOKENS:
+        last_ho = float(st.get("last_handoff_ts") or 0.0)
+        if (now - last_ho) >= HANDOFF_THROTTLE_SEC:
+            write_session_handoff(parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly)
+            st["last_handoff_ts"] = now
+
     st["last_seen_eff"] = eff
     st["last_seen_step"] = last_step_idx
+    st["last_activity_ts"] = now
+    st["last_effective_context"] = eff
+    st["workspace_dir"] = ws_dir or ""
+    st["transcript_path"] = tp
+    st["readonly"] = readonly
+    st["cache_ttl_sec"] = float(_get_cache_ttl_sec())
     _save_state(state_path, st)
+
+    if eff >= WATCHER_MIN_CTX_TOKENS:
+        _ensure_ttl_watcher(state_path, st, now)
 
     if not alerts:
         return {}
@@ -833,23 +2092,73 @@ def handle_pre_invocation(payload, now_ts=None):
     }
 
 
+def handle_stop(payload, now_ts=None):
+    """Process Antigravity `Stop` hook: finalize `session_handoff.ir` and arm Warm-Compact TTL watcher."""
+    if not isinstance(payload, dict):
+        return {"decision": "allow"}
+    if str(payload.get("terminationReason") or "").strip().upper() == "TERMINAL_CUSTOM_HOOK":
+        return {"decision": "allow"}
+    tp = payload.get("transcriptPath") or payload.get("transcript_path")
+    if not tp or not isinstance(tp, str) or not os.path.isfile(tp):
+        return {"decision": "allow"}
+
+    now = float(now_ts) if now_ts is not None else time.time()
+    parsed = read_transcript_tail(tp)
+    steps = parsed["steps"]
+    eff = int(steps[-1]["effective_context"]) if steps else 0
+    ws_dir = _resolve_workspace_from_payload(payload)
+    readonly = _is_readonly_mode()
+
+    state_path = _state_file_path(payload, tp)
+    st = _load_state(state_path)
+    if not ws_dir and st.get("workspace_dir"):
+        ws_dir = st.get("workspace_dir")
+
+    if ws_dir and (steps or parsed.get("user_prompts") or parsed.get("last_assistant_text")):
+        write_session_handoff(parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly)
+        st["last_handoff_ts"] = now
+
+    if steps:
+        st["last_activity_ts"] = now
+        st["last_effective_context"] = eff
+        st["workspace_dir"] = ws_dir or ""
+        st["transcript_path"] = tp
+        st["readonly"] = readonly
+        st["cache_ttl_sec"] = float(_get_cache_ttl_sec())
+        _save_state(state_path, st)
+        if eff >= WATCHER_MIN_CTX_TOKENS:
+            _ensure_ttl_watcher(state_path, st, now)
+
+    return {"decision": "allow"}
+
+
 def _swarm_claim_path(state_path):
     return state_path + ".swarm_claim"
 
 
-def _clear_swarm_claim(state_path):
+def _gui_claim_path(state_path):
+    return state_path + ".gui_claim"
+
+
+def _clear_claim_file(claim_path):
     try:
-        cp = _swarm_claim_path(state_path)
-        if os.path.exists(cp):
-            os.unlink(cp)
+        if os.path.exists(claim_path):
+            os.unlink(claim_path)
     except OSError:
         pass
 
 
-def _try_acquire_swarm_ask_claim(state_path, last_step_idx, now):
-    """Atomic cross-process O_CREAT|O_EXCL debounce claim so parallel `swarm x5` hooks only prompt once."""
-    cp = _swarm_claim_path(state_path)
-    parent = os.path.dirname(cp)
+def _clear_swarm_claim(state_path):
+    _clear_claim_file(_swarm_claim_path(state_path))
+
+
+def _clear_gui_claim(state_path):
+    _clear_claim_file(_gui_claim_path(state_path))
+
+
+def _try_acquire_atomic_claim(claim_path, last_step_idx, now, debounce_sec, same_step_suppress=True):
+    """Atomic cross-process `O_CREAT|O_EXCL` debounce claim."""
+    parent = os.path.dirname(claim_path)
     if parent:
         try:
             os.makedirs(parent, exist_ok=True)
@@ -860,7 +2169,7 @@ def _try_acquire_swarm_ask_claim(state_path, last_step_idx, now):
 
     for _attempt in range(2):
         try:
-            fd = os.open(cp, flags, 0o600)
+            fd = os.open(claim_path, flags, 0o600)
             try:
                 os.write(fd, payload_bytes)
             finally:
@@ -868,20 +2177,17 @@ def _try_acquire_swarm_ask_claim(state_path, last_step_idx, now):
             return True
         except FileExistsError:
             try:
-                with open(cp, "r", encoding="utf-8", errors="replace") as fh:
+                with open(claim_path, "r", encoding="utf-8", errors="replace") as fh:
                     raw = fh.read(128).strip()
                 parts = raw.split(":", 1)
                 c_step = int(parts[0]) if len(parts) == 2 else -1
-                c_ts = float(parts[1]) if len(parts) == 2 else os.path.getmtime(cp)
+                c_ts = float(parts[1]) if len(parts) == 2 else os.path.getmtime(claim_path)
             except (OSError, ValueError):
-                # Another process is mid-write right now -> treat as already claimed
                 return False
-            # Active claim for same step or within 90s debounce window -> suppress duplicate prompt
-            if c_step == int(last_step_idx) or (now - c_ts) < SWARM_DEBOUNCE_SEC:
+            if (same_step_suppress and c_step == int(last_step_idx)) or (now - c_ts) < debounce_sec:
                 return False
-            # Stale claim -> unlink and race once more
             try:
-                os.unlink(cp)
+                os.unlink(claim_path)
             except OSError:
                 return False
         except OSError:
@@ -889,8 +2195,18 @@ def _try_acquire_swarm_ask_claim(state_path, last_step_idx, now):
     return False
 
 
+def _try_acquire_swarm_ask_claim(state_path, last_step_idx, now):
+    """Atomic cross-process O_CREAT|O_EXCL debounce claim so parallel `swarm x5` hooks only prompt once."""
+    return _try_acquire_atomic_claim(_swarm_claim_path(state_path), last_step_idx, now, SWARM_DEBOUNCE_SEC)
+
+
+def _try_acquire_gui_ask_claim(state_path, last_step_idx, now):
+    """Atomic cross-process O_CREAT|O_EXCL 300s debounce claim so multi-step GUI bursts only prompt once."""
+    return _try_acquire_atomic_claim(_gui_claim_path(state_path), last_step_idx, now, GUI_DEBOUNCE_SEC)
+
+
 def handle_pre_tool_use(payload, now_ts=None):
-    """Gate `swarm` launch on bloated/cold context with `decision: 'ask'` and atomic 90s/batch debounce."""
+    """Gate `swarm` launch (>=170K) and GUI/browser tools (>=120K) with `decision: 'ask'` and atomic debounce."""
     if not isinstance(payload, dict):
         return {}
     tc = payload.get("toolCall") or {}
@@ -898,16 +2214,21 @@ def handle_pre_tool_use(payload, now_ts=None):
         return {}
     raw_name = str(tc.get("name") or tc.get("toolName") or tc.get("tool_name") or "").strip()
     raw_args = tc.get("args") if "args" in tc else tc.get("arguments")
+
+    # Ultra-fast exit (<0.2ms, 0 disk reads) for all non-swarm / non-GUI tools
+    is_swarm = raw_name == "swarm"
+    is_gui = False if is_swarm else _is_gui_browser_tool(raw_name, raw_args)
+    if not is_swarm and not is_gui:
+        return {}
+
     args = _parse_maybe_json_dict(raw_args)
+    if is_swarm:
+        # Only gate `swarm` launch/dispatch — NEVER block swarm_wait, read_board, post_message, or status/kill
+        action = str(_unquote_json_str(args.get("action") or "")).strip().lower()
+        if action not in _SWARM_LAUNCH_ACTIONS:
+            return {}
 
-    # Only gate `swarm` launch/dispatch — NEVER block swarm_wait, read_board, post_message, or status/kill
-    if raw_name != "swarm":
-        return {}
-    action = str(_unquote_json_str(args.get("action") or "")).strip().lower()
-    if action not in _SWARM_LAUNCH_ACTIONS:
-        return {}
-
-    tp = payload.get("transcriptPath")
+    tp = payload.get("transcriptPath") or payload.get("transcript_path")
     if not tp or not isinstance(tp, str) or not os.path.isfile(tp):
         return {}
 
@@ -923,18 +2244,52 @@ def handle_pre_tool_use(payload, now_ts=None):
     last_ts = last.get("created_at_ts")
     idle_sec = (now - last_ts) if (last_ts is not None and now >= last_ts) else 0.0
 
+    state_path = _state_file_path(payload, tp)
+    st = _load_state(state_path)
+
+    # Branch 1: GUI / Browser Isolation Gate (>= 120K, 300s atomic debounce)
+    if is_gui:
+        gui_gate_tok = _get_gui_gate_tokens()
+        if gui_gate_tok <= 0 or eff < gui_gate_tok:
+            return {}
+        prev_gui_ts = float(st.get("gui_ask_ts") or 0.0)
+        prev_gui_step = int(st.get("gui_ask_step", -1))
+        if (prev_gui_step == last_step_idx and prev_gui_ts > 0.0) or (
+            prev_gui_ts > 0.0 and (now - prev_gui_ts) < GUI_DEBOUNCE_SEC
+        ):
+            return {}
+        if not _try_acquire_gui_ask_claim(state_path, last_step_idx, now):
+            return {}
+
+        st["gui_ask_ts"] = now
+        st["gui_ask_step"] = last_step_idx
+        _save_state(state_path, st)
+
+        disp_name = raw_name
+        if raw_name == "call_mcp_tool":
+            srv = str(_unquote_json_str(args.get("ServerName") or args.get("server_name") or args.get("server") or "")).strip()
+            tn = str(_unquote_json_str(args.get("ToolName") or args.get("tool_name") or args.get("tool") or "")).strip()
+            disp_name = "%s:%s" % (srv, tn) if (srv and tn) else (srv or tn or raw_name)
+        reason = (
+            "Context is %s (>= %s GUI isolation gate). Multi-step GUI/browser automation (`%s`) re-bills "
+            "heavy code context on every click/screenshot. Recommend opening a separate **New Chat** tab for "
+            "browser testing or running `/compact` first, or Allow to proceed uninterrupted for the next 5m."
+            % (_fmt_k(eff), _fmt_k(gui_gate_tok), disp_name)
+        )
+        return {"decision": "ask", "reason": reason}
+
+    # Branch 2: `swarm` Launch Gate (>= 170K or >= 120K + >= 270s idle, 90s atomic debounce)
     high_ctx = eff >= SWARM_ASK_THRESHOLD
     cold_high = eff >= COLD_CACHE_MIN_CTX and idle_sec >= COLD_CACHE_IDLE_SEC
     if not (high_ctx or cold_high):
         return {}
 
-    state_path = _state_file_path(payload, tp)
-    st = _load_state(state_path)
     prev_ask_ts = float(st.get("swarm_ask_ts") or 0.0)
     prev_ask_step = int(st.get("swarm_ask_step", -1))
 
-    # Fast check + atomic cross-process O_CREAT|O_EXCL claim so parallel `swarm x5` only prompts once
-    if (prev_ask_step == last_step_idx and prev_ask_ts > 0.0) or (prev_ask_ts > 0.0 and (now - prev_ask_ts) < SWARM_DEBOUNCE_SEC):
+    if (prev_ask_step == last_step_idx and prev_ask_ts > 0.0) or (
+        prev_ask_ts > 0.0 and (now - prev_ask_ts) < SWARM_DEBOUNCE_SEC
+    ):
         return {}
     if not _try_acquire_swarm_ask_claim(state_path, last_step_idx, now):
         return {}
@@ -989,7 +2344,33 @@ def _read_stdin_nonblocking(max_bytes=524288, timeout_sec=0.15):
     return b"".join(chunks).decode("utf-8", errors="replace").strip()
 
 
-def main():
+def _apply_cli_overrides(argv):
+    _CLI_OVERRIDES["cache_ttl"] = None
+    _CLI_OVERRIDES["no_cold_breaker"] = "--no-cold-breaker" in argv
+    _CLI_OVERRIDES["no_toast"] = "--no-toast" in argv
+    for i, a in enumerate(argv):
+        if a == "--cache-ttl" and i + 1 < len(argv):
+            try:
+                _CLI_OVERRIDES["cache_ttl"] = max(1, int(argv[i + 1]))
+            except ValueError:
+                pass
+        elif a.startswith("--cache-ttl="):
+            try:
+                _CLI_OVERRIDES["cache_ttl"] = max(1, int(a.split("=", 1)[1]))
+            except ValueError:
+                pass
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    _apply_cli_overrides(args)
+
+    if "--watch-ttl" in args:
+        idx = args.index("--watch-ttl")
+        if idx + 1 < len(args):
+            return run_ttl_watcher(args[idx + 1])
+        return 0
+
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     try:
@@ -999,14 +2380,16 @@ def main():
             return 0
         payload = json.loads(raw)
         ev = str(payload.get("hookEventName") or "").strip()
-        if "--event" in sys.argv:
-            idx = sys.argv.index("--event")
-            if idx + 1 < len(sys.argv):
-                ev = sys.argv[idx + 1].strip()
+        if "--event" in args:
+            idx = args.index("--event")
+            if idx + 1 < len(args):
+                ev = args[idx + 1].strip()
         if ev == "PreToolUse":
             resp = handle_pre_tool_use(payload)
         elif ev == "PreInvocation":
             resp = handle_pre_invocation(payload)
+        elif ev == "Stop":
+            resp = handle_stop(payload)
         else:
             resp = {}
         sys.stdout.write(json.dumps(resp or {}, ensure_ascii=False) + "\n")

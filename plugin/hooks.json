@@ -7,5 +7,33 @@
         "timeout": 5
       }
     ]
+  },
+  "code-mode-context-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -u \"./context_guard.py\" --event PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "swarm|call_mcp_tool|browser.*|.*cua.*|.*playwright.*|.*puppeteer.*|.*computer.*|.*chrome.devtools.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -u \"./context_guard.py\" --event PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -u \"./context_guard.py\" --event Stop",
+        "timeout": 5
+      }
+    ]
   }
 }

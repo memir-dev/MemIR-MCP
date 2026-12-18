@@ -9,6 +9,7 @@ Usage:
   python install_antigravity.py --write --lazy        # Force Lazy mode (call_mcp_tool; immune to eager-budget eviction)
   python install_antigravity.py --write --eager       # Force Eager mode (direct mcp_code-mode_py_exec)
   python install_antigravity.py --tool-loading auto   # Alias for --auto / --eager / --lazy
+  python install_antigravity.py --write --cache-ttl 300 --no-cold-breaker --no-toast
   python install_antigravity.py --doctor              # Verify installation, schema size, conflicts & live JSON-RPC check
   python install_antigravity.py --uninstall           # Remove MCP entry + plugin rules (with backups)
 """
@@ -52,6 +53,7 @@ VALID_SERVER_MODES = ("split", "readonly", "minimal")
 EAGER_SCHEMA_LIMIT_BYTES = 1280
 AUTO_SERVER_THRESHOLD = 8
 AUTO_OTHER_EAGER_THRESHOLD = 4
+PRE_TOOL_MATCHER = "swarm|call_mcp_tool|browser.*|.*cua.*|.*playwright.*|.*puppeteer.*|.*computer.*|.*chrome.devtools.*"
 
 
 def _read_json_safe(path):
@@ -142,7 +144,20 @@ def assess_host_mcp_pressure():
     }
 
 
-def build_entry(effective_mode="eager", server_mode="split"):
+def build_guard_env(guard_opts=None):
+    if not isinstance(guard_opts, dict):
+        return {}
+    env = {}
+    if guard_opts.get("cache_ttl") is not None:
+        env["CODEMODE_CACHE_TTL_SECONDS"] = str(int(guard_opts["cache_ttl"]))
+    if guard_opts.get("no_cold_breaker"):
+        env["CODEMODE_COLD_BREAKER_TOKENS"] = "0"
+    if guard_opts.get("no_toast"):
+        env["CODEMODE_TTL_TOAST"] = "0"
+    return env
+
+
+def build_entry(effective_mode="eager", server_mode="split", guard_opts=None):
     args = ["-u", SERVER]
     if server_mode == "readonly":
         args.append("--readonly")
@@ -152,6 +167,9 @@ def build_entry(effective_mode="eager", server_mode="split"):
         "command": PYTHON,
         "args": args,
     }
+    guard_env = build_guard_env(guard_opts)
+    if guard_env:
+        entry["env"] = guard_env
     if effective_mode == "eager":
         tools_cfg = {}
         if server_mode in ("split", "readonly"):
@@ -225,8 +243,47 @@ def parse_tool_loading_cli(argv):
     return chosen, None
 
 
+def parse_guard_cli(argv):
+    """Parse --cache-ttl <sec>, --no-cold-breaker, --no-toast from argv."""
+    opts = {"cache_ttl": None, "no_cold_breaker": False, "no_toast": False}
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--no-cold-breaker":
+            opts["no_cold_breaker"] = True
+        elif arg == "--cold-breaker":
+            opts["no_cold_breaker"] = False
+        elif arg == "--no-toast":
+            opts["no_toast"] = True
+        elif arg == "--toast":
+            opts["no_toast"] = False
+        elif arg == "--cache-ttl":
+            if i + 1 >= len(argv):
+                return None, "Missing integer seconds after --cache-ttl"
+            i += 1
+            try:
+                v = int(argv[i])
+                if v < 1:
+                    raise ValueError()
+                opts["cache_ttl"] = v
+            except ValueError:
+                return None, "Invalid --cache-ttl %r (expected positive integer seconds)" % (argv[i],)
+        elif arg.startswith("--cache-ttl="):
+            raw_v = arg.split("=", 1)[1]
+            try:
+                v = int(raw_v)
+                if v < 1:
+                    raise ValueError()
+                opts["cache_ttl"] = v
+            except ValueError:
+                return None, "Invalid --cache-ttl %r (expected positive integer seconds)" % (raw_v,)
+        i += 1
+    return opts, None
+
+
 def load_saved_prefs():
-    data = _read_json_safe(PREFS_PATH)
+    prefs_path = os.path.join(PLUGIN_DIR, ".codemode_prefs.json")
+    data = _read_json_safe(prefs_path)
     return data if isinstance(data, dict) else {}
 
 
@@ -240,16 +297,24 @@ def load_saved_server_mode():
     return val if val in VALID_SERVER_MODES else None
 
 
-def save_tool_loading(pref_mode, resolved_mode, server_mode="split"):
+def save_tool_loading(pref_mode, resolved_mode, server_mode="split", guard_opts=None):
+    g = guard_opts if isinstance(guard_opts, dict) else {}
+    ttl_val = int(g["cache_ttl"]) if g.get("cache_ttl") is not None else 300
+    cold_breaker = not bool(g.get("no_cold_breaker"))
+    ttl_toast = not bool(g.get("no_toast"))
+    payload = {
+        "toolLoading": pref_mode,
+        "resolvedMode": resolved_mode,
+        "serverMode": server_mode,
+        "cacheTtlSeconds": ttl_val,
+        "coldBreaker": cold_breaker,
+        "ttlToast": ttl_toast,
+    }
     try:
         os.makedirs(PLUGIN_DIR, exist_ok=True)
-        with open(PREFS_PATH, "w", encoding="utf-8", newline="\n") as fh:
-            json.dump(
-                {"toolLoading": pref_mode, "resolvedMode": resolved_mode, "serverMode": server_mode},
-                fh,
-                ensure_ascii=False,
-                indent=2,
-            )
+        prefs_path = os.path.join(PLUGIN_DIR, ".codemode_prefs.json")
+        with open(prefs_path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
     except OSError:
         pass
@@ -335,11 +400,28 @@ def _unique_backup_path(base_path):
     return cand
 
 
-def snippet(effective_mode="eager", server_mode="split"):
-    return json.dumps({"mcpServers": {"code-mode": build_entry(effective_mode, server_mode=server_mode)}}, ensure_ascii=False, indent=2)
+def snippet(effective_mode="eager", server_mode="split", guard_opts=None):
+    return json.dumps(
+        {"mcpServers": {"code-mode": build_entry(effective_mode, server_mode=server_mode, guard_opts=guard_opts)}},
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
-def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"):
+def _format_guard_cli_flags(guard_opts):
+    if not isinstance(guard_opts, dict):
+        return ""
+    parts = []
+    if guard_opts.get("cache_ttl") is not None:
+        parts.append("--cache-ttl %d" % int(guard_opts["cache_ttl"]))
+    if guard_opts.get("no_cold_breaker"):
+        parts.append("--no-cold-breaker")
+    if guard_opts.get("no_toast"):
+        parts.append("--no-toast")
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split", guard_opts=None):
     if not os.path.isdir(PLUGIN_SRC):
         print("Plugin folder not found, skipping:", PLUGIN_SRC)
         return
@@ -389,8 +471,11 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
     hook_target = plugin_hook_script if os.path.isfile(plugin_hook_script) else SESSION_START
     hook_cmd = '%s -u "%s"' % (py_cmd, hook_target.replace("\\", "/"))
     guard_target = plugin_guard_script if os.path.isfile(plugin_guard_script) else CONTEXT_GUARD
-    guard_pre_inv_cmd = '%s -u "%s" --event PreInvocation' % (py_cmd, guard_target.replace("\\", "/"))
-    guard_pre_tool_cmd = '%s -u "%s" --event PreToolUse' % (py_cmd, guard_target.replace("\\", "/"))
+    extra_flags = _format_guard_cli_flags(guard_opts)
+    guard_base = '%s -u "%s"' % (py_cmd, guard_target.replace("\\", "/"))
+    guard_pre_inv_cmd = "%s --event PreInvocation%s" % (guard_base, extra_flags)
+    guard_pre_tool_cmd = "%s --event PreToolUse%s" % (guard_base, extra_flags)
+    guard_stop_cmd = "%s --event Stop%s" % (guard_base, extra_flags)
     hooks_payload = {
         "code-mode-snapshot": {
             "SessionStart": [
@@ -411,7 +496,7 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
             ],
             "PreToolUse": [
                 {
-                    "matcher": "swarm",
+                    "matcher": PRE_TOOL_MATCHER,
                     "hooks": [
                         {
                             "type": "command",
@@ -421,12 +506,19 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
                     ],
                 }
             ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": guard_stop_cmd,
+                    "timeout": 5,
+                }
+            ],
         },
     }
     with open(os.path.join(PLUGIN_DIR, "hooks.json"), "w", encoding="utf-8", newline="\n") as fh:
         json.dump(hooks_payload, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
-    save_tool_loading(pref_mode, effective_mode, server_mode=server_mode)
+    save_tool_loading(pref_mode, effective_mode, server_mode=server_mode, guard_opts=guard_opts)
     print("Installed plugin:", PLUGIN_DIR)
 
 
@@ -530,7 +622,8 @@ def do_doctor():
     if mcp_installed:
         entry = mcp_installed[0][1]
         args = entry.get("args") or []
-        points_here = any(os.path.normcase(str(a)) == os.path.normcase(SERVER) for a in args)
+        real_server = os.path.normcase(os.path.realpath(SERVER))
+        points_here = any(os.path.normcase(os.path.realpath(str(a))) == real_server for a in args)
         check(points_here, "MCP config points to this server.py", str(args))
 
         active_mode = infer_entry_tool_loading(entry) or "lazy"
@@ -562,18 +655,33 @@ def do_doctor():
     plugin_srv = os.path.join(PLUGIN_DIR, "server.py")
     check(os.path.isfile(plugin_rules), "Antigravity plugin rules", plugin_rules)
     hooks_data = _read_json_safe(plugin_hooks) if os.path.isfile(plugin_hooks) else None
+    guard_section = (hooks_data.get("code-mode-context-guard") or {}) if isinstance(hooks_data, dict) else {}
+    pre_tool_list = guard_section.get("PreToolUse") if isinstance(guard_section.get("PreToolUse"), list) else []
+    pre_tool_matcher = str((pre_tool_list[0] or {}).get("matcher") or "") if pre_tool_list and isinstance(pre_tool_list[0], dict) else ""
     hooks_registered = (
         isinstance(hooks_data, dict)
         and isinstance((hooks_data.get("code-mode-snapshot") or {}).get("SessionStart"), list)
-        and isinstance((hooks_data.get("code-mode-context-guard") or {}).get("PreInvocation"), list)
-        and isinstance((hooks_data.get("code-mode-context-guard") or {}).get("PreToolUse"), list)
+        and isinstance(guard_section.get("PreInvocation"), list)
+        and bool(pre_tool_list)
+        and "call_mcp_tool" in pre_tool_matcher
+        and isinstance(guard_section.get("Stop"), list)
     )
     check(
         hooks_registered,
-        "Antigravity hooks.json (SessionStart + ContextGuard)",
-        plugin_hooks if hooks_registered else "run --write to register SessionStart/PreInvocation/PreToolUse hooks",
+        "Antigravity hooks.json (SessionStart + ContextGuard + Stop)",
+        plugin_hooks if hooks_registered else "run --write to register SessionStart/PreInvocation/PreToolUse/Stop hooks",
     )
     check(os.path.isfile(plugin_guard), "Bundled context_guard.py hook", plugin_guard)
+    prefs_now = load_saved_prefs()
+    ttl_cfg = int(prefs_now.get("cacheTtlSeconds") or 300)
+    cb_on = prefs_now.get("coldBreaker", True) is not False and (os.environ.get("CODEMODE_COLD_BREAKER_TOKENS") or "").strip() != "0"
+    toast_on = prefs_now.get("ttlToast", True) is not False and (os.environ.get("CODEMODE_TTL_TOAST") or "").strip() != "0"
+    check(
+        hooks_registered and os.path.isfile(plugin_guard),
+        "Cache & GUI Guard status",
+        "ColdCacheBreaker=%s (>=180K, TTL=%ds), SessionHandoff=enabled (<=4200B / <=5500B startup, 24h), GUIGate=enabled (>=120K, 300s debounce), TTLToast=%s"
+        % ("enabled" if cb_on else "disabled", ttl_cfg, "enabled" if toast_on else "disabled"),
+    )
     srv_synced = False
     if os.path.isfile(plugin_srv) and os.path.isfile(SERVER):
         try:
@@ -627,7 +735,7 @@ def do_doctor():
         ms = (time.perf_counter() - t0) * 1000.0
         hdata = json.loads(hp.stdout.strip() or "{}")
         msg = ((hdata.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
-        hook_ok = hp.returncode == 0 and "[code-mode startup snapshot]" in msg and len(msg.encode("utf-8")) <= 1500
+        hook_ok = hp.returncode == 0 and "[code-mode startup snapshot]" in msg and len(msg.encode("utf-8")) <= 5500
         hook_detail = "%.0fms | %dB" % (ms, len(msg.encode("utf-8")))
     except Exception as exc:
         hook_detail = str(exc)
@@ -752,6 +860,10 @@ def main():
     if err2:
         print("Error:", err2, file=sys.stderr)
         return 2
+    guard_opts, err3 = parse_guard_cli(sys.argv)
+    if err3:
+        print("Error:", err3, file=sys.stderr)
+        return 2
 
     if doctor_mode:
         return do_doctor()
@@ -783,7 +895,7 @@ def main():
     print("Loading:", loading_detail)
     print("Exists :", os.path.exists(PYTHON), "/", os.path.exists(SERVER), "/", os.path.isdir(PLUGIN_SRC))
     print()
-    print(snippet(effective_mode, server_mode=server_mode))
+    print(snippet(effective_mode, server_mode=server_mode, guard_opts=guard_opts))
     print()
 
     if not write_mode:
@@ -801,7 +913,7 @@ def main():
         return 0
 
     targets = found if found else [default_gemini_cfg]
-    entry = build_entry(effective_mode, server_mode=server_mode)
+    entry = build_entry(effective_mode, server_mode=server_mode, guard_opts=guard_opts)
     for path in targets:
         try:
             if os.path.exists(path):
@@ -831,9 +943,9 @@ def main():
         print("Updated MCP config (%s):" % loading_detail, path)
 
     if not no_plugin:
-        install_plugin(pref_mode=pref_mode, effective_mode=effective_mode, server_mode=server_mode)
+        install_plugin(pref_mode=pref_mode, effective_mode=effective_mode, server_mode=server_mode, guard_opts=guard_opts)
     else:
-        save_tool_loading(pref_mode, effective_mode, server_mode=server_mode)
+        save_tool_loading(pref_mode, effective_mode, server_mode=server_mode, guard_opts=guard_opts)
 
     print("\nDone. Restart Antigravity (or open a New Chat) to load the updated MCP tools and rules.")
     return 0

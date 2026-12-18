@@ -120,8 +120,10 @@ def _detect_dirty_git_files(root: Optional[str]) -> List[str]:
 
 
 _CKPT_SECRET_RE = re.compile(
-    r"(?i)(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|bearer\s+[A-Za-z0-9._-]{12,}|"
-    r"sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,})"
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|bearer\s+[A-Za-z0-9._-]{8,}|"
+    r"sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{8,}|"
+    r"AIza[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|"
+    r"(?:postgres(?:ql)?|mongodb(?:\+srv)?|redis(?:s)?|mysql|amqp(?:s)?)://[^/\s:@]*:[^@\s]+@)"
 )
 
 
@@ -150,6 +152,85 @@ def _load_checkpoint_lines(root: Optional[str]) -> List[str]:
             if len(out) >= 7:
                 break
         return out
+    except Exception:
+        return []
+
+
+def _load_session_handoff_lines(root: Optional[str]) -> List[str]:
+    """Read `@pending_prompt`, `@active_files`, `@recent_prompts`, `@last_outcome` from `<root>/.memir/session_handoff.ir`."""
+    if not root:
+        return []
+    try:
+        import time as _time
+        from .cache import _has_git_component, ensure_within_root, is_sensitive_path
+
+        sh_path = ensure_within_root(root, os.path.join(".memir", "session_handoff.ir"))
+        if not os.path.isfile(sh_path):
+            return []
+        ttl_raw = (os.environ.get("CODEMODE_HANDOFF_TTL_HOURS") or "").strip()
+        ttl_hours = float(ttl_raw) if ttl_raw else 24.0
+        age_sec = _time.time() - float(os.path.getmtime(sh_path))
+        if ttl_hours <= 0 or age_sec > (ttl_hours * 3600.0):
+            return []
+        with open(sh_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(6144)
+
+        out: List[str] = []
+        section = ""
+        used_bytes = 0
+        for ln in raw.splitlines():
+            s = ascii_sanitize(ln, allow_utf8_payload=True).strip()
+            if not s:
+                continue
+            if s.startswith("@"):
+                if s.startswith("@active_files "):
+                    if not _CKPT_SECRET_RE.search(s) and not any(
+                        _has_git_component(tok) or is_sensitive_path(tok)
+                        for tok in re.split(r"[\s,;()\[\]=:'\"`]+", s)
+                    ):
+                        af = slice_utf8_bytes(s, 220)
+                        out.append(af)
+                        used_bytes += len(af.encode("utf-8")) + 1
+                    section = ""
+                elif s.startswith("@pending_prompt") and age_sec <= 1800.0:
+                    section = "pending"
+                    out.append("@pending_prompt")
+                    used_bytes += len("@pending_prompt") + 1
+                elif s.startswith("@recent_prompts"):
+                    section = "prompts"
+                    out.append("@recent_prompts")
+                    used_bytes += len("@recent_prompts") + 1
+                elif s.startswith("@prev_outcome"):
+                    section = "prev_outcome"
+                    out.append("@prev_outcome")
+                    used_bytes += len("@prev_outcome") + 1
+                elif s.startswith("@last_outcome"):
+                    section = "outcome"
+                    out.append("@last_outcome")
+                    used_bytes += len("@last_outcome") + 1
+                else:
+                    section = ""
+                continue
+            if section not in ("pending", "prompts", "prev_outcome", "outcome"):
+                continue
+            if _CKPT_SECRET_RE.search(s):
+                continue
+            if any(_has_git_component(tok) or is_sensitive_path(tok) for tok in re.split(r"[\s,;()\[\]=:'\"`]+", s)):
+                continue
+            item_cap = 400 if section == "pending" else (240 if section == "prompts" else (360 if section == "prev_outcome" else 750))
+            item = slice_utf8_bytes(s, item_cap)
+            if used_bytes + len(item.encode("utf-8")) > 1400:
+                break
+            out.append(item)
+            used_bytes += len(item.encode("utf-8")) + 1
+        # Drop bare section headers with no body lines beneath them
+        cleaned: List[str] = []
+        for idx, item in enumerate(out):
+            if item in ("@pending_prompt", "@recent_prompts", "@prev_outcome", "@last_outcome"):
+                if idx + 1 >= len(out) or out[idx + 1].startswith("@"):
+                    continue
+            cleaned.append(item)
+        return cleaned
     except Exception:
         return []
 
@@ -184,6 +265,7 @@ def pack_handoff(
     dirty_files = _detect_dirty_git_files(root) if include_dirty else []
     dirty_set = {p.lower() for p in dirty_files}
     ckpt_lines = _load_checkpoint_lines(root)
+    sh_lines = _load_session_handoff_lines(root)
 
     header = "@proj %s | stack:%s | profile:%s\n@handoff %s" % (
         doc.project_name,
@@ -195,6 +277,8 @@ def pack_handoff(
         header += "\n@dirty %s" % ", ".join(dirty_files[:8])
     if ckpt_lines:
         header += "\n" + "\n".join(ckpt_lines)
+    if sh_lines:
+        header += "\n" + "\n".join(sh_lines)
 
     # 1. Immutable rules & active bugs always included first
     mem_must = [format_memory_line(m) for m in doc.memory if m.tag in ("RULE", "BUG")]
