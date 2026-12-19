@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Comprehensive test suite for MemIR-MCP v1.4.2 Multi-Agent Support (`install_agents.py` & `claude_code_hook.py`)."""
+"""Comprehensive test suite for MemIR-MCP v1.4.3 Multi-Agent Support (`install_agents.py` & `claude_code_hook.py`)."""
 import json
 import os
 import shutil

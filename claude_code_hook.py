@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Zero-dependency Claude Code lifecycle hook for MemIR-MCP v1.4.2 (Python 3.8+ stdlib).
+"""Zero-dependency Claude Code lifecycle hook for MemIR-MCP v1.4.3 (Python 3.8+ stdlib).
 
 Handles Claude Code stdin JSON payloads across lifecycle events:
   - `SessionStart` (`{"session_id", "cwd", "source", ...}`):

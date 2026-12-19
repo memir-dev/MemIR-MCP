@@ -977,7 +977,7 @@ class TestColdCacheGuardV141(unittest.TestCase):
         for rfn in ("README.md", "README.vi.md"):
             with open(os.path.join(BASE, rfn), "r", encoding="utf-8") as fh:
                 rtxt = fh.read()
-            self.assertIn("version-1.4.2-2ea44f", rtxt)
+            self.assertIn("version-1.4.3-2ea44f", rtxt)
             self.assertIn("CODEMODE_NO_CLIPBOARD", rtxt)
             self.assertIn("5.5 KB", rtxt)
         with open(os.path.join(BASE, "PRIVACY.md"), "r", encoding="utf-8") as fh:
@@ -1179,6 +1179,75 @@ class TestColdCacheGuardV141(unittest.TestCase):
             self.assertTrue(context_guard._ensure_ttl_watcher(fake_sp, fake_st, t0, model="claude-opus-5-5"))
             self.assertEqual(float(fake_st["cache_ttl_sec"]), 3600.0)
             self.assertNotIn("--cache-ttl", m_popen.call_args[0][0])
+
+    def test_10_delegate_hint_for_long_tool_loops(self):
+        t0 = 1767000000.0
+        rc = [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]
+
+        def _turn(n_steps, cache_read, tool_calls=None, first_idx=1):
+            recs = [{"type": "USER_INPUT", "content": "long refactor"}]
+            for i in range(n_steps):
+                recs.append(_make_step(first_idx + i, t0 + i, 3000, cache_read + i * 500, tool_calls=tool_calls or rc))
+            return recs
+
+        def _pre(tp, now_ts, inv=1):
+            payload = {
+                "hookEventName": "PreInvocation",
+                "invocationNum": inv,
+                "lastUserInput": "long refactor",
+                "transcriptPath": tp,
+                "workspacePaths": [self.repo],
+            }
+            res = context_guard.handle_pre_invocation(payload, now_ts=now_ts)
+            self.assertNotEqual(res.get("terminationBehavior"), "terminate")
+            if not res:
+                return ""
+            sm = res["injectSteps"][0]["systemMessage"]
+            self.assertEqual(sm["systemMessage"], "")  # 0-token card, prefix cache intact
+            return sm["metadata"]["user_markdown"]
+
+        # 1) 10 tool steps in one turn at ~140K, warm cache -> hint once
+        tp = os.path.join(self.tmp, "deleg.jsonl")
+        _write_jsonl(tp, _turn(10, 140000))
+        md = _pre(tp, t0 + 12)
+        self.assertIn("Delegate Long Work", md)
+        self.assertIn(".memir/tasks/", md)
+        # Same 40K band -> debounced
+        _write_jsonl(tp, _turn(11, 141000))
+        self.assertNotIn("Delegate Long Work", _pre(tp, t0 + 14))
+        # Next band (>=160K) -> hint again
+        _write_jsonl(tp, _turn(12, 165000))
+        self.assertIn("Delegate Long Work", _pre(tp, t0 + 16))
+
+        # 2) Short turn (5 steps) -> no hint
+        tp2 = os.path.join(self.tmp, "deleg_short.jsonl")
+        _write_jsonl(tp2, _turn(5, 140000))
+        self.assertNotIn("Delegate Long Work", _pre(tp2, t0 + 8))
+
+        # 3) Below 120K -> no hint
+        tp3 = os.path.join(self.tmp, "deleg_low.jsonl")
+        _write_jsonl(tp3, _turn(12, 60000))
+        self.assertNotIn("Delegate Long Work", _pre(tp3, t0 + 14))
+
+        # 4) Already delegating in this turn -> no hint
+        tp4 = os.path.join(self.tmp, "deleg_busy.jsonl")
+        recs = _turn(10, 140000)
+        recs.append(_make_step(11, t0 + 11, 3000, 146000, tool_calls=[{"name": "invoke_subagent", "args": {"Role": "x"}}]))
+        _write_jsonl(tp4, recs)
+        self.assertNotIn("Delegate Long Work", _pre(tp4, t0 + 13))
+
+        # 5) Cold step (cache_read=0) -> no delegate hint (cold-miss card handles it)
+        tp5 = os.path.join(self.tmp, "deleg_cold.jsonl")
+        recs5 = _turn(9, 140000)
+        recs5.append(_make_step(10, t0 + 10, 150000, 0, tool_calls=rc))
+        _write_jsonl(tp5, recs5)
+        self.assertNotIn("Delegate Long Work", _pre(tp5, t0 + 12))
+
+        # 6) Previous turn long but a new user turn has started -> counts only the current turn
+        tp6 = os.path.join(self.tmp, "deleg_newturn.jsonl")
+        recs6 = _turn(10, 140000) + [{"type": "USER_INPUT", "content": "next"}, _make_step(20, t0 + 30, 3000, 150000, tool_calls=rc)]
+        _write_jsonl(tp6, recs6)
+        self.assertNotIn("Delegate Long Work", _pre(tp6, t0 + 32))
 
 
 if __name__ == "__main__":

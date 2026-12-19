@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Unified zero-dependency multi-agent installer & doctor for MemIR-MCP v1.4.2 (Python 3.8+ stdlib).
+"""Unified zero-dependency multi-agent installer & doctor for MemIR-MCP v1.4.3 (Python 3.8+ stdlib).
 
 Supports 10 AI coding agents with dry-run default, atomic backups, clean uninstall, and host-tailored rules:
   - antigravity    : Delegates to install_antigravity.py (full plugin + SessionStart + ContextGuard + Stop hooks)
@@ -43,7 +43,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 SERVER_PY = os.path.join(BASE, "server.py")
 CLAUDE_HOOK_PY = os.path.join(BASE, "claude_code_hook.py")
 ANTIGRAVITY_INSTALLER = os.path.join(BASE, "install_antigravity.py")
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 
 ALL_AGENTS = (
     "antigravity",
@@ -406,7 +406,7 @@ def build_rules_block(agent, mode="split", scope="user", workspace_root=None):
             "1. **2-Step Trace (No Serial Read Streaks):** On `>=15`-file repos, call `cm_read(op=\"map\", pattern=\"impact:<sym>\")` (2-hop callers + tests), then batch all target bodies in 1 `cm_read(op=\"slices\", ranges=[\"f1:fn1\", \"f2:fn2\"], max_chars=24000)`.",
             "2. **Batch Edits & Zero-Spill Checks:** Group `>=2` hunks/files + `verify` into 1 `py_exec` `apply_edits(...)` call (duplicate `path` entries auto-merge; aliases `old`/`new`/`hunks`; revert with `undo_edits()`). Run noisy tests through `run_checks(...)` (`<=8.8 KB`, full logs stay in `_last_out`/`_last_err` via `grep_out()`).",
             "3. **Compact & Resume:** `apply_edits`/`run_checks` auto-update `.memir/checkpoint.ir` (`<=1.2 KB`). After compaction or in a new session, call `cm_read(op=\"map\", pattern=\"handoff:<task>\")` to resume without re-reading unchanged files. Identical `cm_read` calls dedup automatically (re-call once for full output).",
-            "4. **Warm `/compact` vs Cold `New Chat` (`@pending_prompt`) & Stage Boundaries:** Never run `/compact` after an idle TTL expiry (`>5m` on `>=180K`); open a **New Chat** (`session_handoff.ir` auto-resumes, and if `@pending_prompt` is present when the user sends `.`/`ok`/`tiep`, execute `@pending_prompt` immediately). On multi-stage turns (`>40` steps), persist state to `.memir/` and pause at stage boundaries so the user can Warm `/compact`.",
+            "4. **Warm `/compact` vs Cold `New Chat` (`@pending_prompt`) & Stage Boundaries:** Never run `/compact` after an idle TTL expiry (`>5m` on `>=180K`); open a **New Chat** (`session_handoff.ir` auto-resumes, and if `@pending_prompt` is present when the user sends `.`/`ok`/`tiep`, execute `@pending_prompt` immediately). On multi-stage turns (`>40` steps), persist state to `.memir/` and pause at stage boundaries so the user can Warm `/compact`. At `>=120K` with `>5` steps left, hand the rest to a subagent via a `.memir/tasks/<task>.md` file pointer; kill it when done.",
             "5. **RAM & Naming:** Free heavy variables via `drop_vars('var')` or `py_exec(..., reset=True)`. Prefer `<verb>_<entity>` function names; static `callers:`/`impact:` are heuristics — verify dynamic dispatch via tests.",
         ])
 

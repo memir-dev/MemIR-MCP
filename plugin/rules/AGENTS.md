@@ -1,4 +1,4 @@
-# MemIR-MCP v1.4.2 (`cm_read` + `py_exec`) — Split-Privilege, MemIR & Context-Budget Routing
+# MemIR-MCP v1.4.3 (`cm_read` + `py_exec`) — Split-Privilege, MemIR & Context-Budget Routing
 
 > **Golden Rule:** Built-in `read_file` is locally allowlisted (**0 ms cloud review**, `<=800L` / `46 KB`). Use parallel `read_file` for `1–2` known small files in 1 step. For batched reads/searches/maps/slices/diffs, Plan Mode, or read-only workers, use **`cm_read`** (`readOnlyHint: true`, 0 exec). For multi-file edits + `verify`, `.venv` `run_checks`, or RAM logic, use **`py_exec`**.
 
@@ -14,7 +14,7 @@
 ## Context & Cache Discipline (Economic 160K Ceiling)
 
 1. **2-Step Trace (No Serial Read Streaks):** On `>=15`-file repos, never chain `>2` sequential single-file reads. Step 1: `cm_read(op="map", pattern="impact:<sym>")` (2-hop callers + tests). Step 2: batch all target bodies in 1 `cm_read(op="slices", ranges=["f1:fn1", "f2:fn2", ...], max_chars=24000)`.
-2. **File-Pointer Swarm (Cut 90% Board Bloat):** Write worker specs to `.memir/tasks/<worker>.md` in 1 batch and send ONLY a 2-line file pointer in `swarm`/`post_message`. Workers write logs to `.memir/tasks/<worker>.out.md` and post `<=8` summary lines. Prefer `/compact` before `/swarm` at `>=170K`.
+2. **File-Pointer Swarm & Subagents:** Write worker specs to `.memir/tasks/<worker>.md` in 1 batch and send ONLY a 2-line file pointer in `swarm`/`post_message`. Workers write logs to `.memir/tasks/<worker>.out.md` and post `<=8` summary lines. Prefer `/compact` before `/swarm` at `>=170K`. At `>=120K` with `>5` steps left, hand the rest to a subagent via file pointer; kill it when done.
 3. **Batch Edits & Capped Checks:** Group `>=2` hunks/files + `verify` into 1 `py_exec` `apply_edits(...)` call (when enabled). Run verbose test/build suites via `py_exec` `run_checks()` instead of raw `run_command`.
 4. **Compact & Resume (`checkpoint.ir` + `handoff:`):** `apply_edits`/`undo_edits`/`run_checks` auto-update `.memir/checkpoint.ir` (`<=1.2 KB`, off in `--readonly`). After `/compact`, resume from the injected checkpoint (or `cm_read(op="map", pattern="handoff:<task>")`); never re-read unchanged files. Identical `cm_read` calls dedup automatically (re-call once for full output).
 5. **Warm `/compact` vs Cold `New Chat` (`@pending_prompt`):** Never run `/compact` after an idle TTL expiry (`>5m` on `>=180K`); open a **New Chat** — `session_handoff.ir` auto-resumes via `SessionStart`. If `[prior-session handoff]` includes `@pending_prompt` and the user sends `.`, `ok`, or `tiep`/`tiếp`, execute `@pending_prompt` immediately using restored `@active_files`/`@state`.

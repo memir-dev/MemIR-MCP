@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Optional Antigravity Context & Cache Guard Hook for MemIR-MCP v1.4.2 (0 external deps, Python 3.8+ stdlib).
+"""Optional Antigravity Context & Cache Guard Hook for MemIR-MCP v1.4.3 (0 external deps, Python 3.8+ stdlib).
 
 Handles three Antigravity lifecycle events (and shared helpers for `claude_code_hook.py`):
   - PreInvocation : O(1) tail-read (256 KB) of `transcriptPath` -> computes real `effective_context`
@@ -62,6 +62,10 @@ CACHE_TTL_CLAUDE_SEC = 3600.0  # Claude: 1h prompt-cache TTL
 CACHE_TTL_DEFAULT_SEC = CACHE_TTL_GEMINI_SEC
 COLD_SOFT_WARN_SEC = 300.0  # Gemini soft tier: 0-token warning in [300s, hard TTL)
 MODEL_SWITCH_WARN_MIN_CTX = 120_000
+DELEGATE_HINT_MIN_CTX = 120_000
+DELEGATE_HINT_MIN_TURN_STEPS = 8
+DELEGATE_HINT_BAND = 40_000
+_DELEGATE_TOOL_NAMES = {"invoke_subagent", "send_message", "swarm", "post_message", "run_workflow"}
 CONFIG_WRITE_WARN_MIN_CTX = 120_000
 COLD_BYPASS_WINDOW_SEC = 120.0
 HANDOFF_MIN_CTX_TOKENS = 100_000
@@ -933,6 +937,44 @@ def _prev_turn_wrote_config(steps):
             if _is_config_write_call(tc):
                 return True
     return False
+
+
+def _turn_tool_steps(steps):
+    """(tool_step_count, already_delegating) for the most recent turn (steps sharing the last `turn`)."""
+    if not steps:
+        return 0, False
+    turn = steps[-1].get("turn")
+    count = 0
+    delegating = False
+    for s in reversed(steps):
+        if s.get("turn") != turn:
+            break
+        tcs = s.get("tool_calls") or []
+        if tcs:
+            count += 1
+        for tc in tcs:
+            if isinstance(tc, dict) and str(tc.get("name") or "").strip().lower() in _DELEGATE_TOOL_NAMES:
+                delegating = True
+    return count, delegating
+
+
+def evaluate_delegate_hint(st, eff, last_step_idx, steps, last_cache_read):
+    """0-token hint: warm cache, >=120K, long tool loop in this turn -> suggest a subagent (once per 40K band)."""
+    if eff < DELEGATE_HINT_MIN_CTX or last_cache_read <= 0:
+        return ""
+    n_steps, delegating = _turn_tool_steps(steps)
+    if delegating or n_steps < DELEGATE_HINT_MIN_TURN_STEPS:
+        return ""
+    band = "b%d" % (eff // DELEGATE_HINT_BAND)
+    if st.get("delegate_hint_band") == band:
+        return ""
+    st["delegate_hint_band"] = band
+    st["delegate_hint_step"] = last_step_idx
+    return (
+        "**Delegate Long Work** (`%s` context, `%d` tool steps this turn): every step here re-reads `%s` of cache. "
+        "For the remaining multi-step work, write the spec to `.memir/tasks/<task>.md` and hand it to a subagent "
+        "(fresh ~20-40K context, ~4x cheaper per step); kill it when done." % (_fmt_k(eff), n_steps, _fmt_k(eff))
+    )
 
 
 def _get_handoff_ttl_hours():
@@ -2074,6 +2116,7 @@ def handle_pre_invocation(payload, now_ts=None):
         st["gui_ask_step"] = -1
         st["cold_bypass_until"] = 0.0
         st["cold_warm_grace_until"] = 0.0
+        st["delegate_hint_band"] = ""
         _clear_swarm_claim(state_path)
         _clear_gui_claim(state_path)
         if marker_detected:
@@ -2195,6 +2238,11 @@ def handle_pre_invocation(payload, now_ts=None):
                 "so this turn re-reads the full prompt uncached. Open a **New Chat** if context is large "
                 "(auto-resumes `session_handoff.ir`)." % _fmt_k(eff)
             )
+
+    # 0d. Long tool loop at warm high context -> suggest delegating to a subagent (never blocks)
+    delegate_msg = evaluate_delegate_hint(st, eff, last_step_idx, steps, last_cache_read)
+    if delegate_msg:
+        alerts.append(delegate_msg)
 
     # 1. Cold-Cache / TTL Cliff alert (priority)
     cliff_sec = max(COLD_CACHE_IDLE_SEC, ttl_sec * 0.9)

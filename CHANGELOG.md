@@ -5,6 +5,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
 
+## [1.4.3] - 2026-12-19
+
+Optional hook layer and rules only. Core MCP is unchanged apart from version strings; `tools/list` stays `2,866 B` (split) / `1,238 B` (readonly) and the 27 helpers are unchanged.
+
+### Why
+Hooks cannot open a New Chat or spawn a subagent themselves (they get no local server address or CSRF token). The cheapest thing they can do while the cache is still warm is point long work at a subagent, whose fresh 20-40K context costs roughly 4x less per step than re-reading 120K+ on every tool round-trip. A New Chat is still the answer once the cache is cold.
+
+### Added
+- **Delegate hint** (`context_guard.py`): a 0-token card (`systemMessage: ""`) when the current turn has `>= 8` tool steps at `>= 120K` context with a warm cache. Shown once per 40K context band, reset after `/compact`, skipped when the turn already uses `invoke_subagent`/`send_message`/`swarm`/`post_message`/`run_workflow`. Never blocks.
+- **Routing rule**: `AGENTS.md` and the `install_agents.py` rule templates now say: at `>= 120K` with `> 5` steps left, hand the rest to a subagent via a `.memir/tasks/<task>.md` file pointer and kill it when done. `AGENTS.md` stays under 6,400 B.
+
+### Fixed
+- `tests/test_context_guard.py` test_02 pinned the legacy 300s TTL explicitly instead of reading the user's real plugin prefs.
+
 ## [1.4.2] - 2026-12-19
 
 Optional hook layer only (`context_guard.py`, `claude_code_hook.py`, installers, docs). Core MCP (`server.py`, `worker.py`, `cm_helpers.py`, `memir/`) is unchanged apart from version strings and still never reads transcripts; `tools/list` stays `2,866 B` (split) / `1,238 B` (readonly) and the 27 helpers are unchanged.

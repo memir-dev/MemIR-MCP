@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Ultra-fast Antigravity SessionStart workspace snapshot hook for MemIR-MCP v1.4.2.
+"""Ultra-fast Antigravity SessionStart workspace snapshot hook for MemIR-MCP v1.4.3.
 
 Reads hook JSON payload from stdin, resolves the active workspace (ignoring home/system roots
 and plugin install dirs), and emits a compact <=1.5KB startup snapshot (<=2.2KB when attaching
