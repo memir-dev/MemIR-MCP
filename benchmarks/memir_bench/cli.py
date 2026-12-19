@@ -76,8 +76,15 @@ def main(argv=None) -> int:
         print(f"check-paths: {len(bad)} violation(s)")
         return 1 if bad else 0
     if a.cmd == "test":
-        return subprocess.call([sys.executable, "-m", "pytest", str(paths.PKG / "tests"), "-q", "-p", "no:cacheprovider",
-                                "--basetemp", str(paths.CACHE / "pytest")], cwd=str(paths.REPO_ROOT))
+        import shutil
+        import tempfile
+        paths.CACHE.mkdir(parents=True, exist_ok=True)
+        basetemp = Path(tempfile.mkdtemp(prefix="pytest-", dir=str(paths.CACHE)))
+        try:
+            return subprocess.call([sys.executable, "-m", "pytest", str(paths.PKG / "tests"), "-q", "-p", "no:cacheprovider",
+                                    "--basetemp", str(basetemp / "run")], cwd=str(paths.REPO_ROOT))
+        finally:
+            shutil.rmtree(basetemp, ignore_errors=True)
     if a.cmd == "tier2":
         from .tier2 import cli as t2cli
         return t2cli.main(a)
