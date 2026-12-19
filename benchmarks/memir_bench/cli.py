@@ -31,11 +31,15 @@ def main(argv=None) -> int:
     sub.add_parser("check-paths", help="fail if committed bench files contain user paths/secrets")
     sub.add_parser("test", help="run the harness unit tests")
     t2 = sub.add_parser("tier2", help="Tier 2 agent A/B utilities")
-    t2.add_argument("action", choices=["verify", "prepare", "grade", "parse"])
+    t2.add_argument("action", choices=["build", "verify", "prepare", "grade", "parse"])
     t2.add_argument("--task", action="append")
+    t2.add_argument("--arm", action="append", choices=["baseline", "memir"])
     t2.add_argument("--trials", type=int, default=3)
     t2.add_argument("--run-id", default=None)
     t2.add_argument("--manifest", default=None)
+    t2.add_argument("--transcript", default=None)
+    t2.add_argument("--app-data", default=None)
+    t2.add_argument("--out", default=None)
     a = p.parse_args(argv)
 
     if a.cmd == "fetch":

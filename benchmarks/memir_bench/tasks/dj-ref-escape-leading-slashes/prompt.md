@@ -1,0 +1,1 @@
+Rename `django.utils.http.escape_leading_slashes` to `escape_double_leading_slashes`. Update the definition and every import / call site in `django/` and `tests/`. Do not keep an alias: the old name must not appear anywhere in `django/` or `tests/` afterwards. Behavior must not change.

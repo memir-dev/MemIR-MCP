@@ -1,0 +1,31 @@
+diff --git a/src/requests/sessions.py b/src/requests/sessions.py
+index feaf340..44fb1e1 100644
+--- a/src/requests/sessions.py
++++ b/src/requests/sessions.py
+@@ -437,6 +437,7 @@ class Session(SessionRedirectMixin):
+         "stream",
+         "trust_env",
+         "max_redirects",
++        "timeout",
+     ]
+ 
+     def __init__(self) -> None:
+@@ -487,6 +488,9 @@ class Session(SessionRedirectMixin):
+         #: 30.
+         self.max_redirects = DEFAULT_REDIRECT_LIMIT
+ 
++        #: Default timeout used when a request does not pass one.
++        self.timeout = None
++
+         #: Trust environment settings for proxy configuration, default
+         #: authentication and similar.
+         self.trust_env = True
+@@ -643,6 +647,8 @@ class Session(SessionRedirectMixin):
+         )
+ 
+         # Send the request.
++        if timeout is None:
++            timeout = self.timeout
+         send_kwargs = {
+             "timeout": timeout,
+             "allow_redirects": allow_redirects,

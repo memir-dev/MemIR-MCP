@@ -1,0 +1,12 @@
+{
+  "id": "flask-bug-flash-category-filter",
+  "repo": "flask",
+  "kind": "bugfix",
+  "difficulty": "easy",
+  "static": [],
+  "caps": {
+    "max_tool_calls": 40,
+    "max_wall_s": 900
+  },
+  "grade": "hidden pytest suite"
+}

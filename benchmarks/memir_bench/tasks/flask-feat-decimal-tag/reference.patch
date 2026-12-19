@@ -1,0 +1,37 @@
+diff --git a/src/flask/json/tag.py b/src/flask/json/tag.py
+index 8dc3629..941d16c 100644
+--- a/src/flask/json/tag.py
++++ b/src/flask/json/tag.py
+@@ -216,6 +216,24 @@ class TagDateTime(JSONTag):
+         return parse_date(value)
+ 
+ 
++class TagDecimal(JSONTag):
++    __slots__ = ()
++    key = " dec"
++
++    def check(self, value: t.Any) -> bool:
++        from decimal import Decimal
++
++        return isinstance(value, Decimal)
++
++    def to_json(self, value: t.Any) -> t.Any:
++        return str(value)
++
++    def to_python(self, value: t.Any) -> t.Any:
++        from decimal import Decimal
++
++        return Decimal(value)
++
++
+ class TaggedJSONSerializer:
+     """Serializer that uses a tag system to compactly represent objects that
+     are not JSON types. Passed as the intermediate serializer to
+@@ -244,6 +262,7 @@ class TaggedJSONSerializer:
+         TagMarkup,
+         TagUUID,
+         TagDateTime,
++        TagDecimal,
+     ]
+ 
+     def __init__(self) -> None:

@@ -1,0 +1,1 @@
+Rename the private helper `_basic_auth_str` (defined in `requests.auth`) to the public name `basic_auth_header`. Update every definition, import and call site in `src/` and `tests/`. Do not keep an alias: after the change the old name must not appear anywhere in `src/` or `tests/`. Behavior must not change.

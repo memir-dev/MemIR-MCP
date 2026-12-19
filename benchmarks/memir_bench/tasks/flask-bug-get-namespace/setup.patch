@@ -1,0 +1,13 @@
+diff --git a/src/flask/config.py b/src/flask/config.py
+index 34ef1a5..48f44b9 100644
+--- a/src/flask/config.py
++++ b/src/flask/config.py
+@@ -355,7 +355,7 @@ class Config(dict):  # type: ignore[type-arg]
+             if not k.startswith(namespace):
+                 continue
+             if trim_namespace:
+-                key = k[len(namespace) :]
++                key = k[len(namespace) + 1 :]
+             else:
+                 key = k
+             if lowercase:

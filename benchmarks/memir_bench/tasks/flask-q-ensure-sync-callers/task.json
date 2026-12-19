@@ -1,0 +1,26 @@
+{
+  "id": "flask-q-ensure-sync-callers",
+  "repo": "flask",
+  "kind": "question",
+  "difficulty": "medium",
+  "static": [],
+  "answer": [
+    "src/flask/app.py::Flask.dispatch_request",
+    "src/flask/app.py::Flask.do_teardown_appcontext",
+    "src/flask/app.py::Flask.do_teardown_request",
+    "src/flask/app.py::Flask.handle_exception",
+    "src/flask/app.py::Flask.handle_http_exception",
+    "src/flask/app.py::Flask.handle_user_exception",
+    "src/flask/app.py::Flask.preprocess_request",
+    "src/flask/app.py::Flask.process_response",
+    "src/flask/app.py::Flask.update_template_context",
+    "src/flask/ctx.py::copy_current_request_context.wrapper",
+    "src/flask/views.py::MethodView.dispatch_request",
+    "src/flask/views.py::View.as_view.view"
+  ],
+  "caps": {
+    "max_tool_calls": 40,
+    "max_wall_s": 900
+  },
+  "grade": "ANSWER.json exact set match"
+}

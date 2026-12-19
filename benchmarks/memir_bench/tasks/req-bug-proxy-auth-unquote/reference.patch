@@ -1,0 +1,13 @@
+diff --git a/src/requests/utils.py b/src/requests/utils.py
+index 7dd4b8f..120336d 100644
+--- a/src/requests/utils.py
++++ b/src/requests/utils.py
+@@ -1077,7 +1077,7 @@ def get_auth_from_url(url: str) -> tuple[str, str]:
+ 
+     try:
+         # except handles parsed.username/password being None
+-        auth = (parsed.username, parsed.password)  # type: ignore[assignment]
++        auth = (unquote(parsed.username), unquote(parsed.password))  # type: ignore[arg-type]
+     except (AttributeError, TypeError):
+         auth = ("", "")
+ 

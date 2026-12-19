@@ -1,0 +1,1 @@
+`get_flashed_messages(category_filter=['error'])` returns an empty list even though messages were flashed with category `'error'`. Filtering by category must return only messages of the given categories. Find and fix the bug.

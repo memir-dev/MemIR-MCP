@@ -1,0 +1,13 @@
+diff --git a/src/requests/utils.py b/src/requests/utils.py
+index 120336d..bb485e9 100644
+--- a/src/requests/utils.py
++++ b/src/requests/utils.py
+@@ -992,7 +992,7 @@ def parse_header_links(value: str) -> list[dict[str, str]]:
+             except ValueError:
+                 break
+ 
+-            link[key.strip(replace_chars)] = value.strip(replace_chars)
++            link[key.strip(replace_chars)] = value.strip()
+ 
+         links.append(link)
+ 

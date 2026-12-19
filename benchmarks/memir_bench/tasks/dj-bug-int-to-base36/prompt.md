@@ -1,0 +1,1 @@
+Password-reset links for users whose primary key is 36 or larger never validate. The root cause is in the base-36 conversion helpers in Django's utilities: converting an integer to base 36 and back does not return the original integer (e.g. 1000). Find and fix the bug.

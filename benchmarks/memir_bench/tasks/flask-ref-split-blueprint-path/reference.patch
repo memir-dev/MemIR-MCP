@@ -1,0 +1,61 @@
+diff --git a/src/flask/helpers.py b/src/flask/helpers.py
+index 5d412c9..32ad697 100644
+--- a/src/flask/helpers.py
++++ b/src/flask/helpers.py
+@@ -632,10 +632,10 @@ def get_root_path(import_name: str) -> str:
+ 
+ 
+ @cache
+-def _split_blueprint_path(name: str) -> list[str]:
++def split_blueprint_path(name: str) -> list[str]:
+     out: list[str] = [name]
+ 
+     if "." in name:
+-        out.extend(_split_blueprint_path(name.rpartition(".")[0]))
++        out.extend(split_blueprint_path(name.rpartition(".")[0]))
+ 
+     return out
+diff --git a/src/flask/sansio/app.py b/src/flask/sansio/app.py
+index 58cb873..ce83ff5 100644
+--- a/src/flask/sansio/app.py
++++ b/src/flask/sansio/app.py
+@@ -21,7 +21,7 @@ from .. import typing as ft
+ from ..config import Config
+ from ..config import ConfigAttribute
+ from ..ctx import _AppCtxGlobals
+-from ..helpers import _split_blueprint_path
++from ..helpers import split_blueprint_path
+ from ..helpers import get_debug_flag
+ from ..json.provider import DefaultJSONProvider
+ from ..json.provider import JSONProvider
+@@ -921,7 +921,7 @@ class App(Scaffold):
+         # passed endpoint instead of using request.blueprints.
+         if "." in endpoint:
+             names = chain(
+-                names, reversed(_split_blueprint_path(endpoint.rpartition(".")[0]))
++                names, reversed(split_blueprint_path(endpoint.rpartition(".")[0]))
+             )
+ 
+         for name in names:
+diff --git a/src/flask/wrappers.py b/src/flask/wrappers.py
+index bab6102..5bb4e60 100644
+--- a/src/flask/wrappers.py
++++ b/src/flask/wrappers.py
+@@ -9,7 +9,7 @@ from werkzeug.wrappers import Response as ResponseBase
+ 
+ from . import json
+ from .globals import current_app
+-from .helpers import _split_blueprint_path
++from .helpers import split_blueprint_path
+ 
+ if t.TYPE_CHECKING:  # pragma: no cover
+     from werkzeug.routing import Rule
+@@ -192,7 +192,7 @@ class Request(RequestBase):
+         if name is None:
+             return []
+ 
+-        return _split_blueprint_path(name)
++        return split_blueprint_path(name)
+ 
+     def _load_form_data(self) -> None:
+         super()._load_form_data()

@@ -1,0 +1,1 @@
+`app.config.from_prefixed_env()` stores keys in lower case: with the environment variable `FLASK_SECRET_KEY=abc` set, the value ends up in `app.config['secret_key']` instead of `app.config['SECRET_KEY']` (nested keys like `FLASK_DB__HOST` are affected too). Keys must keep the case of the environment variable (after removing the prefix). Find and fix the bug.

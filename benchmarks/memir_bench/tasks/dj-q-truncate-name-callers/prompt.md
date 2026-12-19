@@ -1,0 +1,1 @@
+Code-understanding question (do not modify any source file). List every function or method in the `django/` package (exclude `tests/`) that directly calls `truncate_name` (from `django.db.backends.utils`), whether called as `truncate_name(...)` or `utils.truncate_name(...)`.

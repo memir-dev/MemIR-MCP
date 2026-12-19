@@ -1,0 +1,17 @@
+{
+  "id": "req-q-merge-setting-callers",
+  "repo": "requests",
+  "kind": "question",
+  "difficulty": "easy",
+  "static": [],
+  "answer": [
+    "src/requests/sessions.py::Session.merge_environment_settings",
+    "src/requests/sessions.py::Session.prepare_request",
+    "src/requests/sessions.py::merge_hooks"
+  ],
+  "caps": {
+    "max_tool_calls": 40,
+    "max_wall_s": 900
+  },
+  "grade": "ANSWER.json exact set match"
+}

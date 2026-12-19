@@ -20,7 +20,10 @@ def _apply_ops(root: Path, ops: List[Dict]) -> None:
                 for f in sorted((root / p).rglob("*")):
                     if not f.is_file() or f.suffix not in (".py", ".pyi", ".rst", ".md", ".txt"):
                         continue
-                    txt = f.read_text(encoding="utf-8")
+                    try:
+                        txt = f.read_text(encoding="utf-8")
+                    except UnicodeDecodeError:
+                        continue
                     new, k = rx.subn(op["to"], txt)
                     if k:
                         f.write_text(new, encoding="utf-8", newline="")
@@ -40,7 +43,10 @@ def compute_answer(repo_root: Path, name: str, scopes: List[str]) -> List[str]:
     for scope in scopes:
         for f in sorted((repo_root / scope).rglob("*.py")):
             rel = f.relative_to(repo_root).as_posix()
-            lines = f.read_text(encoding="utf-8").splitlines()
+            try:
+                lines = f.read_text(encoding="utf-8").splitlines()
+            except UnicodeDecodeError:
+                continue
             syms = symbols.index_file(repo_root, rel)
             for i, line in enumerate(lines, 1):
                 s = line.lstrip()
@@ -58,7 +64,7 @@ def build(only: List[str] | None = None) -> List[str]:
             continue
         d = paths.TASKS / t["id"]
         d.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="t2build-", dir=str(paths.CACHE)) as tmp:
+        with tempfile.TemporaryDirectory(prefix="t2build-", dir=str(paths.CACHE), ignore_cleanup_errors=True) as tmp:
             w = workdir.export_repo(t["repo"], Path(tmp) / "w")
             _apply_ops(w, t["setup"])
             setup = workdir.git(["diff"], w).stdout

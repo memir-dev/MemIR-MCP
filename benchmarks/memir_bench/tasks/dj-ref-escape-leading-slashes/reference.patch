@@ -1,0 +1,79 @@
+diff --git a/django/middleware/common.py b/django/middleware/common.py
+index bf22d00..3b32f6c 100644
+--- a/django/middleware/common.py
++++ b/django/middleware/common.py
+@@ -7,7 +7,7 @@ from django.core.mail import mail_managers
+ from django.http import HttpResponsePermanentRedirect
+ from django.urls import is_valid_path
+ from django.utils.deprecation import MiddlewareMixin
+-from django.utils.http import escape_leading_slashes
++from django.utils.http import escape_double_leading_slashes
+ 
+ 
+ class CommonMiddleware(MiddlewareMixin):
+@@ -82,7 +82,7 @@ class CommonMiddleware(MiddlewareMixin):
+         """
+         new_path = request.get_full_path(force_append_slash=True)
+         # Prevent construction of scheme relative urls.
+-        new_path = escape_leading_slashes(new_path)
++        new_path = escape_double_leading_slashes(new_path)
+         if settings.DEBUG and request.method in ("DELETE", "POST", "PUT", "PATCH"):
+             raise RuntimeError(
+                 "You called this URL via %(method)s, but the URL doesn't end "
+diff --git a/django/urls/resolvers.py b/django/urls/resolvers.py
+index c667d7f..09cd449 100644
+--- a/django/urls/resolvers.py
++++ b/django/urls/resolvers.py
+@@ -22,7 +22,7 @@ from django.core.checks.urls import check_resolver
+ from django.core.exceptions import ImproperlyConfigured
+ from django.utils.datastructures import MultiValueDict
+ from django.utils.functional import cached_property
+-from django.utils.http import RFC3986_SUBDELIMS, escape_leading_slashes
++from django.utils.http import RFC3986_SUBDELIMS, escape_double_leading_slashes
+ from django.utils.regex_helper import _lazy_re_compile, normalize
+ from django.utils.translation import get_language
+ 
+@@ -799,7 +799,7 @@ class URLResolver:
+                         safe=RFC3986_SUBDELIMS + "/~:@",
+                     )
+                     # Don't allow construction of scheme relative urls.
+-                    return escape_leading_slashes(url)
++                    return escape_double_leading_slashes(url)
+         # lookup_view can be URL name or callable, but callables are not
+         # friendly in error messages.
+         m = getattr(lookup_view, "__module__", None)
+diff --git a/django/utils/http.py b/django/utils/http.py
+index 16d2d7c..9f35ddd 100644
+--- a/django/utils/http.py
++++ b/django/utils/http.py
+@@ -306,7 +306,7 @@ def _url_has_allowed_host_and_scheme(url, allowed_hosts, require_https=False):
+     )
+ 
+ 
+-def escape_leading_slashes(url):
++def escape_double_leading_slashes(url):
+     """
+     If redirecting to an absolute path (two leading slashes), a slash must be
+     escaped to prevent browsers from handling the path as schemaless and
+diff --git a/tests/utils_tests/test_http.py b/tests/utils_tests/test_http.py
+index 75a2fb2..268e025 100644
+--- a/tests/utils_tests/test_http.py
++++ b/tests/utils_tests/test_http.py
+@@ -9,7 +9,7 @@ from django.utils.http import (
+     MAX_URL_LENGTH,
+     base36_to_int,
+     content_disposition_header,
+-    escape_leading_slashes,
++    escape_double_leading_slashes,
+     http_date,
+     int_to_base36,
+     is_same_domain,
+@@ -434,7 +434,7 @@ class EscapeLeadingSlashesTests(unittest.TestCase):
+         )
+         for url, expected in tests:
+             with self.subTest(url=url):
+-                self.assertEqual(escape_leading_slashes(url), expected)
++                self.assertEqual(escape_double_leading_slashes(url), expected)
+ 
+ 
+ class ParseHeaderParameterTests(unittest.TestCase):

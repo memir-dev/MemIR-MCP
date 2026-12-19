@@ -1,0 +1,1 @@
+Add a session-wide default timeout. `requests.Session` gets a new attribute `timeout` (default `None`). When a request made through the session does not pass `timeout` (or passes `None`), the session's `timeout` must be used; an explicit per-request `timeout` always wins. The attribute must survive pickling a Session (like the other session attributes).

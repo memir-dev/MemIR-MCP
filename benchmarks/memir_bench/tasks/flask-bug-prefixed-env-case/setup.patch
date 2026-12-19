@@ -1,0 +1,13 @@
+diff --git a/src/flask/config.py b/src/flask/config.py
+index 34ef1a5..ab52c9b 100644
+--- a/src/flask/config.py
++++ b/src/flask/config.py
+@@ -156,7 +156,7 @@ class Config(dict):  # type: ignore[type-arg]
+                 continue
+ 
+             value = os.environ[key]
+-            key = key.removeprefix(prefix)
++            key = key.removeprefix(prefix).lower()
+ 
+             try:
+                 value = loads(value)

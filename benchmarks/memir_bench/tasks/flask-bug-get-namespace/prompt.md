@@ -1,0 +1,1 @@
+`app.config.get_namespace('IMAGE_STORE_')` returns keys with their first character missing: with `IMAGE_STORE_TYPE='fs'` configured it returns `{'ype': 'fs'}` instead of `{'type': 'fs'}`. Find and fix the bug.

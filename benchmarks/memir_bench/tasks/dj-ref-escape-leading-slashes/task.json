@@ -1,0 +1,20 @@
+{
+  "id": "dj-ref-escape-leading-slashes",
+  "repo": "django",
+  "kind": "refactor",
+  "difficulty": "medium",
+  "static": [
+    {
+      "absent": "\\bescape_leading_slashes\\b",
+      "paths": [
+        "django",
+        "tests"
+      ]
+    }
+  ],
+  "caps": {
+    "max_tool_calls": 40,
+    "max_wall_s": 900
+  },
+  "grade": "hidden pytest suite + static absence check"
+}

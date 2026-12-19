@@ -1,0 +1,20 @@
+{
+  "id": "req-ref-body-length",
+  "repo": "requests",
+  "kind": "refactor",
+  "difficulty": "medium",
+  "static": [
+    {
+      "absent": "\\bsuper_len\\b",
+      "paths": [
+        "src",
+        "tests"
+      ]
+    }
+  ],
+  "caps": {
+    "max_tool_calls": 40,
+    "max_wall_s": 900
+  },
+  "grade": "hidden pytest suite + static absence check"
+}

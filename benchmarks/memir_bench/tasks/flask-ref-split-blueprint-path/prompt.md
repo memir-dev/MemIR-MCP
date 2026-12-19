@@ -1,0 +1,1 @@
+Make the private helper `_split_blueprint_path` (in `flask.helpers`) public as `split_blueprint_path`. Rename the definition and update every import and call site in `src/` and `tests/`. Do not keep an alias: the old name must not appear anywhere in `src/` or `tests/` afterwards. Behavior must not change.

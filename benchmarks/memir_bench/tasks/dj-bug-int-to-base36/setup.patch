@@ -1,0 +1,13 @@
+diff --git a/django/utils/http.py b/django/utils/http.py
+index 16d2d7c..82c10f7 100644
+--- a/django/utils/http.py
++++ b/django/utils/http.py
+@@ -174,7 +174,7 @@ def int_to_base36(i):
+     b36 = ""
+     while i != 0:
+         i, n = divmod(i, 36)
+-        b36 = char_set[n] + b36
++        b36 = b36 + char_set[n]
+     return b36
+ 
+ 

@@ -1,0 +1,20 @@
+{
+  "id": "dj-q-truncate-name-callers",
+  "repo": "django",
+  "kind": "question",
+  "difficulty": "hard",
+  "static": [],
+  "answer": [
+    "django/contrib/gis/db/backends/oracle/schema.py::OracleGISSchemaEditor._create_spatial_index_name",
+    "django/db/backends/base/schema.py::BaseDatabaseSchemaEditor._constraint_names",
+    "django/db/backends/oracle/operations.py::DatabaseOperations._get_no_autofield_sequence_name",
+    "django/db/backends/oracle/operations.py::DatabaseOperations.quote_name",
+    "django/db/models/fields/related.py::ManyToManyField._get_m2m_db_table",
+    "django/db/models/options.py::Options.contribute_to_class"
+  ],
+  "caps": {
+    "max_tool_calls": 40,
+    "max_wall_s": 900
+  },
+  "grade": "ANSWER.json exact set match"
+}

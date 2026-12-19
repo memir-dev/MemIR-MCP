@@ -1,0 +1,1 @@
+URL re-quoting is broken: `requests.utils.requote_uri('http://x.test/a%2Fb%7Ec')` now returns a URL in which the reserved `%2F` has been decoded to `/` while the unreserved `%7E` stays encoded. It must do the opposite: un-escape only unreserved characters (letters, digits, `-._~`) and keep reserved ones encoded. Find and fix the bug.

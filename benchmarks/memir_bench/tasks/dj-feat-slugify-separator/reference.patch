@@ -1,0 +1,22 @@
+diff --git a/django/utils/text.py b/django/utils/text.py
+index 855ae74..49145ba 100644
+--- a/django/utils/text.py
++++ b/django/utils/text.py
+@@ -462,7 +462,7 @@ def unescape_string_literal(s):
+ 
+ 
+ @keep_lazy_text
+-def slugify(value, allow_unicode=False):
++def slugify(value, allow_unicode=False, separator="-"):
+     """
+     Convert to ASCII if 'allow_unicode' is False. Convert spaces or repeated
+     dashes to single dashes. Remove characters that aren't alphanumerics,
+@@ -479,7 +479,7 @@ def slugify(value, allow_unicode=False):
+             .decode("ascii")
+         )
+     value = re.sub(r"[^\w\s-]", "", value.lower())
+-    return re.sub(r"[-\s]+", "-", value).strip("-_")
++    return re.sub(r"[-\s]+", separator, value).strip("-_" + separator)
+ 
+ 
+ def camel_case_to_spaces(value):

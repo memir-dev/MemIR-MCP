@@ -1,0 +1,21 @@
+diff --git a/src/requests/utils.py b/src/requests/utils.py
+index 120336d..ce84b9d 100644
+--- a/src/requests/utils.py
++++ b/src/requests/utils.py
+@@ -1119,6 +1119,16 @@ def _validate_header_part(
+         )
+ 
+ 
++def redact_url_auth(url: str) -> str:
++    """Return ``url`` with any password replaced by ``***`` (for logging)."""
++    parsed = urlparse(url)
++    if parsed.password is None:
++        return url
++    userinfo, _, hostinfo = parsed.netloc.rpartition("@")
++    user = userinfo.split(":", 1)[0]
++    return urlunparse(parsed._replace(netloc=f"{user}:***@{hostinfo}"))
++
++
+ def urldefragauth(url: str) -> str:
+     """
+     Given a url remove the fragment and the authentication part.

@@ -1,0 +1,13 @@
+diff --git a/src/requests/utils.py b/src/requests/utils.py
+index 39aa56f..120336d 100644
+--- a/src/requests/utils.py
++++ b/src/requests/utils.py
+@@ -692,7 +692,7 @@ def unquote_unreserved(uri: str) -> str:
+             except ValueError:
+                 raise InvalidURL(f"Invalid percent-escape sequence: '{h}'")
+ 
+-            if c not in UNRESERVED_SET:
++            if c in UNRESERVED_SET:
+                 parts[i] = c + parts[i][2:]
+             else:
+                 parts[i] = f"%{parts[i]}"

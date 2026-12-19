@@ -1,0 +1,1 @@
+`Response.links` keeps the double quotes around quoted Link-header parameters. With the header `<https://api.test/items?page=2>; rel="next", <https://api.test/items?page=9>; rel="last"` the parsed links have `rel` equal to `'"next"'` instead of `'next'`, so `response.links['next']` raises KeyError. Find and fix the bug.

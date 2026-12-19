@@ -1,0 +1,1 @@
+Add a keyword argument `separator` (default `'-'`) to `django.utils.text.slugify`. Runs of whitespace and dashes are collapsed into a single `separator`, and leading/trailing separators, dashes and underscores are stripped. Existing behavior with the default must not change. Example: `slugify(' Hello  World! ', separator='_')` -> `'hello_world'`.

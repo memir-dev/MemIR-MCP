@@ -1,0 +1,13 @@
+diff --git a/src/flask/helpers.py b/src/flask/helpers.py
+index da9f01c..5d412c9 100644
+--- a/src/flask/helpers.py
++++ b/src/flask/helpers.py
+@@ -385,7 +385,7 @@ def get_flashed_messages(
+         flashes = session.pop("_flashes") if "_flashes" in session else []
+         request_ctx.flashes = flashes
+     if category_filter:
+-        flashes = list(filter(lambda f: f[1] in category_filter, flashes))
++        flashes = list(filter(lambda f: f[0] in category_filter, flashes))
+     if not with_categories:
+         return [x[1] for x in flashes]
+     return flashes

@@ -1,0 +1,1 @@
+Rename `requests.utils.super_len` to `body_length`. Update the definition and every import / call site in `src/` and `tests/` (including test names or docstrings that mention it). Do not keep an alias: the identifier `super_len` must not appear anywhere in `src/` or `tests/` afterwards. Behavior must not change.

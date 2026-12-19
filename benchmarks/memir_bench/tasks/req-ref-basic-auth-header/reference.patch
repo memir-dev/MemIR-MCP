@@ -1,0 +1,106 @@
+diff --git a/src/requests/adapters.py b/src/requests/adapters.py
+index 40fe8a6..578cedb 100644
+--- a/src/requests/adapters.py
++++ b/src/requests/adapters.py
+@@ -33,7 +33,7 @@ from urllib3.util import Timeout as TimeoutSauce
+ from urllib3.util import parse_url
+ from urllib3.util.retry import Retry
+ 
+-from .auth import _basic_auth_str  # type: ignore[reportPrivateUsage]
++from .auth import basic_auth_header  # type: ignore[reportPrivateUsage]
+ from .compat import basestring, urlparse
+ from .cookies import extract_cookies_to_jar
+ from .exceptions import (
+@@ -627,7 +627,7 @@ class HTTPAdapter(BaseAdapter):
+         username, password = get_auth_from_url(proxy)
+ 
+         if username:
+-            headers["Proxy-Authorization"] = _basic_auth_str(username, password)
++            headers["Proxy-Authorization"] = basic_auth_header(username, password)
+ 
+         return headers
+ 
+diff --git a/src/requests/auth.py b/src/requests/auth.py
+index 2af481d..67e35e6 100644
+--- a/src/requests/auth.py
++++ b/src/requests/auth.py
+@@ -31,7 +31,7 @@ CONTENT_TYPE_FORM_URLENCODED: Final = "application/x-www-form-urlencoded"
+ CONTENT_TYPE_MULTI_PART: Final = "multipart/form-data"
+ 
+ 
+-def _basic_auth_str(username: bytes | str, password: bytes | str) -> str:
++def basic_auth_header(username: bytes | str, password: bytes | str) -> str:
+     """Returns a Basic Auth string."""
+ 
+     # "I want us to put a big-ol' comment on top of it that
+@@ -109,7 +109,7 @@ class HTTPBasicAuth(AuthBase):
+         return not self == other
+ 
+     def __call__(self, r: PreparedRequest) -> PreparedRequest:
+-        r.headers["Authorization"] = _basic_auth_str(self.username, self.password)
++        r.headers["Authorization"] = basic_auth_header(self.username, self.password)
+         return r
+ 
+ 
+@@ -117,7 +117,7 @@ class HTTPProxyAuth(HTTPBasicAuth):
+     """Attaches HTTP Proxy Authentication to a given Request object."""
+ 
+     def __call__(self, r: PreparedRequest) -> PreparedRequest:
+-        r.headers["Proxy-Authorization"] = _basic_auth_str(self.username, self.password)
++        r.headers["Proxy-Authorization"] = basic_auth_header(self.username, self.password)
+         return r
+ 
+ 
+diff --git a/src/requests/sessions.py b/src/requests/sessions.py
+index feaf340..685b8c4 100644
+--- a/src/requests/sessions.py
++++ b/src/requests/sessions.py
+@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
+ from ._internal_utils import to_native_string
+ from ._types import is_prepared as _is_prepared
+ from .adapters import HTTPAdapter
+-from .auth import _basic_auth_str  # type: ignore[reportPrivateUsage]
++from .auth import basic_auth_header  # type: ignore[reportPrivateUsage]
+ from .compat import cookielib, urljoin, urlparse
+ from .cookies import (
+     RequestsCookieJar,
+@@ -363,7 +363,7 @@ class SessionRedirectMixin:
+         # urllib3 handles proxy authorization for us in the standard adapter.
+         # Avoid appending this to TLS tunneled requests where it may be leaked.
+         if not scheme.startswith("https") and username and password:
+-            headers["Proxy-Authorization"] = _basic_auth_str(username, password)
++            headers["Proxy-Authorization"] = basic_auth_header(username, password)
+ 
+         return new_proxies
+ 
+diff --git a/tests/test_requests.py b/tests/test_requests.py
+index 571535f..2e91180 100644
+--- a/tests/test_requests.py
++++ b/tests/test_requests.py
+@@ -18,7 +18,7 @@ from urllib3.util import Timeout as Urllib3Timeout
+ 
+ import requests
+ from requests.adapters import HTTPAdapter
+-from requests.auth import HTTPDigestAuth, _basic_auth_str
++from requests.auth import HTTPDigestAuth, basic_auth_header
+ from requests.compat import (
+     JSONDecodeError,
+     Morsel,
+@@ -567,7 +567,7 @@ class TestRequests:
+         r = requests.Request("GET", url, auth=auth)
+         p = r.prepare()
+ 
+-        assert p.headers["Authorization"] == _basic_auth_str(username, password)
++        assert p.headers["Authorization"] == basic_auth_header(username, password)
+ 
+     def test_basicauth_encodes_byte_strings(self):
+         """Ensure b'test' formats as the byte string "test" rather
+@@ -2120,7 +2120,7 @@ class TestRequests:
+         ),
+     )
+     def test_basic_auth_str_is_always_native(self, username, password, auth_str):
+-        s = _basic_auth_str(username, password)
++        s = basic_auth_header(username, password)
+         assert isinstance(s, builtin_str)
+         assert s == auth_str
+ 
