@@ -6,3 +6,8 @@ __pycache__/
 Thumbs.db
 .memir/checkpoint.ir
 .memir/index.json
+
+# MemIR-Bench caches (clones, venvs, trials)
+benchmarks/memir_bench/.cache/
+benchmarks/memir_bench/.venv/
+.superpowers/
