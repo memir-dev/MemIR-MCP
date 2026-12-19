@@ -1,0 +1,60 @@
+{
+  "corpus": {
+    "django": "54df3f09f88092c5de84791051dbb421fce5443c",
+    "flask": "22d924701a6ae2e4cd01e9a15bbaf3946094af65",
+    "requests": "6e83187b8feb273ed4c6cdab5efd8d54901dfab3"
+  },
+  "machine": {
+    "cpu_count": 16,
+    "git": "git version 2.56.0.windows.2",
+    "machine": "AMD64",
+    "os": "Windows-11-10.0.26300-SP0",
+    "processor": "AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD",
+    "python": "3.12.10",
+    "ram_gb": 23.3
+  },
+  "memir": {
+    "commit": "253a5f0a34afeb44bc9090d31f25622e9aeb8278",
+    "host_checkout_matches_tag": true,
+    "plugin_version": "1.4.3",
+    "sha256": {
+      "cm_helpers.py": "ccc5d078d1f1a91ce42d9dd8de236cc80333a5eb483d5dc9cd257dfd1f94d4ce",
+      "memir/__init__.py": "8fb15b7b4caa764538cf823e44e8c6ba94e24d6c69c8bfd5e4d0be6e8834adcd",
+      "memir/__main__.py": "307299fda7b77d22c64cb51430ec75e5f59d78e9c948786afb3b2544fe45e4b7",
+      "memir/cache.py": "b3e0e41c67f127f9fdd16b668441b7c76c8c3886a826b16e134615817c5b18ca",
+      "memir/callgraph.py": "32f780424754361ceb2888a9f9f9fcb0aae89dd78f3bf76e917f4ca5d50be661",
+      "memir/cli.py": "20593bef5f1c2b6de2cbf037c6d217bd7ebc0bef907ce1b2f630e2f4b9c5fa34",
+      "memir/extractor.py": "a7b8c5d5d52dc6291655193ea0e4cccd07eb2c89820419513f4676635ca9df6c",
+      "memir/handoff.py": "74e71e8835538ca7fc4b87c1d91dd9f2da6f17fbaa48a2a4f743efd9b3d5d9cc",
+      "memir/memory.py": "e0b57269fdcef22e6336062506d916bdf7d7bebef50e95cb8d7961cadeb6e48e",
+      "memir/server.py": "b6c9d3f9e3859eb40a5869064268af767bf5dc269e04bc00e3cb237184690dc3",
+      "memir/syntax.py": "233d008658c275ed95135b6235d27007127cf699172a113325c79f08e0effeb0",
+      "server.py": "1db00fc5ffe77f60046ad836b60af5d778b1154348f6b18f38804e6d7415860c",
+      "worker.py": "8ce5c3dea0f568c2ef8fc913428590dd28d99f665ceda9fae9145faaae7f9c46"
+    },
+    "tag": "v1.4.3"
+  },
+  "os_file_cache": "not controlled (disclosed)",
+  "run": {
+    "duration_s": 411.4,
+    "quick": false,
+    "repos": [
+      "requests",
+      "flask",
+      "django"
+    ],
+    "run_id": "2026-12-19-run-a",
+    "started_utc": "2026-12-19T11:54:20Z"
+  },
+  "server_env": {
+    "CODEMODE_COMPACT_EPOCH_FILE": "<CACHE>/state-_pbw3gz8/main/.compact_epoch"
+  },
+  "server_mode": "split (plugin default)",
+  "tools": {
+    "jedi": "0.20.2",
+    "rg_found_by_memir": true,
+    "rg_on_path": false,
+    "rg_version": "ripgrep 13.0.0 (rev af6b6c543b)",
+    "tiktoken": "0.14.0"
+  }
+}

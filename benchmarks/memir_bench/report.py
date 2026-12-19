@@ -122,14 +122,15 @@ def _charts(run_dir: Path, summ: List[Dict], lat: List[Dict]) -> List[str]:
     if lat:
         from .tier1 import _stats
         keys = sorted({(r["repo"], r["op"]) for r in lat})
-        fig, ax = plt.subplots(figsize=(10, 4.8), dpi=120)
+        fig, ax = plt.subplots(figsize=(13, 5.4), dpi=120)
         xs = range(len(keys))
         cold = [_stats([r["ms"] for r in lat if (r["repo"], r["op"]) == k and r["phase"] == "cold"]).get("median", 0) for k in keys]
         warm = [_stats([r["ms"] for r in lat if (r["repo"], r["op"]) == k and r["phase"] == "warm"]).get("median", 0) for k in keys]
         ax.bar([x - 0.2 for x in xs], cold, 0.4, label="cold (median)", color="#e0884f")
         ax.bar([x + 0.2 for x in xs], warm, 0.4, label="warm (median)", color="#3a9d5d")
         ax.set_xticks(list(xs))
-        ax.set_xticklabels([f"{k[0]}\n{k[1]}" for k in keys], fontsize=6.5, rotation=0)
+        labels = [f"{k[0]} · {'search' if k[1] == 'search_files' else k[1]}" for k in keys]
+        ax.set_xticklabels(labels, fontsize=8, rotation=35, ha="right", rotation_mode="anchor")
         ax.set_yscale("log")
         ax.set_ylabel("ms (log scale)")
         ax.set_title("MemIR cm_read latency per op, cold vs warm")

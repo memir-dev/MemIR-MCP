@@ -1,0 +1,31 @@
+{
+  "run_a": "2026-12-19-run-a",
+  "run_b": "2026-12-19-run-b",
+  "rows_compared": {
+    "queries.jsonl": {
+      "a": 240,
+      "b": 240
+    },
+    "accuracy.jsonl": {
+      "a": 60,
+      "b": 60
+    },
+    "edits.jsonl": {
+      "a": 4,
+      "b": 4
+    },
+    "replay.jsonl": {
+      "a": 20,
+      "b": 20
+    },
+    "schema.jsonl": {
+      "a": 3,
+      "b": 3
+    }
+  },
+  "volatile_fields_ignored": [
+    "ms",
+    "spawn_ms"
+  ],
+  "differences": []
+}

@@ -1,0 +1,46 @@
+name: MemIR-Bench Tier 1
+
+on:
+  push:
+    paths:
+      - "benchmarks/memir_bench/**"
+      - "docs/benchmarks/**"
+      - ".github/workflows/bench-tier1.yml"
+  pull_request:
+    paths:
+      - "benchmarks/memir_bench/**"
+      - "docs/benchmarks/**"
+      - ".github/workflows/bench-tier1.yml"
+  workflow_dispatch:
+
+jobs:
+  tier1-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "benchmarks/memir_bench/requirements.txt"
+
+      - name: Install benchmark dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r benchmarks/memir_bench/requirements.txt
+
+      - name: Run harness unit tests
+        run: python -m benchmarks.memir_bench test
+
+      - name: Fetch pinned MemIR v1.4.3 and corpus repos
+        run: python -m benchmarks.memir_bench fetch
+
+      - name: Run Tier 1 quick smoke benchmark
+        run: python -m benchmarks.memir_bench tier1 --quick --run-id ci-smoke
+
+      - name: Check committed & generated paths for leaks
+        run: python -m benchmarks.memir_bench check-paths
