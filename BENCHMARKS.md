@@ -2,6 +2,85 @@
 
 [Back to README](README.md) | [Tiếng Việt](README.vi.md)
 
+MemIR-Bench (`benchmarks/memir_bench/`) evaluates **MemIR-MCP `v1.4.3`** (`253a5f0a34af`) across three pinned public Python repositories (`psf/requests` `v2.34.2`, `pallets/flask` `3.1.3`, `django/django` `5.2.20`) over the real stdio MCP server (`server.py`, default `split` mode). All losses, completeness failures, and caveats are reported alongside wins.
+
+- **Full Tier 1 reports & raw JSONL:** [`2026-12-19-run-a`](benchmarks/results/2026-12-19-run-a/report.md) · [`2026-12-19-run-b`](benchmarks/results/2026-12-19-run-b/report.md) · [`2026-12-19-repro-diff.json`](benchmarks/results/2026-12-19-repro-diff.json) (**0 non-latency differences** across 327 compared rows)
+- **Docs:** [Methodology](docs/benchmarks/methodology.md) · [Baseline Policies](docs/benchmarks/baseline-policies.md) · [Limitations](docs/benchmarks/limitations.md) · [CI workflow](.github/workflows/bench-tier1.yml)
+
+---
+
+## Tier 1 — Reproducible Deterministic Harness (`v1.4.3`, `2026-12-19-run-a`, verified by `run-b`)
+
+### Headline Summary (Wins & Losses)
+
+| Metric Family | MemIR-MCP `v1.4.3` | Baseline (Emulated Built-ins) | Outcome / Note |
+|---|---:|---:|---|
+| **Context cost (`ALL`, n=95 both-pass)** | `90,028 B` · `24,812` o200k · `95` calls | `886,484 B` · `225,690` o200k · `247` calls | **`9.10×` fewer o200k tokens**, `2.60×` fewer calls (`27/95` per-query losses on tiny search/diff/map queries) |
+| **Answer completeness (120 queries)** | `95 / 120` (`79.2%`) | `120 / 120` (`100%`) | **LOSS on completeness:** 25 MemIR failures mainly from 8.8 KB / 24 KB inline caps (`map` 1/9, `diff` 5/9, `callers` 14/18, `impact` 9/12); baseline grep is uncapped |
+| **`callers:` accuracy vs. `jedi` (60 syms, fn-level)** | P `0.531` · R `0.643` · F1 `0.546` | grep oracle P `0.515` · R `0.733` · F1 `0.551` | Higher precision, **lower recall/F1** on high-fan-in (`18/60` truncated); file-level F1 **MemIR `0.593` vs. `0.571`** |
+| **Multi-hunk edit (`5` hunks / `3` files + verify)** | `1` call · `1,389 B` · rollback **100% atomic** | `6` calls · `621 B` · failure leaves **3 files modified** | Saves 5 tool calls/turns and guarantees atomic rollback; **more bytes** on success |
+| **Session replay (10 calls, 4 repeats)** | `14,236 B` (`4,014` o200k) with dedup on | `19,859 B` (`5,731` o200k) with dedup off | **`-28.3%` bytes / `-30.0%` o200k** |
+| **Resident `tools/list` schema (`v1.4.3`)** | `split` `2,866 B` (`749` o200k) · `readonly` `1,238 B` (`348`) | — | Confirmed identical to `v1.4.0` probe |
+| **Reproducibility (`run-a` vs. `run-b`)** | `0` differences across `240` query + `60` accuracy + `4` edit + `20` replay + `3` schema rows | — | Verified bit-for-bit on all non-latency fields |
+
+### Context Cost & Completeness by Query Type (`2026-12-19-run-a`)
+
+Cost is summed **only over queries both arms passed**; failed answers are never counted as wins. Tokens are `tiktoken` proxies (`o200k_base` / `cl100k_base`).
+
+| Query type | MemIR pass | Base pass | Both pass | Base o200k | MemIR o200k | Base calls | MemIR calls | o200k ratio (base/MemIR) | MemIR cost losses |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `impact` | 9/12 | 12/12 | 9 | 45,085 | 1,466 | 69 | 9 | **30.75×** | **1 LOSS** |
+| `callers` | 14/18 | 18/18 | 14 | 61,026 | 3,605 | 73 | 14 | **16.93×** | 0 |
+| `outline` | 21/24 | 24/24 | 21 | 95,873 | 7,590 | 24 | 21 | **12.63×** | 0 |
+| `slice` | 21/24 | 24/24 | 21 | 18,981 | 5,189 | 46 | 21 | **3.66×** | 0 |
+| `search_glob` | 3/3 | 3/3 | 3 | 412 | 271 | 3 | 3 | **1.52×** | **2 LOSS** |
+| `diff` | 5/9 | 9/9 | 5 | 2,765 | 2,853 | 7 | 5 | **0.97×** | **3 LOSS** |
+| `search_regex` | 6/6 | 6/6 | 6 | 447 | 550 | 6 | 6 | **0.81×** | **5 LOSS** |
+| `search_files` | 15/15 | 15/15 | 15 | 876 | 1,166 | 15 | 15 | **0.75×** | **15 LOSS** |
+| `map` | 1/9 | 9/9 | 1 | 225 | 2,122 | 4 | 1 | **0.11×** | **1 LOSS** |
+| **ALL** | **95/120** | **120/120** | **95** | **225,690** | **24,812** | **247** | **95** | **9.10×** | **27 LOSS** |
+
+![Tier 1 context cost](benchmarks/results/2026-12-19-run-a/cost.png)
+
+### Latency Highlights (`cm_read` over stdio, `2026-12-19-run-a` medians)
+
+Cold = fresh `server.py` process + deleted `.memir/` + isolated compact-epoch file (OS page cache not purged; see [Limitations](docs/benchmarks/limitations.md)).
+
+| Repo | `map` cold → warm | `callers` cold → warm | `impact` cold → warm | `outline` cold → warm | `slice` cold → warm | `search_files` cold → warm | `diff` cold → warm |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `requests` (37 `.py`) | 472.7 → 22.0 ms | 298.8 → 22.8 ms | 285.2 → 3.1 ms | 6.2 → 5.3 ms | 121.4 → 8.3 ms | 207.0 → 181.0 ms | 194.4 → 190.6 ms |
+| `flask` (83 `.py`) | 386.4 → 16.7 ms | 704.3 → 82.2 ms | 619.5 → 5.6 ms | 11.5 → 11.6 ms | 82.3 → 4.1 ms | 129.1 → 117.1 ms | 209.9 → 217.5 ms |
+| `django` (2,826 `.py`) | 15,617.5 → 90.9 ms | 18,159.2 → 1,952.2 ms | 16,412.5 → 65.0 ms | 7.8 → 5.5 ms | 116.7 → 5.4 ms | 1,361.3 → 1,343.2 ms | 245.8 → 236.6 ms |
+
+![Tier 1 latency](benchmarks/results/2026-12-19-run-a/latency.png)
+
+### One-Command Tier 1 Reproduction
+
+```bash
+pip install -r benchmarks/memir_bench/requirements.txt
+python -m benchmarks.memir_bench fetch
+python -m benchmarks.memir_bench tier1 --run-id my-run
+python -m benchmarks.memir_bench repro 2026-12-19-run-a my-run
+python -m benchmarks.memir_bench check-paths
+```
+
+---
+
+## Tier 2 — End-to-End Agent A/B Suite (Antigravity `run_workflow`)
+
+**Status:** **Pending full run (20-task suite verified, pilot next).**
+
+- **Committed task suite (`benchmarks/memir_bench/tasks/`):** 20 fixed tasks across `requests` (8), `flask` (7), and `django` (5) — 8 bug fixes (deterministic injected bugs), 5 features, 4 cross-file refactors/renames, and 3 code-understanding questions.
+- **Grader verification (`python -m benchmarks.memir_bench tier2 verify`):** **20 / 20 verified** — every task grader fails on the `setup.patch` state and passes on `reference.patch` (or reference `ANSWER.json`).
+- **Blind grading, contamination & real token telemetry:** `tier2/grade.py` grades workdirs blind to arm with post-hoc caps (`<= 40` work tool calls, `<= 900 s` wall time). `tier2/transcripts.py` audits baseline transcripts for any `code-mode` MCP tool or `cm_helpers.py` call (`CONTAMINATED`) and extracts real `input_tokens`, `cache_read_tokens`, `output_tokens`, and blended quota (`1×in + 0.1×cache + 4×out`) from Antigravity `transcript_full.jsonl`.
+- **Next step:** Run the 2-task × 1-trial × 2-arm pilot via `benchmarks/memir_bench/tier2/workflow.py` to measure per-trial cost before executing the full 20-task run.
+
+---
+
+## Historical / Author-Run Results
+
+> The sections below are preserved verbatim from the earlier `BENCHMARKS.md` (measured on `1.0.x`–`1.4.0` builds on the author's machine prior to the reproducible `MemIR-Bench` harness above).
+
 Numbers in Sections 1 and 2b were measured directly on `MemIR-MCP v1.4.0` (Windows 11, Python 3.12, Node 24) using `q33123302/mcp-token-benchmark` (`probe-standalone.mjs` over JSON-RPC `2025-06-18`) plus `tiktoken` (`o200k_base` and `cl100k_base`). Sections 2–6 come from live MCP stdio JSON-RPC runs and Antigravity `transcript_full.jsonl` logs recorded on earlier `1.0.x`–`1.3.x` builds (when the project was named `CodeModeAgy`).
 
 > Note: Agent A/B runs in Sections 2–4 were executed by the project author on Windows 11 with Gemini models. Exact savings vary by model, prompt style, and repo layout. Use the commands in [Reproduce Independently](#reproduce-independently) to measure on your own hardware, agent, and repositories.
