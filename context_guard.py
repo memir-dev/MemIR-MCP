@@ -1,12 +1,14 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Optional Antigravity Context & Cache Guard Hook for MemIR-MCP v1.4.1 (0 external deps, Python 3.8+ stdlib).
+"""Optional Antigravity Context & Cache Guard Hook for MemIR-MCP v1.4.2 (0 external deps, Python 3.8+ stdlib).
 
 Handles three Antigravity lifecycle events (and shared helpers for `claude_code_hook.py`):
   - PreInvocation : O(1) tail-read (256 KB) of `transcriptPath` -> computes real `effective_context`
                     (`input_tokens + cache_read_tokens + cache_creation_tokens`), enforces the $0.00
                     Cold-Cache Circuit Breaker (`>= 180K` & `>= TTL` idle at turn start, with `!` prefix
-                    and 120s 2nd-submit zero-friction bypasses), maintains 0-token `session_handoff.ir`,
+                    and 120s 2nd-submit zero-friction bypasses; model-aware TTL: Claude 3600s, Gemini /
+                    unknown 1800s hard + 0-token soft warning from 300s), model-switch & post-config-write
+                    warnings, maintains 0-token `session_handoff.ir`,
                     spawns a detached single-instance Warm-Compact TTL Toast watcher, emits 0-token
                     `metadata.user_markdown` alerts (`systemMessage: ""` on 100% of normal steps -> zero
                     double-cache-bust!), and performs a 1-shot post-`/compact` checkpoint restore.
@@ -54,7 +56,13 @@ RESTORE_MAX_BYTES = 1500
 
 # v1.4.1 Cold-Cache Circuit Breaker, Local Handoff, Detached Watcher & GUI Gate defaults
 COLD_BREAKER_DEFAULT_TOKENS = 180_000
-CACHE_TTL_DEFAULT_SEC = 300.0
+# v1.4.2 model-aware cache TTL (explicit --cache-ttl / env / prefs always override)
+CACHE_TTL_GEMINI_SEC = 1800.0  # Gemini / unknown: hard-block TTL (implicit cache is best-effort)
+CACHE_TTL_CLAUDE_SEC = 3600.0  # Claude: 1h prompt-cache TTL
+CACHE_TTL_DEFAULT_SEC = CACHE_TTL_GEMINI_SEC
+COLD_SOFT_WARN_SEC = 300.0  # Gemini soft tier: 0-token warning in [300s, hard TTL)
+MODEL_SWITCH_WARN_MIN_CTX = 120_000
+CONFIG_WRITE_WARN_MIN_CTX = 120_000
 COLD_BYPASS_WINDOW_SEC = 120.0
 HANDOFF_MIN_CTX_TOKENS = 100_000
 HANDOFF_MAX_BYTES = 4200
@@ -99,6 +107,28 @@ _EDIT_TOOLS = {
 }
 
 _SWARM_LAUNCH_ACTIONS = {"", "add", "title"}
+
+# v1.4.2 post-config-write detection (Antigravity re-reads the full prompt uncached on the next turn)
+_CONFIG_TARGET_RE = re.compile(r"\.gemini[\\/]+(?:antigravity[\\/]+)?config|mcp_config\.json|plugins[\\/]+code-mode", re.I)
+_INSTALLER_WRITE_RE = re.compile(
+    r"(?:python[0-9.]*|py)(?:\.exe)?['\"]?\s+[^\n|;&]*?install_(?:antigravity|agents)\.py\b[^\n|;&]*?--(?:write|uninstall)\b",
+    re.I,
+)
+_SHELL_WRITE_RE = re.compile(
+    r"\b(?:Copy-Item|Move-Item|Set-Content|Add-Content|Out-File|New-Item|Remove-Item|xcopy|robocopy|"
+    r"apply_edits|write_text|write_bytes|shutil\.copy\w*)\b|(?:^|[\s;&|(])(?:copy|cp|mv|move|tee)\s",
+    re.I,
+)
+_WRITE_TOOL_NAMES = {
+    "write_file",
+    "write_to_file",
+    "create_file",
+    "edit_file",
+    "multi_edit",
+    "replace_file_content",
+    "multi_replace_file_content",
+}
+_READ_ONLY_TOOL_NAMES = {"read_file", "view_file", "cm_read", "grep_search", "find_by_name", "list_dir", "find_files"}
 
 _GUI_SERVER_KEYWORDS = (
     "cua-driver",
@@ -613,6 +643,17 @@ def _extract_raw_files_from_steps(steps):
     return seen
 
 
+def _extract_model(obj):
+    """Model id of a PLANNER_RESPONSE (Antigravity top-level `model`) or Claude Code `message.model`."""
+    val = obj.get("model")
+    if not isinstance(val, str) or not val.strip():
+        msg = obj.get("message")
+        val = msg.get("model") if isinstance(msg, dict) else None
+    if isinstance(val, str) and val.strip():
+        return val.strip()[:120]
+    return ""
+
+
 def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
     """O(1) tail-read of `transcript.jsonl` (safe UTF-8 & CRLF, <20ms even on 10MB+ files)."""
     empty = {
@@ -651,6 +692,7 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
     assistant_texts = []
     last_assistant_text = ""
     compact_marker_after_last = False
+    user_turns = 0
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or not line.startswith("{"):
@@ -665,6 +707,7 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
                 m_cc = re.search(r'"cache_creation_(?:input_)?tokens"\s*:\s*(\d+)', line)
                 m_out = re.search(r'"output_tokens"\s*:\s*(\d+)', line)
                 m_si = re.search(r'"step_index"\s*:\s*(\d+)', line)
+                m_model = re.search(r'"model"\s*:\s*"([^"]{1,120})"', line)
                 m_ts = re.search(r'"(?:created_at|timestamp)"\s*:\s*"([^"]+)"', line)
                 if m_in or m_cr:
                     in_i = int(m_in.group(1)) if m_in else 0
@@ -686,6 +729,8 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
                             "output_tokens": out_i,
                             "effective_context": in_i + cr_i + cc_i,
                             "tool_calls": tcs,
+                            "model": m_model.group(1) if m_model else "",
+                            "turn": user_turns,
                         }
                     )
                     compact_marker_after_last = False
@@ -696,6 +741,7 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
         if stype != "GENERIC":
             role, rtxt = _extract_role_and_text(obj, stype)
             if role == "user":
+                user_turns += 1
                 if not user_prompts or user_prompts[-1] != rtxt:
                     user_prompts.append(rtxt)
                     if len(user_prompts) > 8:
@@ -725,6 +771,8 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
                     "output_tokens": out_i,
                     "effective_context": eff,
                     "tool_calls": _extract_tool_calls(obj),
+                    "model": _extract_model(obj),
+                    "turn": user_turns,
                 }
             )
             compact_marker_after_last = False
@@ -789,7 +837,32 @@ def _get_cold_breaker_tokens():
     return COLD_BREAKER_DEFAULT_TOKENS
 
 
-def _get_cache_ttl_sec():
+def _model_family(model):
+    """Return 'claude', 'gemini', or '' (unknown) for a transcript/payload model id or display name."""
+    m = str(model or "").strip().lower()
+    if not m:
+        return ""
+    if "claude" in m or m.startswith(("opus", "sonnet", "haiku")):
+        return "claude"
+    if "gemini" in m:
+        return "gemini"
+    return ""
+
+
+def _norm_model(model):
+    return re.sub(r"[^a-z0-9]", "", str(model or "").lower())
+
+
+def _last_model(steps):
+    for s in reversed(steps or []):
+        m = s.get("model") if isinstance(s, dict) else None
+        if m:
+            return str(m)
+    return ""
+
+
+def _explicit_cache_ttl_sec():
+    """Explicit TTL override (`--cache-ttl` > `CODEMODE_CACHE_TTL_SECONDS` > prefs `cacheTtlSeconds`) or None."""
     if _CLI_OVERRIDES.get("cache_ttl") is not None:
         return max(1.0, float(_CLI_OVERRIDES["cache_ttl"]))
     raw = (os.environ.get("CODEMODE_CACHE_TTL_SECONDS") or "").strip()
@@ -800,9 +873,66 @@ def _get_cache_ttl_sec():
             pass
     prefs = _load_plugin_prefs()
     saved_ttl = prefs.get("cacheTtlSeconds")
-    if isinstance(saved_ttl, (int, float)) and saved_ttl > 0:
+    if isinstance(saved_ttl, (int, float)) and not isinstance(saved_ttl, bool) and saved_ttl > 0:
         return float(saved_ttl)
-    return CACHE_TTL_DEFAULT_SEC
+    return None
+
+
+def _get_cache_ttl_sec(model=None, default_family=""):
+    """Model-aware hard-block TTL: explicit override, else Claude 3600s, else Gemini/unknown 1800s."""
+    explicit = _explicit_cache_ttl_sec()
+    if explicit is not None:
+        return explicit
+    fam = _model_family(model) or default_family
+    return CACHE_TTL_CLAUDE_SEC if fam == "claude" else CACHE_TTL_GEMINI_SEC
+
+
+def _fmt_dur(sec):
+    sec = max(0, int(sec))
+    if sec >= 3600 and sec % 3600 == 0:
+        return "%dh" % (sec // 3600)
+    m, s = divmod(sec, 60)
+    if m and s:
+        return "%dm%02ds" % (m, s)
+    return ("%dm" % m) if m else ("%ds" % s)
+
+
+def _is_config_write_call(tc):
+    """True if a tool call writes Antigravity config/plugin/MCP files (next turn re-reads prompt uncached)."""
+    if not isinstance(tc, dict):
+        return False
+    name = str(tc.get("name") or "").strip().lower()
+    if name in _READ_ONLY_TOOL_NAMES:
+        return False
+    args = tc.get("args")
+    if isinstance(args, str):
+        blob = args
+    else:
+        try:
+            blob = json.dumps(args, ensure_ascii=False)
+        except (TypeError, ValueError):
+            blob = str(args)
+    if _INSTALLER_WRITE_RE.search(blob):
+        return True
+    if not _CONFIG_TARGET_RE.search(blob):
+        return False
+    if name in _WRITE_TOOL_NAMES:
+        return True
+    return bool(_SHELL_WRITE_RE.search(blob))
+
+
+def _prev_turn_wrote_config(steps):
+    """Scan tool calls of the most recent turn (steps sharing the last step's `turn` index)."""
+    if not steps:
+        return False
+    turn = steps[-1].get("turn")
+    for s in reversed(steps):
+        if s.get("turn") != turn:
+            break
+        for tc in s.get("tool_calls") or []:
+            if _is_config_write_call(tc):
+                return True
+    return False
 
 
 def _get_handoff_ttl_hours():
@@ -1547,15 +1677,15 @@ def _estimate_cold_cost_usd(eff_tokens):
     return max(0.45, (float(eff_tokens) / 1_000_000.0) * 3.50)
 
 
-def evaluate_cold_breaker(st, eff, idle_sec, now, prompt_text="", is_turn_start=True):
-    """Evaluate Cold-Cache Circuit Breaker.
+def evaluate_cold_breaker(st, eff, idle_sec, now, prompt_text="", is_turn_start=True, model=None, default_family=""):
+    """Evaluate Cold-Cache Circuit Breaker (hard tier, model-aware TTL).
 
     Returns `(should_block, block_message, bypassed)`:
       - `should_block == True` : caller MUST block/terminate at $0.00 before sending cold tokens to LLM.
       - `should_block == False`: caller MUST proceed cleanly with `systemMessage: ""` (zero prefix pollution).
     """
     breaker_tok = _get_cold_breaker_tokens()
-    ttl_sec = _get_cache_ttl_sec()
+    ttl_sec = _get_cache_ttl_sec(model, default_family)
     if breaker_tok <= 0 or not is_turn_start:
         return False, "", False
     if eff < breaker_tok or idle_sec < ttl_sec:
@@ -1604,6 +1734,33 @@ def evaluate_cold_breaker(st, eff, idle_sec, now, prompt_text="", is_turn_start=
     return True, msg, False
 
 
+def evaluate_cold_soft_warning(st, eff, idle_sec, last_step_idx, is_turn_start=True, model=None):
+    """Gemini/unknown soft tier: 0-token UI warning for idle in [300s, hard TTL), once per idle gap.
+
+    Never blocks. Disabled for Claude (single 1h tier) and when the user set an explicit TTL.
+    """
+    if not is_turn_start:
+        return ""
+    breaker_tok = _get_cold_breaker_tokens()
+    if breaker_tok <= 0 or eff < breaker_tok:
+        return ""
+    if _explicit_cache_ttl_sec() is not None or _model_family(model) == "claude":
+        return ""
+    hard_ttl = _get_cache_ttl_sec(model)
+    if idle_sec < COLD_SOFT_WARN_SEC or idle_sec >= hard_ttl:
+        return ""
+    key = "soft:%d" % int(last_step_idx)
+    if st.get("cold_soft_warn_key") == key:
+        return ""
+    st["cold_soft_warn_key"] = key
+    return (
+        "**Idle Cache Risk** (`%s` context, idle `%s`): Gemini implicit prompt cache is best-effort, so this turn "
+        "may re-send the prompt uncached (~$%.2f). If the reply shows `cache_read=0`, open a **New Chat** "
+        "(auto-resumes `session_handoff.ir`). Hard pause at `%s` idle."
+        % (_fmt_k(eff), _fmt_dur(idle_sec), _estimate_cold_cost_usd(eff), _fmt_dur(hard_ttl))
+    )
+
+
 # ---------------------------------------------------------------------------
 # Item C: Detached Single-Instance Warm-Compact TTL Watcher (Invariant #6)
 # ---------------------------------------------------------------------------
@@ -1646,11 +1803,11 @@ def _is_pid_alive(pid):
             return False
 
 
-def _ensure_ttl_watcher(state_path, st, now):
+def _ensure_ttl_watcher(state_path, st, now, model=None, default_family=""):
     """Spawn a detached single-instance `--watch-ttl` process with zero inherited stdio handles."""
     if not _is_ttl_toast_enabled():
         return False
-    ttl_sec = _get_cache_ttl_sec()
+    ttl_sec = _get_cache_ttl_sec(model, default_family)
     cur_pid = int(st.get("watcher_pid") or 0)
     spawn_ts = float(st.get("watcher_spawn_ts") or 0.0)
     if cur_pid > 0 and (now - spawn_ts) < (ttl_sec + 30.0) and _is_pid_alive(cur_pid):
@@ -1869,7 +2026,8 @@ def handle_pre_invocation(payload, now_ts=None):
     last_step_idx = int(last["step_index"])
     last_ts = last.get("created_at_ts")
     last_cache_read = int(last.get("cache_read_tokens") or 0)
-
+    last_model = _last_model(steps)
+    ttl_sec = _get_cache_ttl_sec(last_model)
     state_path = _state_file_path(payload, tp)
     st = _load_state(state_path)
     if last_ts is None:
@@ -1963,6 +2121,7 @@ def handle_pre_invocation(payload, now_ts=None):
         now=now,
         prompt_text=prompt_text,
         is_turn_start=is_turn_start,
+        model=last_model,
     )
     if should_block:
         if ws_dir:
@@ -1983,7 +2142,8 @@ def handle_pre_invocation(payload, now_ts=None):
         st["workspace_dir"] = ws_dir or ""
         st["transcript_path"] = tp
         st["readonly"] = readonly
-        st["cache_ttl_sec"] = float(_get_cache_ttl_sec())
+        st["cache_ttl_sec"] = float(ttl_sec)
+        st["last_model"] = last_model
         _save_state(state_path, st)
         return {
             "injectSteps": [{"errorMessage": {"userMessage": block_msg}}],
@@ -1998,9 +2158,48 @@ def handle_pre_invocation(payload, now_ts=None):
     # --- Normal step path (including after `!` or 2nd-submit bypass): systemMessage MUST ALWAYS be "" ---
     alerts = []
 
+    # 0a. Gemini soft tier: idle in [300s, hard TTL) at >= breaker tokens -> warn only, never terminate
+    soft_msg = evaluate_cold_soft_warning(
+        st, eff=eff, idle_sec=idle_sec, last_step_idx=last_step_idx, is_turn_start=is_turn_start, model=last_model
+    )
+    if soft_msg:
+        alerts.append(soft_msg)
+
+    # 0b. Model switch (last two model steps differ, or payload model differs from last step model)
+    if eff >= MODEL_SWITCH_WARN_MIN_CTX:
+        payload_model = ""
+        for mk in ("model", "modelName", "modelId"):
+            if isinstance(payload.get(mk), str) and payload.get(mk).strip():
+                payload_model = payload.get(mk).strip()
+                break
+        step_models = [s.get("model") for s in steps if s.get("model")]
+        sw_key = ""
+        if payload_model and last_model and _norm_model(payload_model) != _norm_model(last_model):
+            sw_key = "p:%d:%s" % (last_step_idx, _norm_model(payload_model))
+        elif len(step_models) >= 2 and _norm_model(step_models[-1]) != _norm_model(step_models[-2]):
+            sw_key = "s:%d" % last_step_idx
+        if sw_key and st.get("model_switch_warn_key") != sw_key:
+            st["model_switch_warn_key"] = sw_key
+            alerts.append(
+                "**Model Switch** at `%s` context: the new model has no warm prefix cache and will re-send the "
+                "full prompt uncached (~$%.2f). Consider a **New Chat** (auto-resumes `session_handoff.ir`)."
+                % (_fmt_k(eff), _estimate_cold_cost_usd(eff))
+            )
+
+    # 0c. Previous turn wrote Antigravity config/plugin/MCP files -> next turn re-reads prompt uncached
+    if is_turn_start and eff >= CONFIG_WRITE_WARN_MIN_CTX and st.get("config_write_warn_step") != last_step_idx:
+        if _prev_turn_wrote_config(steps):
+            st["config_write_warn_step"] = last_step_idx
+            alerts.append(
+                "**Config Changed** (`%s` context): the previous turn wrote Antigravity config/plugin/MCP files, "
+                "so this turn re-reads the full prompt uncached. Open a **New Chat** if context is large "
+                "(auto-resumes `session_handoff.ir`)." % _fmt_k(eff)
+            )
+
     # 1. Cold-Cache / TTL Cliff alert (priority)
+    cliff_sec = max(COLD_CACHE_IDLE_SEC, ttl_sec * 0.9)
     cold_miss = eff >= COLD_CACHE_MIN_CTX and last_cache_read == 0
-    ttl_cliff = eff >= COLD_CACHE_MIN_CTX and idle_sec >= COLD_CACHE_IDLE_SEC
+    ttl_cliff = eff >= COLD_CACHE_MIN_CTX and idle_sec >= cliff_sec and not soft_msg
     if cold_miss or ttl_cliff:
         ttl_bucket = "miss:%d" % last_step_idx if cold_miss else "idle:%d:%d" % (last_step_idx, int(idle_sec // 300))
         if st.get("last_ttl_warn_key") != ttl_bucket:
@@ -2012,8 +2211,8 @@ def handle_pre_invocation(payload, now_ts=None):
                 )
             else:
                 alerts.append(
-                    "**Cache TTL Cliff** (`%s` context, idle `%ds >= 270s`). Prefix cache is about to expire — run `/compact` immediately while still warm (or open **New Chat** if already cold)."
-                    % (_fmt_k(eff), int(idle_sec))
+                    "**Cache TTL Cliff** (`%s` context, idle `%ds >= %ds` of `%ds` TTL). Prefix cache is about to expire — run `/compact` immediately while still warm (or open **New Chat** if already cold)."
+                    % (_fmt_k(eff), int(idle_sec), int(cliff_sec), int(ttl_sec))
                 )
 
     # 2. Tiered effective_context thresholds (155K warm compact, 220K high cache tax)
@@ -2070,11 +2269,12 @@ def handle_pre_invocation(payload, now_ts=None):
     st["workspace_dir"] = ws_dir or ""
     st["transcript_path"] = tp
     st["readonly"] = readonly
-    st["cache_ttl_sec"] = float(_get_cache_ttl_sec())
+    st["cache_ttl_sec"] = float(ttl_sec)
+    st["last_model"] = last_model
     _save_state(state_path, st)
 
     if eff >= WATCHER_MIN_CTX_TOKENS:
-        _ensure_ttl_watcher(state_path, st, now)
+        _ensure_ttl_watcher(state_path, st, now, model=last_model)
 
     if not alerts:
         return {}
@@ -2124,10 +2324,10 @@ def handle_stop(payload, now_ts=None):
         st["workspace_dir"] = ws_dir or ""
         st["transcript_path"] = tp
         st["readonly"] = readonly
-        st["cache_ttl_sec"] = float(_get_cache_ttl_sec())
+        st["cache_ttl_sec"] = float(_get_cache_ttl_sec(_last_model(steps)))
         _save_state(state_path, st)
         if eff >= WATCHER_MIN_CTX_TOKENS:
-            _ensure_ttl_watcher(state_path, st, now)
+            _ensure_ttl_watcher(state_path, st, now, model=_last_model(steps))
 
     return {"decision": "allow"}
 

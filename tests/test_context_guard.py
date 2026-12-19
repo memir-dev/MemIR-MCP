@@ -139,6 +139,15 @@ class TestContextGuardAndCache(unittest.TestCase):
         self.assertEqual(s["tool_calls"][0]["args"].get("op"), "slices")
 
     def test_02_zero_double_cache_bust_and_post_compact_one_shot_restore(self):
+        # v1.4.2: TTL is model-aware (Gemini/unknown 1800s). This scenario exercises the
+        # legacy 300s cliff, so pin it explicitly instead of depending on user prefs.
+        _old_ttl = os.environ.get("CODEMODE_CACHE_TTL_SECONDS")
+        os.environ["CODEMODE_CACHE_TTL_SECONDS"] = "300"
+        self.addCleanup(
+            lambda: os.environ.pop("CODEMODE_CACHE_TTL_SECONDS", None)
+            if _old_ttl is None
+            else os.environ.__setitem__("CODEMODE_CACHE_TTL_SECONDS", _old_ttl)
+        )
         tp = os.path.join(self.tmp, "cache_invariant.jsonl")
         memir_dir = os.path.join(self.repo, ".memir")
         os.makedirs(os.path.join(memir_dir, "tasks"), exist_ok=True)
@@ -691,7 +700,7 @@ class TestContextGuardAndCache(unittest.TestCase):
                 return json.loads(line)
 
             init = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e"}})
-            self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.1")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.2")
 
             # E2E 3 consecutive cm_read(op="slices") >= 1500B: 1=FULL, 2=STUB, 3=FULL (2nd-hit auto-heal)
             s_args = {"op": "slices", "cwd": self.repo, "ranges": ["src/big_module.py:1-120"]}

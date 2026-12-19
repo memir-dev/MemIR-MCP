@@ -297,19 +297,27 @@ def load_saved_server_mode():
     return val if val in VALID_SERVER_MODES else None
 
 
+CONFIG_WRITE_NOTE = (
+    "Note: Next turn in open chats will re-read the full prompt uncached; "
+    "open a New Chat if context is large."
+)
+
+
 def save_tool_loading(pref_mode, resolved_mode, server_mode="split", guard_opts=None):
     g = guard_opts if isinstance(guard_opts, dict) else {}
-    ttl_val = int(g["cache_ttl"]) if g.get("cache_ttl") is not None else 300
+    # v1.4.2: only persist an explicit TTL; omitted -> model-aware default (Claude 3600s, Gemini/unknown 1800s)
+    ttl_val = int(g["cache_ttl"]) if g.get("cache_ttl") is not None else None
     cold_breaker = not bool(g.get("no_cold_breaker"))
     ttl_toast = not bool(g.get("no_toast"))
     payload = {
         "toolLoading": pref_mode,
         "resolvedMode": resolved_mode,
         "serverMode": server_mode,
-        "cacheTtlSeconds": ttl_val,
         "coldBreaker": cold_breaker,
         "ttlToast": ttl_toast,
     }
+    if ttl_val is not None:
+        payload["cacheTtlSeconds"] = ttl_val
     try:
         os.makedirs(PLUGIN_DIR, exist_ok=True)
         prefs_path = os.path.join(PLUGIN_DIR, ".codemode_prefs.json")
@@ -673,14 +681,21 @@ def do_doctor():
     )
     check(os.path.isfile(plugin_guard), "Bundled context_guard.py hook", plugin_guard)
     prefs_now = load_saved_prefs()
-    ttl_cfg = int(prefs_now.get("cacheTtlSeconds") or 300)
+    raw_ttl = prefs_now.get("cacheTtlSeconds")
+    env_ttl = (os.environ.get("CODEMODE_CACHE_TTL_SECONDS") or "").strip()
+    if env_ttl:
+        ttl_desc = "TTL=%ss (env override)" % env_ttl
+    elif isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool) and raw_ttl > 0:
+        ttl_desc = "TTL=%ds (explicit)" % int(raw_ttl)
+    else:
+        ttl_desc = "TTL=model-aware (Claude 3600s, Gemini 1800s hard + 300s soft warn)"
     cb_on = prefs_now.get("coldBreaker", True) is not False and (os.environ.get("CODEMODE_COLD_BREAKER_TOKENS") or "").strip() != "0"
     toast_on = prefs_now.get("ttlToast", True) is not False and (os.environ.get("CODEMODE_TTL_TOAST") or "").strip() != "0"
     check(
         hooks_registered and os.path.isfile(plugin_guard),
         "Cache & GUI Guard status",
-        "ColdCacheBreaker=%s (>=180K, TTL=%ds), SessionHandoff=enabled (<=4200B / <=5500B startup, 24h), GUIGate=enabled (>=120K, 300s debounce), TTLToast=%s"
-        % ("enabled" if cb_on else "disabled", ttl_cfg, "enabled" if toast_on else "disabled"),
+        "ColdCacheBreaker=%s (>=180K, %s), SessionHandoff=enabled (<=4200B / <=5500B startup, 24h), GUIGate=enabled (>=120K, 300s debounce), TTLToast=%s"
+        % ("enabled" if cb_on else "disabled", ttl_desc, "enabled" if toast_on else "disabled"),
     )
     srv_synced = False
     if os.path.isfile(plugin_srv) and os.path.isfile(SERVER):
@@ -948,6 +963,7 @@ def main():
         save_tool_loading(pref_mode, effective_mode, server_mode=server_mode, guard_opts=guard_opts)
 
     print("\nDone. Restart Antigravity (or open a New Chat) to load the updated MCP tools and rules.")
+    print(CONFIG_WRITE_NOTE)
     return 0
 
 

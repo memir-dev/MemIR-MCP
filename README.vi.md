@@ -6,7 +6,7 @@ MCP server chạy cục bộ 0 dependency, kết hợp bản đồ mã nguồn t
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#cài-đặt)
-[![Version 1.4.1](https://img.shields.io/badge/version-1.4.1-2ea44f)](#các-tool-và-helper)
+[![Version 1.4.2](https://img.shields.io/badge/version-1.4.2-2ea44f)](#các-tool-và-helper)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#bảo-mật-và-giới-hạn)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -32,7 +32,7 @@ Chạy qua stdio trên Claude Code, Cursor, Codex, Google Antigravity, Gemini CL
 
 Các phiên code với AI thường chậm và tốn token ở ba chỗ: schema `tools/list` của nhiều MCP server ngốn hàng chục nghìn token ngay trước khi chat bắt đầu, agent chạy vòng lặp grep mù trên repo hàng trăm file, và các lệnh gọi lẻ xả log dài vào lịch sử hội thoại.
 
-`MemIR-MCP` tách riêng đọc và ghi. Agent đọc cấu trúc repo rẻ qua `cm_read` (có cache dedup theo SHA-1 trong phiên để tránh in lại 6 KB khi gọi lặp), rồi gom sửa nhiều file và chạy test vào một lượt `py_exec`. Tầng hook tùy chọn (`v1.4.1`) bảo vệ trực diện hóa đơn prompt-cache: thông báo desktop ngầm nhắc trước vách đá TTL 90 giây để kịp bấm Warm `/compact`, **Cầu dao Cache Lạnh (`$0.00`)** chặn các câu hỏi ngắn sau khi nghỉ quá TTL (`>= 180K`, vượt mượt bất kỳ lúc nào bằng dấu `!` đầu câu hoặc gửi lại trong 120s), **Cổng cách ly GUI/Browser (`>= 120K`)** cảnh báo trước khi chạy `cua-driver`/Playwright trên nền code nặng, và **`session_handoff.ir`** (`<= 4,200 B`, đã lọc secret, tốn `$0.00` token, giữ trọn `@pending_prompt` 1-shot, `@active_files`, 5 prompt gần nhất và kết luận phiên trước trong gói `SessionStart <= 5.5 KB`) giúp bạn mở **New Chat** rồi gõ `.` (`~$0.02`) thay vì mất `~$1.20` gõ `/compact` lạnh.
+`MemIR-MCP` tách riêng đọc và ghi. Agent đọc cấu trúc repo rẻ qua `cm_read` (có cache dedup theo SHA-1 trong phiên để tránh in lại 6 KB khi gọi lặp), rồi gom sửa nhiều file và chạy test vào một lượt `py_exec`. Tầng hook tùy chọn (`v1.4.2`) bảo vệ trực diện hóa đơn prompt-cache: **Cầu dao Cache Lạnh (`$0.00`)** nhắm vào các khoảng nghỉ dài với TTL theo model (Claude `1h`; Gemini dừng cứng ở `30p` và cảnh báo 0-token từ `5p`, vì cache ngầm của Gemini chỉ best-effort) và chặn các câu hỏi ngắn khi context `>= 180K` (vượt mượt bất kỳ lúc nào bằng dấu `!` đầu câu hoặc gửi lại trong 120s), thông báo desktop ngầm nhắc 90 giây trước TTL đó để kịp bấm Warm `/compact`, thẻ cảnh báo 0-token báo khi đổi model hoặc khi vừa ghi config Antigravity (lượt sau sẽ đọc lại toàn bộ prompt không cache), **Cổng cách ly GUI/Browser (`>= 120K`)** cảnh báo trước khi chạy `cua-driver`/Playwright trên nền code nặng, và **`session_handoff.ir`** (`<= 4,200 B`, đã lọc secret, tốn `$0.00` token, giữ trọn `@pending_prompt` 1-shot, `@active_files`, 5 prompt gần nhất và kết luận phiên trước trong gói `SessionStart <= 5.5 KB`) giúp bạn mở **New Chat** rồi gõ `.` (`~$0.02`) thay vì mất `~$1.20` gõ `/compact` lạnh.
 
 ---
 
@@ -324,7 +324,7 @@ Xem chi tiết đầy đủ tại [PRIVACY.md](PRIVACY.md) và [SECURITY.md](SEC
 | `CODEMODE_ALLOWED_HOSTS` / `_ORIGINS` | mặc định loopback \| CSV | Danh sách `Host` / `Origin` hợp lệ cho `--http` |
 | `CODEMODE_HTTP_RPM` | `120` (mặc định) | Giới hạn request/phút theo IP ở chế độ `--http` |
 | `CODEMODE_TOOL_LOADING` | `auto` (mặc định) \| `eager` \| `lazy` | Ghi đè chế độ nạp tool Antigravity khi cài đặt |
-| `CODEMODE_CACHE_TTL_SECONDS` | `300` (mặc định, 5p) \| `<sec>` | Thời gian TTL cache cho Cầu dao Cache Lạnh & chuông báo Toast |
+| `CODEMODE_CACHE_TTL_SECONDS` | theo model (mặc định: Claude `3600`, Gemini/không rõ `1800`) \| `<sec>` | TTL cache cố định cho Cầu dao Cache Lạnh & chuông báo Toast (ghi đè mặc định theo model và tắt cảnh báo mềm 5p của Gemini) |
 | `CODEMODE_COLD_BREAKER_TOKENS` | `180000` (mặc định) \| `0` (tắt) | Ngưỡng token kích hoạt Cầu dao Cache Lạnh `$0.00` |
 | `CODEMODE_GUI_GATE_TOKENS` | `120000` (mặc định) \| `0` (tắt) | Ngưỡng token kích hoạt cổng cách ly tool GUI/Browser |
 | `CODEMODE_TTL_TOAST` | `1` (mặc định) \| `0` (tắt) | Bật/tắt thông báo OS Toast trước vách đá TTL 90 giây |
@@ -372,7 +372,7 @@ python -u tests/test_memir_v2.py       # 11 nhóm test MemIR v2 (chữ ký nhi�
 python -u tests/test_http_mcp.py       # Test Streamable HTTP, Bearer auth, DNS-rebinding & HTTP sandbox
 python -u tests/test_context_guard.py     # 10 nhóm test Context & Cache Guard + .memir/checkpoint.ir
 python -u tests/test_multi_agent.py       # 9 nhóm test bộ cài 10 agent, Codex TOML, JSONC & bộ hook Claude Code
-python -u tests/test_cold_cache_guard.py  # 6 nhóm test Cầu dao Cache Lạnh, handoff lọc secret, cổng GUI & TTL watcher
+python -u tests/test_cold_cache_guard.py  # 9 nhóm test Cầu dao Cache Lạnh, TTL theo model, handoff lọc secret, cổng GUI & TTL watcher
 python -u tests/test_modes.py             # Test parse chế độ server và cờ dòng lệnh
 python -u tests/test_sandbox_posix.py     # Chỉ POSIX: test hồi quy symlink + '..' của --sandbox
 ```

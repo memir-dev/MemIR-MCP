@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Zero-dependency Claude Code lifecycle hook for MemIR-MCP v1.4.1 (Python 3.8+ stdlib).
+"""Zero-dependency Claude Code lifecycle hook for MemIR-MCP v1.4.2 (Python 3.8+ stdlib).
 
 Handles Claude Code stdin JSON payloads across lifecycle events:
   - `SessionStart` (`{"session_id", "cwd", "source", ...}`):
@@ -13,7 +13,8 @@ Handles Claude Code stdin JSON payloads across lifecycle events:
       * `source == "clear"`: emits nothing (exit 0) to respect the user's explicit context reset.
   - `UserPromptSubmit` (`{"session_id", "transcript_path", "cwd", "prompt", ...}`):
       * Enforces the $0.00 Cold-Cache Circuit Breaker when `effective_context >= 180K` and
-        idle time `>= TTL` (`300s` default): saves `session_handoff.ir` and returns
+        idle time `>= TTL` (model-aware: Claude `3600s` default; explicit `--cache-ttl` overrides):
+        saves `session_handoff.ir` and returns
         `{"decision": "block", "reason": "..."}`.
       * Zero-friction bypasses (`!` prefix on `prompt` or 2nd submit within 120s) pass silently
         with empty stdout (`""`) so prefix cache is never polluted.
@@ -236,6 +237,7 @@ def handle_user_prompt_submit(payload, readonly=False, now_ts=None):
 
     ws_dir = _resolve_cwd(payload)
     prompt_text = str(payload.get("prompt") or payload.get("user_prompt") or "")
+    last_model = context_guard._last_model(steps)
 
     should_block, block_msg, _bypassed = context_guard.evaluate_cold_breaker(
         st,
@@ -244,6 +246,8 @@ def handle_user_prompt_submit(payload, readonly=False, now_ts=None):
         now=now,
         prompt_text=prompt_text,
         is_turn_start=True,
+        model=last_model,
+        default_family="claude",
     )
     if should_block:
         if ws_dir:
@@ -318,7 +322,9 @@ def handle_stop(payload, readonly=False, now_ts=None):
         st["readonly"] = bool(readonly)
         context_guard._save_state(state_path, st)
         if eff >= context_guard.WATCHER_MIN_CTX_TOKENS:
-            context_guard._ensure_ttl_watcher(state_path, st, now)
+            context_guard._ensure_ttl_watcher(
+                state_path, st, now, model=context_guard._last_model(steps), default_family="claude"
+            )
     return ""
 
 

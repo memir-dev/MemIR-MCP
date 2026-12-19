@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Regression suite for MemIR-MCP v1.4.1:
+"""Regression suite for MemIR-MCP v1.4.1/v1.4.2:
   1. 0-Token Local Session Handoff (`session_handoff.ir`) & 100% secret scrubbing
   2. Clean-Repo & `--readonly` zero-repo-write hygiene
   3. `New Chat` (`SessionStart`) auto-resume (<24h) vs expired (>24h) vs `/clear`
@@ -335,6 +335,7 @@ class TestColdCacheGuardV141(unittest.TestCase):
         self.assertNotIn("[prior-session handoff]", cc_expired)
 
     def test_04_cold_cache_circuit_breaker_and_bypasses(self):
+        os.environ["CODEMODE_CACHE_TTL_SECONDS"] = "300"  # v1.4.2: explicit TTL (defaults are model-aware)
         t0 = 1766000000.0
         # --- A) Antigravity PreInvocation ---
         tp_agy = os.path.join(self.tmp, "breaker_agy.jsonl")
@@ -709,6 +710,7 @@ class TestColdCacheGuardV141(unittest.TestCase):
         self.assertTrue(exited, "Watcher PID %d did not self-exit after /compact drop" % pid_cmp)
 
     def test_07_pending_prompt_auto_carry_one_shot_and_active_files_context(self):
+        os.environ["CODEMODE_CACHE_TTL_SECONDS"] = "300"  # v1.4.2: explicit TTL (defaults are model-aware)
         memir_dir = os.path.join(self.repo, ".memir")
         os.makedirs(memir_dir, exist_ok=True)
         with open(os.path.join(memir_dir, "memory.ir"), "w", encoding="utf-8") as fh:
@@ -801,6 +803,7 @@ class TestColdCacheGuardV141(unittest.TestCase):
             self.assertNotIn("@pending_prompt", fh.read())
 
     def test_08_audit_7_fixes_and_5_5kb_deep_context(self):
+        os.environ["CODEMODE_CACHE_TTL_SECONDS"] = "300"  # v1.4.2: explicit TTL (defaults are model-aware)
         # Prepare 10 files + rich checkpoint/memory to test deep 5.5 KB SessionStart & 4.2 KB handoff
         for idx in range(6, 12):
             with open(os.path.join(self.repo, "src", "service_%02d.py" % idx), "w", encoding="utf-8") as fh:
@@ -936,7 +939,8 @@ class TestColdCacheGuardV141(unittest.TestCase):
             self.assertIs(prefs1.get("ttlToast"), False)
             self.assertEqual(prefs1.get("cacheTtlSeconds"), 600)
 
-            # Re-run `--write` with default guard_opts -> MUST re-enable coldBreaker=True, ttlToast=True, TTL=300!
+            # Re-run `--write` with default guard_opts -> MUST re-enable coldBreaker=True, ttlToast=True and
+            # drop the explicit TTL so v1.4.2 model-aware defaults apply (no stale 300s pin).
             install_antigravity.save_tool_loading(
                 "auto",
                 "split",
@@ -946,7 +950,7 @@ class TestColdCacheGuardV141(unittest.TestCase):
                 prefs2 = json.loads(fh.read())
             self.assertIs(prefs2.get("coldBreaker"), True)
             self.assertIs(prefs2.get("ttlToast"), True)
-            self.assertEqual(prefs2.get("cacheTtlSeconds"), 300)
+            self.assertNotIn("cacheTtlSeconds", prefs2)
 
         # --- Audit #5: Newer `--readonly` fallback handoff beats stale `.memir/session_handoff.ir` ---
         stale_repo = os.path.join(self.tmp, "stale_vs_ro_repo")
@@ -973,7 +977,7 @@ class TestColdCacheGuardV141(unittest.TestCase):
         for rfn in ("README.md", "README.vi.md"):
             with open(os.path.join(BASE, rfn), "r", encoding="utf-8") as fh:
                 rtxt = fh.read()
-            self.assertIn("version-1.4.1-2ea44f", rtxt)
+            self.assertIn("version-1.4.2-2ea44f", rtxt)
             self.assertIn("CODEMODE_NO_CLIPBOARD", rtxt)
             self.assertIn("5.5 KB", rtxt)
         with open(os.path.join(BASE, "PRIVACY.md"), "r", encoding="utf-8") as fh:
@@ -984,6 +988,197 @@ class TestColdCacheGuardV141(unittest.TestCase):
             ctxt = fh.read()
         self.assertIn("@pending_prompt", ctxt)
         self.assertIn("@active_files", ctxt)
+
+    def test_09_model_aware_ttl_and_warnings(self):
+        t0 = 1766000000.0
+
+        def _model_step(idx, ts, model, cache_read=235000, tool_calls=None):
+            rec = _make_step(idx, ts, 5000, cache_read, text="Step %d done." % idx, tool_calls=tool_calls)
+            rec["model"] = model
+            return rec
+
+        def _pre(tp, now_ts, prompt="follow-up", inv=0, extra=None):
+            payload = {
+                "hookEventName": "PreInvocation",
+                "invocationNum": inv,
+                "lastUserInput": prompt,
+                "transcriptPath": tp,
+                "workspacePaths": [self.repo],
+            }
+            payload.update(extra or {})
+            return context_guard.handle_pre_invocation(payload, now_ts=now_ts)
+
+        def _md(res):
+            self.assertNotEqual(res.get("terminationBehavior"), "terminate")
+            if not res:
+                return ""
+            sm = res["injectSteps"][0]["systemMessage"]
+            self.assertEqual(sm["systemMessage"], "")
+            return sm["metadata"]["user_markdown"]
+
+        # Precedence + model-family defaults (plugin dir isolated in setUp -> no real prefs leak)
+        self.assertEqual(context_guard._get_cache_ttl_sec("claude-opus-5-5-medium"), 3600.0)
+        self.assertEqual(context_guard._get_cache_ttl_sec("gemini-4-neon-medium"), 1800.0)
+        self.assertEqual(context_guard._get_cache_ttl_sec(""), 1800.0)
+        self.assertEqual(context_guard._get_cache_ttl_sec("", default_family="claude"), 3600.0)
+        self.assertIsNone(context_guard._explicit_cache_ttl_sec())
+
+        # 1) Claude, 10m idle at 240K -> no block, no soft warning
+        tp_cl = os.path.join(self.tmp, "m_claude.jsonl")
+        _write_jsonl(tp_cl, [{"type": "USER_INPUT", "content": "go"}, _model_step(4, t0, "claude-opus-5-5-medium")])
+        md_cl = _md(_pre(tp_cl, t0 + 600))
+        self.assertNotIn("Idle Cache Risk", md_cl)
+        # Claude 61m idle -> hard block (single tier at 3600s)
+        r_cl_blk = _pre(tp_cl, t0 + 3660, prompt="after lunch")
+        self.assertEqual(r_cl_blk.get("terminationBehavior"), "terminate")
+        self.assertIn("3600s", r_cl_blk["injectSteps"][0]["errorMessage"]["userMessage"])
+
+        # 2) Gemini, 10m idle -> 0-token warning only (no terminate, systemMessage ""), once per idle gap
+        tp_gm = os.path.join(self.tmp, "m_gemini.jsonl")
+        _write_jsonl(tp_gm, [{"type": "USER_INPUT", "content": "go"}, _model_step(6, t0, "gemini-4-neon-medium")])
+        md_gm = _md(_pre(tp_gm, t0 + 600))
+        self.assertIn("Idle Cache Risk", md_gm)
+        self.assertIn("30m", md_gm)
+        self.assertNotIn("Cache TTL Cliff", md_gm)
+        self.assertNotIn("Idle Cache Risk", _md(_pre(tp_gm, t0 + 660)))
+        st_files = os.listdir(self.state_dir)
+        self.assertTrue(st_files)
+        # Mid-turn invocation never soft-warns or blocks
+        self.assertNotIn("Idle Cache Risk", _md(_pre(tp_gm, t0 + 900, inv=1)))
+
+        # 3) Gemini, 35m idle -> hard block + handoff with @pending_prompt
+        tp_gm2 = os.path.join(self.tmp, "m_gemini2.jsonl")
+        _write_jsonl(tp_gm2, [{"type": "USER_INPUT", "content": "go"}, _model_step(7, t0, "gemini-4-neon-high")])
+        with mock.patch.object(context_guard, "_copy_to_clipboard_best_effort"):
+            r_gm_blk = _pre(tp_gm2, t0 + 2100, prompt="resume the refactor please")
+        self.assertEqual(r_gm_blk.get("terminationBehavior"), "terminate")
+        loaded = context_guard.load_recent_handoff(self.repo, now_ts=t0 + 2101)
+        self.assertIn("resume the refactor please", loaded)
+
+        # 4) Explicit `--cache-ttl 300` override still blocks Gemini AND Claude at 5m (and disables soft tier)
+        saved_overrides = dict(context_guard._CLI_OVERRIDES)
+        try:
+            context_guard._apply_cli_overrides(["--cache-ttl", "300"])
+            self.assertEqual(context_guard._get_cache_ttl_sec("claude-opus-5-5"), 300.0)
+            for name, model in (("o_gm", "gemini-4-neon-medium"), ("o_cl", "claude-sonnet-5-5")):
+                tp_o = os.path.join(self.tmp, name + ".jsonl")
+                _write_jsonl(tp_o, [_model_step(3, t0, model)])
+                with mock.patch.object(context_guard, "_copy_to_clipboard_best_effort"):
+                    r_o = _pre(tp_o, t0 + 320, prompt="x")
+                self.assertEqual(r_o.get("terminationBehavior"), "terminate", model)
+        finally:
+            context_guard._CLI_OVERRIDES.update(saved_overrides)
+        # Env override has the same effect; prefs cacheTtlSeconds too
+        os.environ["CODEMODE_CACHE_TTL_SECONDS"] = "420"
+        self.assertEqual(context_guard._get_cache_ttl_sec("claude-opus"), 420.0)
+        os.environ.pop("CODEMODE_CACHE_TTL_SECONDS")
+        pdir = context_guard._plugin_dir()
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, ".codemode_prefs.json"), "w", encoding="utf-8") as fh:
+            json.dump({"cacheTtlSeconds": 900}, fh)
+        self.assertEqual(context_guard._get_cache_ttl_sec("gemini-4"), 900.0)
+        os.remove(os.path.join(pdir, ".codemode_prefs.json"))
+
+        # 5) Model switch at 150K -> warning card, never block (step-based and payload-based)
+        tp_sw = os.path.join(self.tmp, "m_switch.jsonl")
+        _write_jsonl(
+            tp_sw,
+            [
+                {"type": "USER_INPUT", "content": "go"},
+                _model_step(10, t0, "gemini-4-neon-medium", cache_read=140000),
+                _model_step(11, t0 + 5, "claude-opus-5-5-medium", cache_read=145000),
+            ],
+        )
+        md_sw = _md(_pre(tp_sw, t0 + 10, inv=1))
+        self.assertIn("Model Switch", md_sw)
+        self.assertNotIn("Model Switch", _md(_pre(tp_sw, t0 + 12, inv=2)))  # debounced per step
+        tp_sw2 = os.path.join(self.tmp, "m_switch2.jsonl")
+        _write_jsonl(tp_sw2, [{"type": "USER_INPUT", "content": "go"}, _model_step(20, t0, "claude-opus-5-5-medium", cache_read=145000)])
+        # Same model via display name -> no warning; different model -> warning
+        self.assertNotIn("Model Switch", _md(_pre(tp_sw2, t0 + 30, extra={"model": "Claude Opus 5.5 (Medium)"})))
+        self.assertIn("Model Switch", _md(_pre(tp_sw2, t0 + 40, extra={"model": "gemini-4-neon-high"})))
+        # Below 120K -> no switch warning
+        tp_sw3 = os.path.join(self.tmp, "m_switch3.jsonl")
+        _write_jsonl(
+            tp_sw3,
+            [_model_step(1, t0, "gemini-4-neon-medium", cache_read=60000), _model_step(2, t0 + 5, "claude-opus", cache_read=61000)],
+        )
+        self.assertNotIn("Model Switch", _md(_pre(tp_sw3, t0 + 10)))
+
+        # 6) Previous turn wrote Antigravity config -> warning at next turn-start PreInvocation (>=120K)
+        tp_cfg = os.path.join(self.tmp, "m_cfg.jsonl")
+        cfg_tc = [{"name": "run_command", "args": {"CommandLine": "python install_antigravity.py --write --auto"}}]
+        _write_jsonl(
+            tp_cfg,
+            [
+                {"type": "USER_INPUT", "content": "reinstall"},
+                _model_step(30, t0, "gemini-4-neon-medium", cache_read=150000, tool_calls=cfg_tc),
+                _model_step(31, t0 + 5, "gemini-4-neon-medium", cache_read=151000),
+            ],
+        )
+        md_cfg = _md(_pre(tp_cfg, t0 + 30))
+        self.assertIn("Config Changed", md_cfg)
+        self.assertNotIn("Config Changed", _md(_pre(tp_cfg, t0 + 40)))  # once per step
+        # A config write in an OLDER turn does not warn
+        tp_cfg_old = os.path.join(self.tmp, "m_cfg_old.jsonl")
+        _write_jsonl(
+            tp_cfg_old,
+            [
+                {"type": "USER_INPUT", "content": "reinstall"},
+                _model_step(30, t0, "gemini-4-neon-medium", cache_read=150000, tool_calls=cfg_tc),
+                {"type": "USER_INPUT", "content": "next task"},
+                _model_step(31, t0 + 5, "gemini-4-neon-medium", cache_read=151000),
+            ],
+        )
+        self.assertNotIn("Config Changed", _md(_pre(tp_cfg_old, t0 + 30)))
+        # Regex coverage: writes into config/plugin/mcp_config warn; reads & unrelated writes do not
+        is_w = context_guard._is_config_write_call
+        self.assertTrue(is_w({"name": "edit_file", "args": {"Path": "C:\\Users\\u\\.gemini\\config\\plugins\\code-mode\\rules\\AGENTS.md"}}))
+        self.assertTrue(is_w({"name": "write_file", "args": {"Path": "/home/u/.gemini/antigravity/mcp_config.json"}}))
+        self.assertTrue(is_w({"name": "run_command", "args": {"CommandLine": "Copy-Item a.py -Destination $env:USERPROFILE\\.gemini\\config\\plugins\\code-mode\\"}}))
+        self.assertTrue(is_w({"name": "run_command", "args": {"CommandLine": "py -3 install_agents.py --agent claude-code --uninstall"}}))
+        self.assertFalse(is_w({"name": "read_file", "args": {"Path": "C:\\Users\\u\\.gemini\\config\\mcp_config.json"}}))
+        self.assertFalse(is_w({"name": "run_command", "args": {"CommandLine": "Get-Content $env:USERPROFILE\\.gemini\\config\\mcp_config.json"}}))
+        self.assertFalse(is_w({"name": "run_command", "args": {"CommandLine": "Select-String -Path install_agents.py -Pattern '--write'"}}))
+        self.assertFalse(is_w({"name": "edit_file", "args": {"Path": "C:\\dev\\repo\\src\\main.py"}}))
+
+        # 7) Claude Code hook: Claude transcript (message.model) 10m idle -> allowed; 61m -> block
+        tp_cc = os.path.join(self.tmp, "m_cc.jsonl")
+        _write_jsonl(
+            tp_cc,
+            [
+                {
+                    "type": "assistant",
+                    "timestamp": _iso(t0),
+                    "message": {
+                        "role": "assistant",
+                        "model": "claude-sonnet-5-5",
+                        "usage": {"input_tokens": 4000, "cache_read_input_tokens": 236000, "output_tokens": 300},
+                        "content": [{"type": "text", "text": "ok"}],
+                    },
+                }
+            ],
+        )
+        self.assertEqual(
+            claude_code_hook.handle_user_prompt_submit({"transcript_path": tp_cc, "cwd": self.repo, "prompt": "q"}, now_ts=t0 + 600),
+            "",
+        )
+        with mock.patch.object(context_guard, "_copy_to_clipboard_best_effort"):
+            cc_blk = json.loads(
+                claude_code_hook.handle_user_prompt_submit({"transcript_path": tp_cc, "cwd": self.repo, "prompt": "q2"}, now_ts=t0 + 3700)
+            )
+        self.assertEqual(cc_blk.get("decision"), "block")
+
+        # 8) Watcher delay follows the model-aware hard TTL
+        self.assertEqual(context_guard._compute_watcher_delay(context_guard._get_cache_ttl_sec("gemini-4")), 1800.0 - 90.0)
+        self.assertEqual(context_guard._compute_watcher_delay(context_guard._get_cache_ttl_sec("claude-opus")), 3600.0 - 90.0)
+        fake_sp = os.path.join(self.state_dir, "watch_model.json")
+        fake_st = {"last_effective_context": 210000, "last_activity_ts": t0}
+        with mock.patch.object(context_guard, "_is_ttl_toast_enabled", return_value=True), mock.patch("subprocess.Popen") as m_popen:
+            m_popen.return_value = mock.MagicMock(pid=99992)
+            self.assertTrue(context_guard._ensure_ttl_watcher(fake_sp, fake_st, t0, model="claude-opus-5-5"))
+            self.assertEqual(float(fake_st["cache_ttl_sec"]), 3600.0)
+            self.assertNotIn("--cache-ttl", m_popen.call_args[0][0])
 
 
 if __name__ == "__main__":

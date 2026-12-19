@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Unified zero-dependency multi-agent installer & doctor for MemIR-MCP v1.4.1 (Python 3.8+ stdlib).
+"""Unified zero-dependency multi-agent installer & doctor for MemIR-MCP v1.4.2 (Python 3.8+ stdlib).
 
 Supports 10 AI coding agents with dry-run default, atomic backups, clean uninstall, and host-tailored rules:
   - antigravity    : Delegates to install_antigravity.py (full plugin + SessionStart + ContextGuard + Stop hooks)
@@ -43,7 +43,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 SERVER_PY = os.path.join(BASE, "server.py")
 CLAUDE_HOOK_PY = os.path.join(BASE, "claude_code_hook.py")
 ANTIGRAVITY_INSTALLER = os.path.join(BASE, "install_antigravity.py")
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 
 ALL_AGENTS = (
     "antigravity",
@@ -1459,7 +1459,7 @@ def _parse_args(argv=None):
 
     p.add_argument("--no-hooks", action="store_true", help="Skip installing native hooks (Claude Code SessionStart/UserPromptSubmit/Stop)")
     p.add_argument("--shared-hooks", action="store_true", help="For Claude Code --scope project, write hooks to .claude/settings.json instead of settings.local.json")
-    p.add_argument("--cache-ttl", dest="cache_ttl", type=int, default=None, help="Prompt-cache idle TTL in seconds for Cold-Cache Circuit Breaker (default: 300)")
+    p.add_argument("--cache-ttl", dest="cache_ttl", type=int, default=None, help="Prompt-cache idle TTL in seconds for Cold-Cache Circuit Breaker (default: model-aware, Claude 3600 / Gemini 1800)")
     p.add_argument("--no-cold-breaker", action="store_true", help="Disable Cold-Cache Circuit Breaker hook enforcement")
     p.add_argument("--no-toast", action="store_true", help="Disable detached OS desktop toast before cache-TTL cliff")
     p.add_argument("--write", action="store_true", help="Apply install changes to disk (default for install is dry-run)")
@@ -1576,6 +1576,8 @@ def main(argv=None):
         print("\n[Dry-run complete — 0 files modified. Re-run with --write to apply.]")
     elif args.uninstall and args.dry_run:
         print("\n[Dry-run complete — 0 files modified. Re-run without --dry-run to apply.]")
+    elif apply_install and not args.uninstall and not args.doctor:
+        print("\nNote: Next turn in open chats will re-read the full prompt uncached; open a New Chat if context is large.")
     return 0 if overall_ok else 1
 
 

@@ -5,6 +5,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
 
+## [1.4.2] - 2026-12-19
+
+Optional hook layer only (`context_guard.py`, `claude_code_hook.py`, installers, docs). Core MCP (`server.py`, `worker.py`, `cm_helpers.py`, `memir/`) is unchanged apart from version strings and still never reads transcripts; `tools/list` stays `2,866 B` (split) / `1,238 B` (readonly) and the 27 helpers are unchanged.
+
+### Why
+A live 1,385-step transcript showed turn-start full cache misses on Gemini rising with idle time (10% under 5m, 18% at 5–10m, 38% at 10–30m, 100% past 30m), while Claude stayed at 0% up to 1h (dashboard cache TTL ≈ 59:00). Mid-turn tool loops missed only 0.5%, so misses come from prefix changes at invocation start. The v1.4.1 breaker (`>= 180K` & `>= 300s` idle) therefore blocked most Gemini 5–30m resumes and nearly every Claude resume for nothing. Two other prefix-change triggers stood out: switching models between steps (11/12 transitions missed) and a previous turn that wrote Antigravity config/plugin/MCP files (22.9% vs 5.2% turn-start miss rate).
+
+### Changed
+- **Model-aware cache TTL:** `_get_cache_ttl_sec(model)` reads the `model` of the last `PLANNER_RESPONSE` (Antigravity) or `message.model` (Claude Code). Defaults: `claude*` → `3600s`; `gemini*` / unknown → `1800s` hard-block TTL. Precedence is unchanged: `--cache-ttl` > `CODEMODE_CACHE_TTL_SECONDS` > prefs `cacheTtlSeconds` > model-aware default. The Claude Code hook defaults to `3600s`.
+- **Two-tier breaker for Gemini:** idle in `[300s, 1800s)` at `>= 180K` → one 0-token warning card per idle gap (`metadata.user_markdown`, `systemMessage: ""`, never terminates); idle `>= 1800s` → the existing `$0.00` block + `session_handoff.ir` + `@pending_prompt`. Claude keeps a single tier at `3600s`. An explicit TTL disables the soft tier.
+- **TTL Cliff alert and Warm-Compact toast** now follow the model-aware hard TTL (cliff at 90% of TTL, toast ~90s before it) instead of a fixed 270s / 5 minutes.
+- **Installers no longer pin `cacheTtlSeconds = 300`:** `install_antigravity.py --write` stores `cacheTtlSeconds` only when `--cache-ttl` is passed, so re-running `--write` drops a stale v1.4.1 `300` and model-aware defaults apply. `--doctor` reports `TTL=model-aware` or the explicit value.
+
+### Added
+- **Model-switch warning:** at `>= 120K`, if the last two model steps differ or the PreInvocation payload model differs from the last step model (display names normalized, e.g. `Claude Opus 5.5 (Medium)` == `claude-opus-5-5-medium`), a 0-token warning card suggests a New Chat. Never blocks.
+- **Post-config-write warning:** at the next turn-start PreInvocation (`>= 120K`), if the previous turn ran `install_antigravity.py` / `install_agents.py` with `--write|--uninstall` or wrote/edited/copied into `.gemini/config`, `mcp_config.json`, or `plugins/code-mode`, a 0-token warning card explains the next turn re-reads the prompt uncached. `install_antigravity.py --write` and `install_agents.py --write` also print that note to stdout.
+- `tests/test_cold_cache_guard.py::test_09_model_aware_ttl_and_warnings` (Claude 10m allow / 61m block, Gemini 10m warn-only / 35m block, explicit `--cache-ttl 300` override, env & prefs precedence, model switch, previous-turn config write, regex negatives, Claude Code hook, watcher delay).
+
+### Notes
+- Gemini implicit prompt caching is best-effort; the soft warning says so instead of promising a hit or a miss.
+- Existing tests that relied on the old 300s default now set `CODEMODE_CACHE_TTL_SECONDS=300` explicitly.
+
 ## [1.4.1] - 2026-12-18
 
 ### Added

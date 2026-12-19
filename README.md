@@ -6,7 +6,7 @@ Local zero-dependency MCP server combining a read-only ASCII RepoMap (`cm_read`)
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#install)
-[![Version 1.4.1](https://img.shields.io/badge/version-1.4.1-2ea44f)](#tools-and-helpers)
+[![Version 1.4.2](https://img.shields.io/badge/version-1.4.2-2ea44f)](#tools-and-helpers)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#security-and-limits)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -32,7 +32,7 @@ Works over stdio with Claude Code, Cursor, Codex, Google Antigravity, Gemini CLI
 
 Agent sessions usually slow down on three mechanical problems: heavy MCP `tools/list` schemas eating thousands of context tokens before the first prompt, blind grep loops across noisy repositories, and serial tool calls that dump huge logs into chat history.
 
-`MemIR-MCP` splits exploration from execution. The agent reads structure cheaply through `cm_read` (with session-level SHA-1 dedup so repeated reads return a ~150 B stub instead of re-printing 6 KB) and batches multi-file patches plus tests in a single `py_exec` call. Optional lifecycle hooks (`v1.4.1`) also protect your prompt-cache budget: a detached desktop toast warns 90s before the 5-minute TTL cliff so you can Warm `/compact`, a `$0.00` **Cold-Cache Circuit Breaker** pauses accidental 1-line prompts after idle TTL expiry (`>= 180K` context, bypassable anytime with `!` or re-submitting within 120s), a `>= 120K` **GUI/Browser Isolation Gate** warns before running multi-step `cua-driver`/Playwright bursts on heavy code history, and a secret-scrubbed **`session_handoff.ir`** (`<= 4,200 B`, `$0.00` LLM tokens, carrying 1-shot `@pending_prompt`, `@active_files`, 5 recent prompts, and recent outcomes inside a `<= 5.5 KB` `SessionStart` snapshot) lets you open a **New Chat** and type `.` (`~$0.02`) instead of paying `~$1.20` for a cold `/compact`.
+`MemIR-MCP` splits exploration from execution. The agent reads structure cheaply through `cm_read` (with session-level SHA-1 dedup so repeated reads return a ~150 B stub instead of re-printing 6 KB) and batches multi-file patches plus tests in a single `py_exec` call. Optional lifecycle hooks (`v1.4.2`) also protect your prompt-cache budget: a `$0.00` **Cold-Cache Circuit Breaker** targets long idle gaps with a model-aware TTL (Claude `1h`; Gemini `30m` hard pause plus a 0-token warning from `5m`, since Gemini implicit caching is best-effort) and pauses accidental 1-line prompts on `>= 180K` context (bypassable anytime with `!` or re-submitting within 120s), a detached desktop toast warns 90s before that TTL so you can Warm `/compact`, 0-token warning cards flag model switches and Antigravity config writes that force an uncached turn, a `>= 120K` **GUI/Browser Isolation Gate** warns before running multi-step `cua-driver`/Playwright bursts on heavy code history, and a secret-scrubbed **`session_handoff.ir`** (`<= 4,200 B`, `$0.00` LLM tokens, carrying 1-shot `@pending_prompt`, `@active_files`, 5 recent prompts, and recent outcomes inside a `<= 5.5 KB` `SessionStart` snapshot) lets you open a **New Chat** and type `.` (`~$0.02`) instead of paying `~$1.20` for a cold `/compact`.
 
 ---
 
@@ -324,7 +324,7 @@ Full details are in [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md).
 | `CODEMODE_ALLOWED_HOSTS` / `_ORIGINS` | loopback default \| CSV | Allowed `Host` / `Origin` values in `--http` mode |
 | `CODEMODE_HTTP_RPM` | `120` (default) | Per-IP rate limit (requests/min) in `--http` mode |
 | `CODEMODE_TOOL_LOADING` | `auto` (default) \| `eager` \| `lazy` | Override Antigravity tool loading mode during install |
-| `CODEMODE_CACHE_TTL_SECONDS` | `300` (default, 5m) \| `<sec>` | Idle prompt-cache TTL for Cold-Cache Circuit Breaker & Warm-Compact Toast |
+| `CODEMODE_CACHE_TTL_SECONDS` | model-aware (default: Claude `3600`, Gemini/unknown `1800`) \| `<sec>` | Explicit idle prompt-cache TTL for Cold-Cache Circuit Breaker & Warm-Compact Toast (overrides model-aware default and disables the Gemini 5m soft warning) |
 | `CODEMODE_COLD_BREAKER_TOKENS` | `180000` (default) \| `0` (off) | Context threshold for `$0.00` Cold-Cache Circuit Breaker |
 | `CODEMODE_GUI_GATE_TOKENS` | `120000` (default) \| `0` (off) | Context threshold for `PreToolUse` GUI/browser isolation gate |
 | `CODEMODE_TTL_TOAST` | `1` (default) \| `0` (off) | Enable/disable detached OS desktop toast ~90s before TTL expiry |
@@ -372,7 +372,7 @@ python -u tests/test_memir_v2.py       # 11-group MemIR v2 (5-lang multi-line si
 python -u tests/test_http_mcp.py       # Streamable HTTP, Bearer auth, DNS-rebinding & HTTP sandbox suite
 python -u tests/test_context_guard.py     # 10-group Context & Cache Guard + .memir/checkpoint.ir suite
 python -u tests/test_multi_agent.py       # 9-group 10-host installer, Codex TOML, JSONC & Claude Code hooks
-python -u tests/test_cold_cache_guard.py  # 6-group Cold-Cache Breaker, secret-scrubbed handoff, GUI gate & TTL watcher
+python -u tests/test_cold_cache_guard.py  # 9-group Cold-Cache Breaker, model-aware TTL, secret-scrubbed handoff, GUI gate & TTL watcher
 python -u tests/test_modes.py             # Server mode & flag parsing
 python -u tests/test_sandbox_posix.py     # POSIX-only: --sandbox symlink + '..' traversal test
 ```

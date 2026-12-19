@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Comprehensive test suite for MemIR-MCP v1.4.1 over MCP stdio JSON-RPC."""
+"""Comprehensive test suite for MemIR-MCP v1.4.2 over MCP stdio JSON-RPC."""
 import json
 import os
 import shutil as _shutil
@@ -52,7 +52,7 @@ class TestCodeModeMCP(unittest.TestCase):
         try:
             init = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test"}})
             print("initialize:", init["result"]["serverInfo"], "| protocol:", init["result"]["protocolVersion"])
-            assert init["result"]["serverInfo"]["version"] == "1.4.1", init
+            assert init["result"]["serverInfo"]["version"] == "1.4.2", init
         except BaseException:
             cls._shutdown_proc(check=False)
             raise
@@ -160,7 +160,7 @@ class TestCodeModeMCP(unittest.TestCase):
                         "tr = tree('.', max_depth=2)\n"
                         "st = state()\n"
                         "assert 'server.py' in py_files and 'worker.py' in py_files, py_files\n"
-                        "assert any('1.4.1' in h[2] for h in hits), hits\n"
+                        "assert any('1.4.2' in h[2] for h in hits), hits\n"
                         "assert isinstance(pj, dict) and 'name' in pj, pj\n"
                         "assert 'plugin/' in tr, tr\n"
                         "assert 'Session RAM:' in st and 'py_files' in st, st\n"
@@ -1925,7 +1925,7 @@ def main():
     prog = unittest.main(verbosity=2, exit=False)
     ok = prog.result.wasSuccessful()
     if ok:
-        print("ALL V1.4.1 CHECKS PASSED")
+        print("ALL V1.4.2 CHECKS PASSED")
     return 0 if ok else 1
 
 
