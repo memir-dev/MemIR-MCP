@@ -33,10 +33,25 @@ Pinned in [`corpus/manifest.json`](../../benchmarks/memir_bench/corpus/manifest.
 v2.34.2 (37 `.py`), `pallets/flask` 3.1.3 (83 `.py`), `django/django` 5.2.20 (2,826 `.py`) — the latest
 stable tags on 2026-12-19 (Django: latest 5.2 LTS). `fetch` verifies each clone's commit SHA.
 
-## Query set
+## Query sets (original + anti-overfitting held-out)
 
-`python -m benchmarks.memir_bench gen-queries` (seed `20261219`, committed output in `queries/`).
-Per repo, 40 queries:
+- **Original set (`queries/`, `ground_truth/`):** `python -m benchmarks.memir_bench gen-queries` (seed `20261219`, 120 queries / 60 accuracy symbols).
+- **Held-out-1 (`queries_heldout/`, `ground_truth_heldout/`):** `python -m benchmarks.memir_bench gen-queries --heldout` (seed `20261226`, 118 queries / 60 accuracy symbols), generated and committed with SHA-256 digests (`56832c8`) **before** any `v1.4.4` core fixes were authored or merged. Core authors never opened held-out files; category-level aggregate pass rates from Held-out-1 (never individual queries) informed a single Round 2 decision round.
+- **Held-out-2 (`queries_heldout2/`, `ground_truth_heldout2/`):** `python -m benchmarks.memir_bench gen-queries --heldout2` (seed `20261227`, 120 queries / 60 accuracy symbols), generated **after** the final code freeze (`cb50e09`) so no author or decision round saw it before evaluation. `v1.4.4` reports all three sets side by side to measure generalization honestly.
+
+### Methodology change (v1.4.4, D6 — `diff` grouped-stat expansion)
+
+`git_diff_summary(stat_only=True)` emits directory-grouped lines (`  dir/ (n): file1(+a/-d), file2(bin)`) when >25 files change. In `v1.4.3`, `check_diff` looked only for contiguous `dir/file` substrings and marked complete grouped outputs as failures. Starting in `v1.4.4`, `check_diff` expands `dir/ (n): file(+a/-d|bin)` lines into `dir/file` tokens identically for **both** arms. On `2026-12-19-run-a` (`v1.4.3`), `requests-diff-02` and `django-diff-02` now pass while `flask-diff-02` still fails on 2 git rename records (`{LICENSE.rst => LICENSE.txt}`), moving the `v1.4.3` baseline from `95/120` (original checker) to `97/120` (updated checker). Both numbers are reported alongside `v1.4.4` so the methodology change never inflates the before/after delta.
+
+### TypeScript Tier 1 extension (`ts_bench.py`)
+
+Evaluates `outline`, `slice`, `search_files`, `search_regex`, and `search_glob` on one pinned public TypeScript repository (`honojs/hono` `v5.0.6`, commit `e0073a745421`, 24 deterministic queries in `queries_ts/hono.jsonl`). Ground truth uses the official TypeScript Compiler API via Node (`ts_symbols.mjs`), completely independent of MemIR. `callers:` / `impact:` for TypeScript are explicitly out of scope.
+
+### Private-repository read-only aggregates (`private_bench.py`)
+
+Measures `map`, `outline`, `slices`, and generic-keyword `search` latency and byte/token compression across local repositories passed at runtime via `--repo` (never hardcoded). Runs in strict `CODEMODE_MODE=readonly` with pre/post `.memir/` snapshots verifying 0 repo writes, and emits **only** anonymous aggregate IDs (`private-repo-01`, ...), counts, extension mixes, latency ms, and byte/token ratios — never repository names, file paths, symbol names, or code snippets.
+
+Per Python repo (~40 queries):
 
 | Type | n | Selection | Checker (pass iff…) |
 |---|---:|---|---|

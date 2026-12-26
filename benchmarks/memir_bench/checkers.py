@@ -73,8 +73,31 @@ def check_map(gold: Dict, text: str) -> Tuple[bool, str]:
     return ok, f"modules missing {len(miss_mod)}/{len(gold['modules'])}; public names {have}/{len(names)} ({ratio:.0%})"
 
 
+_GROUPED_DIFF_RX = re.compile(r"^\s+((?:\./|\S+/))\s*\(\d+\):\s*(.+)$")
+_GROUPED_ITEM_RX = re.compile(r"^(.+?)\((?:\+\d+/-\d+|bin)\)$")
+
+
+def _expand_grouped_diff_paths(text: str) -> str:
+    """Append reconstructed `dir/file` paths for directory-grouped stat lines (applied to both arms).
+
+    Disclosed methodology update (v1.4.4, D6): recognizes `  dir/ (n): file1(+a/-d), file2(bin)`
+    lines as encoding `dir/file1`, `dir/file2` (and `file` when dir is `./`).
+    """
+    extra: List[str] = []
+    for line in text.splitlines():
+        m = _GROUPED_DIFF_RX.match(line)
+        if not m:
+            continue
+        prefix = "" if m.group(1) == "./" else m.group(1)
+        for item in m.group(2).split(", "):
+            im = _GROUPED_ITEM_RX.match(item.strip())
+            if im:
+                extra.append(prefix + im.group(1).strip())
+    return text if not extra else (text + "\n" + "\n".join(extra))
+
+
 def check_diff(gold: Dict, text: str) -> Tuple[bool, str]:
-    ok, detail = check_files(gold["files"], text)
+    ok, detail = check_files(gold["files"], _expand_grouped_diff_paths(text))
     if "added" in gold:
         norm = "\n".join(l.strip() for l in text.splitlines())
         miss = [a for a in gold["added"] if a not in norm]

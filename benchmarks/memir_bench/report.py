@@ -94,7 +94,7 @@ def _acc_rows(acc: List[Dict], adjud: Dict) -> List[str]:
     return lines
 
 
-def _charts(run_dir: Path, summ: List[Dict], lat: List[Dict]) -> List[str]:
+def _charts(run_dir: Path, summ: List[Dict], lat: List[Dict], sut_label: str = "MemIR-MCP") -> List[str]:
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -107,7 +107,7 @@ def _charts(run_dir: Path, summ: List[Dict], lat: List[Dict]) -> List[str]:
         fig, ax = plt.subplots(figsize=(9, 4.5), dpi=120)
         xs = range(len(rows))
         ax.bar([x - 0.2 for x in xs], [s["baseline_tok_o200k"] for s in rows], 0.4, label="Baseline (built-ins)", color="#9aa5b1")
-        ax.bar([x + 0.2 for x in xs], [s["memir_tok_o200k"] for s in rows], 0.4, label="MemIR-MCP v1.4.3", color="#2f6fde")
+        ax.bar([x + 0.2 for x in xs], [s["memir_tok_o200k"] for s in rows], 0.4, label=sut_label, color="#2f6fde")
         ax.set_xticks(list(xs))
         ax.set_xticklabels([f"{s['type']}\n(n={s['both_pass']})" for s in rows], fontsize=8)
         ax.set_yscale("log")
@@ -155,14 +155,16 @@ def render(run_dir: Path) -> Path:
     adj_path = paths.GROUND_TRUTH / "adjudicated_scores.json"
     adjud = json.loads(adj_path.read_text(encoding="utf-8")) if adj_path.exists() else {}
     summ = cost_summary(q)
-    charts = _charts(run_dir, summ, lat)
+    m = env.get("memir", {})
+    sut_ver = m.get("tag") or (f"v{m.get('plugin_version')}" if m.get("plugin_version") else "SUT")
+    charts = _charts(run_dir, summ, lat, sut_label=f"MemIR-MCP {sut_ver}")
     L: List[str] = []
     L.append(f"# MemIR-Bench Tier 1 report — run `{run_dir.name}`\n")
-    m = env.get("memir", {})
     mach = env.get("machine", {})
+    qset = env.get("run", {}).get("query_set", "original")
     L.append(f"- **System under test:** MemIR-MCP `{m.get('tag')}` (commit `{str(m.get('commit',''))[:12]}`), mode `{env.get('server_mode')}`; "
              f"`server.py` sha256 `{m.get('sha256', {}).get('server.py', '')[:16]}…` (all hashes in `environment.json`).")
-    L.append(f"- **Corpus:** " + ", ".join(f"{k} `{v[:12]}`" for k, v in env.get("corpus", {}).items()))
+    L.append(f"- **Query set:** `{qset}` · **Corpus:** " + ", ".join(f"{k} `{v[:12]}`" for k, v in env.get("corpus", {}).items()))
     L.append(f"- **Machine:** {mach.get('os')} · {mach.get('cpu_count')} logical CPUs · {mach.get('ram_gb')} GB RAM · Python {mach.get('python')} · "
              f"rg found by MemIR: {env.get('tools', {}).get('rg_found_by_memir')} {env.get('tools', {}).get('rg_version','')}")
     L.append(f"- **Tokens** are `tiktoken` proxies (`o200k_base`, `cl100k_base`), not Gemini's tokenizer. Bytes are counted on path-normalized text.")
@@ -253,7 +255,7 @@ def render(run_dir: Path) -> Path:
 
     # ---- schema
     if schema:
-        L.append("\n## 7. Resident `tools/list` cost (re-measured on v1.4.3)\n")
+        L.append(f"\n## 7. Resident `tools/list` cost (re-measured on {sut_ver})\n")
         L.append("| Mode | Tools | Bytes | o200k | cl100k |")
         L.append("|---|---|---:|---:|---:|")
         for r in schema:

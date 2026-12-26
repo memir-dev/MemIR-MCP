@@ -1,0 +1,3 @@
+{"bytes": 2866, "mode": "split", "spawn_ms": 85.38, "tok_cl100k": 729, "tok_o200k": 749, "tools": ["cm_read", "py_exec", "py_reset"]}
+{"bytes": 1238, "mode": "readonly", "spawn_ms": 78.73, "tok_cl100k": 339, "tok_o200k": 348, "tools": ["cm_read"]}
+{"bytes": 1629, "mode": "minimal", "spawn_ms": 83.41, "tok_cl100k": 393, "tok_o200k": 403, "tools": ["py_exec", "py_reset"]}

@@ -19,6 +19,7 @@ from .baseline import Tools
 
 SEED = 20261219
 HELDOUT_SEED = 20261226
+HELDOUT2_SEED = 20261227
 
 REPOS = {
     "requests": {"src": ["src/requests"], "map": ["src/requests", "tests", "tests/testserver"], "glob": "tests/test_*.py",

@@ -1,0 +1,72 @@
+{
+  "corpus": {
+    "django": "54df3f09f88092c5de84791051dbb421fce5443c",
+    "flask": "22d924701a6ae2e4cd01e9a15bbaf3946094af65",
+    "requests": "6e83187b8feb273ed4c6cdab5efd8d54901dfab3"
+  },
+  "machine": {
+    "cpu_count": 16,
+    "git": "git version 2.56.0.windows.2",
+    "machine": "AMD64",
+    "os": "Windows-11-10.0.26300-SP0",
+    "processor": "AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD",
+    "python": "3.12.10",
+    "ram_gb": 23.3
+  },
+  "memir": {
+    "commit": "cb50e09abb24a7290fcf96cf65176701bdca7bfd",
+    "dirty": true,
+    "host_checkout_matches_tag": true,
+    "plugin_version": "1.4.3",
+    "sha256": {
+      "cm_helpers.py": "1c926b4cb787074509ee42a290b8bf8eb3a3fcc5b8a994b8b3f5ba97d8e32c37",
+      "memir/__init__.py": "40f4e9f42b898597c1454411b81074417beba0e8674f9890420837add04cff4c",
+      "memir/__main__.py": "307299fda7b77d22c64cb51430ec75e5f59d78e9c948786afb3b2544fe45e4b7",
+      "memir/cache.py": "e9b7d687d5d6b306f0b2c3b83b0d91349beedb23fa4902d4ff9027084ee3b0e8",
+      "memir/callgraph.py": "e38570be481dafffbdda98b2d0750f7b64a738704846add03743d25bc13fcba3",
+      "memir/cli.py": "20593bef5f1c2b6de2cbf037c6d217bd7ebc0bef907ce1b2f630e2f4b9c5fa34",
+      "memir/extractor.py": "a6466a08585eee31fe48ae84fd5ee5db971eadbcc1eb87d20dc63d9ce7aa586d",
+      "memir/handoff.py": "74e71e8835538ca7fc4b87c1d91dd9f2da6f17fbaa48a2a4f743efd9b3d5d9cc",
+      "memir/memory.py": "e0b57269fdcef22e6336062506d916bdf7d7bebef50e95cb8d7961cadeb6e48e",
+      "memir/server.py": "b6c9d3f9e3859eb40a5869064268af767bf5dc269e04bc00e3cb237184690dc3",
+      "memir/syntax.py": "187f086d697fa9fa697c9e2699c60a1dda493ac8f57fe1c59ef18544e24fdab1",
+      "server.py": "683860b5d8c587b5500cb95b420abfe66993242d68f55f13a6a34987d6ec81a2",
+      "worker.py": "8ce5c3dea0f568c2ef8fc913428590dd28d99f665ceda9fae9145faaae7f9c46"
+    },
+    "tag": "v1.4.3"
+  },
+  "os_file_cache": "not controlled (disclosed)",
+  "run": {
+    "duration_s": 211.7,
+    "ground_truth_sha256": {
+      "django.jsonl": "1fcb7ad49497c61d3fdf866f796047231ad0e7337c786e90768a9febbaeb8e4a",
+      "flask.jsonl": "27fa8e5f325f5710abb3edb300c78a0318c80f7c24587c72fa715fc3997e670c",
+      "requests.jsonl": "e50b45cfc20baccabdbab3efafae25c4edd64947f46c8d9c189b69efb31d7684"
+    },
+    "queries_sha256": {
+      "django.jsonl": "04994794170bf173c422261129ab640c8c9964414d6d937d191b579fe1fab6a4",
+      "flask.jsonl": "5f0c86a220c6c3c6ddab430d673a2e5be7ff928dfa97b9c90412ee4288b24be6",
+      "requests.jsonl": "d078b216de9291bc8bd8df4511c706924a21829b875cd1d7ccfd7e87f4549a04"
+    },
+    "query_set": "original",
+    "quick": false,
+    "repos": [
+      "requests",
+      "flask",
+      "django"
+    ],
+    "run_id": "2026-12-26-v144-run-a",
+    "started_utc": "2026-12-26T08:09:49Z"
+  },
+  "server_env": {
+    "CODEMODE_COMPACT_EPOCH_FILE": "<CACHE>/state-rvxha449/main/.compact_epoch"
+  },
+  "server_mode": "split (plugin default)",
+  "tools": {
+    "jedi": "0.20.2",
+    "rg_found_by_memir": true,
+    "rg_on_path": false,
+    "rg_version": "ripgrep 13.0.0 (rev af6b6c543b)",
+    "tiktoken": "0.14.0"
+  }
+}

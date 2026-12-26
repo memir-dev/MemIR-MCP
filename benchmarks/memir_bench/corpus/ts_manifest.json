@@ -1,0 +1,15 @@
+{
+  "pinned_on": "2026-12-26",
+  "rule": "pinned public TypeScript repository for Tier 1 outline/slice/search benchmark (callers out of scope)",
+  "repos": {
+    "hono": {
+      "url": "https://github.com/honojs/hono.git",
+      "tag": "v5.0.6",
+      "commit": "e0073a74542142b9c104cafe10b10d7118cdf3bf",
+      "depth": 1,
+      "src": ["src"],
+      "glob": "src/middleware/*/index.ts",
+      "size": "medium"
+    }
+  }
+}

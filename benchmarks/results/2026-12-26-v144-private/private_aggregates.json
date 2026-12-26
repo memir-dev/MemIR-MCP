@@ -1,0 +1,405 @@
+{
+  "aggregates": {
+    "all_zero_repo_writes": true,
+    "map_cold_median_ms": 759.59,
+    "map_error_repos": 0,
+    "map_ok_repos": 5,
+    "map_warm_median_ms": 15.6,
+    "outline_memir_o200k": 7104,
+    "outline_o200k_ratio": 81.67,
+    "outline_raw_o200k": 580201,
+    "slices_memir_o200k": 22388,
+    "slices_o200k_ratio": 25.92,
+    "slices_raw_o200k": 580201,
+    "total_source_bytes": 87109333,
+    "total_source_files": 855
+  },
+  "duration_s": 35.5,
+  "machine": {
+    "cpu_count": 16,
+    "git": "git version 2.56.0.windows.2",
+    "machine": "AMD64",
+    "os": "Windows-11-10.0.26300-SP0",
+    "processor": "AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD",
+    "python": "3.12.10",
+    "ram_gb": 23.3
+  },
+  "memir": {
+    "commit": "cb50e09abb24a7290fcf96cf65176701bdca7bfd",
+    "plugin_version": "1.4.3",
+    "tag": "v1.4.3"
+  },
+  "mode": "readonly",
+  "privacy_policy": "aggregates_only_no_names_paths_or_snippets",
+  "repo_count": 5,
+  "repos": [
+    {
+      "ops": {
+        "map": {
+          "cold": {
+            "median": 7055.35,
+            "min": 7048.55,
+            "n": 2,
+            "p90": 7062.14
+          },
+          "compression_vs_source": 8540.3,
+          "errors": 0,
+          "memir_bytes": 8643,
+          "memir_o200k": 2335,
+          "ok": true,
+          "warm": {
+            "median": 50.18,
+            "min": 43.38,
+            "n": 5,
+            "p90": 53.7
+          }
+        },
+        "outline": {
+          "memir_bytes": 1861,
+          "memir_o200k": 563,
+          "ms": {
+            "median": 10.55,
+            "min": 3.51,
+            "n": 5,
+            "p90": 91.37
+          },
+          "n_files": 5,
+          "o200k_ratio": 560.79,
+          "raw_bytes": 794677,
+          "raw_o200k": 315723
+        },
+        "search": {
+          "memir_bytes": 22841,
+          "memir_o200k": 6331,
+          "ms": {
+            "median": 133.33,
+            "min": 119.61,
+            "n": 3,
+            "p90": 134.51
+          },
+          "n_queries": 3
+        },
+        "slices": {
+          "memir_bytes": 13988,
+          "memir_o200k": 4385,
+          "ms": {
+            "median": 4.88,
+            "min": 2.71,
+            "n": 5,
+            "p90": 6.04
+          },
+          "n_files": 5,
+          "o200k_ratio": 72.0,
+          "raw_bytes": 794677,
+          "raw_o200k": 315723
+        }
+      },
+      "preexisting_memir_dir": true,
+      "repo_id": "private-repo-01",
+      "source_bytes": 73813799,
+      "source_files": 453,
+      "top_extensions": {
+        ".cjs": 196,
+        ".cpp": 38,
+        ".py": 64,
+        ".ts": 34,
+        ".tsx": 106
+      },
+      "tracked_files": 1680,
+      "zero_repo_writes_verified": true
+    },
+    {
+      "ops": {
+        "map": {
+          "cold": {
+            "median": 5545.04,
+            "min": 5516.0,
+            "n": 2,
+            "p90": 5574.08
+          },
+          "compression_vs_source": 1322.9,
+          "errors": 0,
+          "memir_bytes": 8619,
+          "memir_o200k": 2484,
+          "ok": true,
+          "warm": {
+            "median": 97.04,
+            "min": 81.43,
+            "n": 5,
+            "p90": 102.36
+          }
+        },
+        "outline": {
+          "memir_bytes": 11191,
+          "memir_o200k": 3936,
+          "ms": {
+            "median": 4.16,
+            "min": 2.34,
+            "n": 5,
+            "p90": 12.67
+          },
+          "n_files": 5,
+          "o200k_ratio": 46.41,
+          "raw_bytes": 572244,
+          "raw_o200k": 182659
+        },
+        "search": {
+          "memir_bytes": 22713,
+          "memir_o200k": 7168,
+          "ms": {
+            "median": 118.6,
+            "min": 112.81,
+            "n": 3,
+            "p90": 264.78
+          },
+          "n_queries": 3
+        },
+        "slices": {
+          "memir_bytes": 13429,
+          "memir_o200k": 4600,
+          "ms": {
+            "median": 5.54,
+            "min": 2.83,
+            "n": 5,
+            "p90": 5.76
+          },
+          "n_files": 5,
+          "o200k_ratio": 39.71,
+          "raw_bytes": 572244,
+          "raw_o200k": 182659
+        }
+      },
+      "preexisting_memir_dir": true,
+      "repo_id": "private-repo-02",
+      "source_bytes": 11401692,
+      "source_files": 245,
+      "top_extensions": {
+        ".luau": 241,
+        ".py": 4
+      },
+      "tracked_files": 270,
+      "zero_repo_writes_verified": true
+    },
+    {
+      "ops": {
+        "map": {
+          "cold": {
+            "median": 759.59,
+            "min": 722.04,
+            "n": 2,
+            "p90": 797.14
+          },
+          "compression_vs_source": 119.9,
+          "errors": 0,
+          "memir_bytes": 8632,
+          "memir_o200k": 2299,
+          "ok": true,
+          "warm": {
+            "median": 13.3,
+            "min": 11.65,
+            "n": 5,
+            "p90": 16.12
+          }
+        },
+        "outline": {
+          "memir_bytes": 1854,
+          "memir_o200k": 554,
+          "ms": {
+            "median": 6.45,
+            "min": 3.08,
+            "n": 5,
+            "p90": 17.79
+          },
+          "n_files": 5,
+          "o200k_ratio": 63.12,
+          "raw_bytes": 132194,
+          "raw_o200k": 34969
+        },
+        "search": {
+          "memir_bytes": 9612,
+          "memir_o200k": 2467,
+          "ms": {
+            "median": 122.38,
+            "min": 114.8,
+            "n": 3,
+            "p90": 139.05
+          },
+          "n_queries": 3
+        },
+        "slices": {
+          "memir_bytes": 16213,
+          "memir_o200k": 4956,
+          "ms": {
+            "median": 5.09,
+            "min": 3.42,
+            "n": 5,
+            "p90": 7.74
+          },
+          "n_files": 5,
+          "o200k_ratio": 7.06,
+          "raw_bytes": 132194,
+          "raw_o200k": 34969
+        }
+      },
+      "preexisting_memir_dir": false,
+      "repo_id": "private-repo-03",
+      "source_bytes": 1035359,
+      "source_files": 103,
+      "top_extensions": {
+        ".cjs": 2,
+        ".js": 1,
+        ".py": 4,
+        ".ts": 62,
+        ".tsx": 34
+      },
+      "tracked_files": 159,
+      "zero_repo_writes_verified": true
+    },
+    {
+      "ops": {
+        "map": {
+          "cold": {
+            "median": 547.07,
+            "min": 396.05,
+            "n": 2,
+            "p90": 698.08
+          },
+          "compression_vs_source": 49.0,
+          "errors": 0,
+          "memir_bytes": 8646,
+          "memir_o200k": 2355,
+          "ok": true,
+          "warm": {
+            "median": 9.45,
+            "min": 8.78,
+            "n": 5,
+            "p90": 10.45
+          }
+        },
+        "outline": {
+          "memir_bytes": 1071,
+          "memir_o200k": 311,
+          "ms": {
+            "median": 6.58,
+            "min": 3.61,
+            "n": 5,
+            "p90": 29.03
+          },
+          "n_files": 5,
+          "o200k_ratio": 67.49,
+          "raw_bytes": 82969,
+          "raw_o200k": 20990
+        },
+        "search": {
+          "memir_bytes": 3002,
+          "memir_o200k": 816,
+          "ms": {
+            "median": 115.52,
+            "min": 113.65,
+            "n": 3,
+            "p90": 124.45
+          },
+          "n_queries": 3
+        },
+        "slices": {
+          "memir_bytes": 15799,
+          "memir_o200k": 4422,
+          "ms": {
+            "median": 4.62,
+            "min": 4.09,
+            "n": 5,
+            "p90": 5.58
+          },
+          "n_files": 5,
+          "o200k_ratio": 4.75,
+          "raw_bytes": 82969,
+          "raw_o200k": 20990
+        }
+      },
+      "preexisting_memir_dir": false,
+      "repo_id": "private-repo-04",
+      "source_bytes": 423610,
+      "source_files": 33,
+      "top_extensions": {
+        ".hpp": 1,
+        ".ts": 17,
+        ".tsx": 15
+      },
+      "tracked_files": 52,
+      "zero_repo_writes_verified": true
+    },
+    {
+      "ops": {
+        "map": {
+          "cold": {
+            "median": 269.57,
+            "min": 264.14,
+            "n": 2,
+            "p90": 275.0
+          },
+          "compression_vs_source": 50.3,
+          "errors": 0,
+          "memir_bytes": 8648,
+          "memir_o200k": 2289,
+          "ok": true,
+          "warm": {
+            "median": 15.6,
+            "min": 14.5,
+            "n": 5,
+            "p90": 16.06
+          }
+        },
+        "outline": {
+          "memir_bytes": 5702,
+          "memir_o200k": 1740,
+          "ms": {
+            "median": 5.57,
+            "min": 2.61,
+            "n": 5,
+            "p90": 13.13
+          },
+          "n_files": 5,
+          "o200k_ratio": 14.86,
+          "raw_bytes": 109383,
+          "raw_o200k": 25860
+        },
+        "search": {
+          "memir_bytes": 17101,
+          "memir_o200k": 5082,
+          "ms": {
+            "median": 115.38,
+            "min": 112.15,
+            "n": 3,
+            "p90": 141.78
+          },
+          "n_queries": 3
+        },
+        "slices": {
+          "memir_bytes": 14760,
+          "memir_o200k": 4025,
+          "ms": {
+            "median": 4.75,
+            "min": 3.36,
+            "n": 5,
+            "p90": 5.53
+          },
+          "n_files": 5,
+          "o200k_ratio": 6.42,
+          "raw_bytes": 109383,
+          "raw_o200k": 25860
+        }
+      },
+      "preexisting_memir_dir": false,
+      "repo_id": "private-repo-05",
+      "source_bytes": 434873,
+      "source_files": 21,
+      "top_extensions": {
+        ".py": 21
+      },
+      "tracked_files": 29,
+      "zero_repo_writes_verified": true
+    }
+  ],
+  "run_id": "2026-12-26-v144-private",
+  "started_utc": "2026-12-26T08:16:43Z"
+}

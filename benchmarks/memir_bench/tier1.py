@@ -61,13 +61,15 @@ def _stats(xs: List[float]) -> Dict[str, float]:
 
 
 # ---------------------------------------------------------------- context cost + completeness
-def run_cost(repo: str, roots: Dict[str, str], env: Dict[str, str], log) -> List[Dict]:
+def run_cost(repo: str, roots: Dict[str, str], env: Dict[str, str], log,
+             queries_dir: Optional[Path] = None, memir_dir: Optional[Path] = None) -> List[Dict]:
     root = paths.corpus_dir(repo)
-    qs = load_queries(repo)
+    qs = load_queries(repo, queries_dir=queries_dir)
+    mdir = Path(memir_dir) if memir_dir else paths.MEMIR_DIR
     rows: List[Dict] = []
     tools = Tools(root)
     _clean_memir_cache(root)
-    with MemIRServer(paths.MEMIR_DIR, env=env, timeout=300) as srv:
+    with MemIRServer(mdir, env=env, timeout=300) as srv:
         seen_keys: Set[str] = set()
         for q in qs:
             tool, args = policies.memir_args(q, str(root))
@@ -99,9 +101,11 @@ def _row(q: Dict, arm: str, calls: List[Tuple[str, str]], roots: Dict[str, str],
 LAT_TYPES = ["map", "outline", "slice", "search_files", "diff", "callers", "impact"]
 
 
-def run_latency(repo: str, env_factory, cold_n: int, warm_n: int, log) -> List[Dict]:
+def run_latency(repo: str, env_factory, cold_n: int, warm_n: int, log,
+                queries_dir: Optional[Path] = None, memir_dir: Optional[Path] = None) -> List[Dict]:
     root = paths.corpus_dir(repo)
-    qs = load_queries(repo)
+    qs = load_queries(repo, queries_dir=queries_dir)
+    mdir = Path(memir_dir) if memir_dir else paths.MEMIR_DIR
     rows = []
     for t in LAT_TYPES:
         q = next(x for x in qs if x["type"] == t)
@@ -109,7 +113,7 @@ def run_latency(repo: str, env_factory, cold_n: int, warm_n: int, log) -> List[D
         for c in range(cold_n):
             _clean_memir_cache(root)
             env = env_factory(f"cold-{repo}-{t}-{c}")
-            srv = MemIRServer(paths.MEMIR_DIR, env=env, timeout=600).start()
+            srv = MemIRServer(mdir, env=env, timeout=600).start()
             try:
                 r = srv.call(tool, args)
                 rows.append({"repo": repo, "op": t, "phase": "cold", "rep": c, "ms": round(r.ms, 2),
@@ -158,14 +162,16 @@ def _mod_pairs(pairs: Set[Tuple[str, str]]) -> Set[Tuple[str, str]]:
     return {(f, "<module>" if q in ("<module>", "", "<top>") else q) for f, q in pairs}
 
 
-def run_accuracy(repo: str, env: Dict[str, str], log) -> List[Dict]:
+def run_accuracy(repo: str, env: Dict[str, str], log,
+                 ground_truth_dir: Optional[Path] = None, memir_dir: Optional[Path] = None) -> List[Dict]:
     root = paths.corpus_dir(repo)
-    gold_rows = load_ground_truth(repo)
+    gold_rows = load_ground_truth(repo, ground_truth_dir=ground_truth_dir)
+    mdir = Path(memir_dir) if memir_dir else paths.MEMIR_DIR
     tools = Tools(root)
     idx = symbols.index_repo(root, tools.files)
     rows = []
     _clean_memir_cache(root)
-    with MemIRServer(paths.MEMIR_DIR, env=env, timeout=300) as srv:
+    with MemIRServer(mdir, env=env, timeout=300) as srv:
         for g in gold_rows:
             gold = _mod_pairs({tuple(c) for c in g["callers"]})
             gold_files = {f for f, _ in gold}
@@ -210,8 +216,9 @@ def _hash_tree(root: Path, files: List[str]) -> Dict[str, str]:
     return {f: hashlib.sha1((root / f).read_bytes()).hexdigest() for f in sorted(set(files))}
 
 
-def run_edits(env: Dict[str, str], roots: Dict[str, str], log) -> List[Dict]:
+def run_edits(env: Dict[str, str], roots: Dict[str, str], log, memir_dir: Optional[Path] = None) -> List[Dict]:
     src = paths.corpus_dir("requests")
+    mdir = Path(memir_dir) if memir_dir else paths.MEMIR_DIR
     rows = []
     for scenario in ("success", "atomicity"):
         hunks = list(EDIT_HUNKS)
@@ -230,7 +237,7 @@ def run_edits(env: Dict[str, str], roots: Dict[str, str], log) -> List[Dict]:
             if arm == "memir":
                 edits = [{"path": f, "old": o, "new": n} for f, o, n in hunks]
                 code = f"apply_edits({json.dumps(edits)}, verify={VERIFY!r})"
-                with MemIRServer(paths.MEMIR_DIR, env=env, timeout=300) as srv:
+                with MemIRServer(mdir, env=env, timeout=300) as srv:
                     t0 = time.perf_counter()
                     r = srv.call("py_exec", {"code": code, "cwd": str(work)})
                     ms = (time.perf_counter() - t0) * 1000.0
@@ -264,10 +271,11 @@ def run_edits(env: Dict[str, str], roots: Dict[str, str], log) -> List[Dict]:
 
 
 # ---------------------------------------------------------------- session replay (dedup on)
-def run_replay(env: Dict[str, str], roots: Dict[str, str], log) -> List[Dict]:
+def run_replay(env: Dict[str, str], roots: Dict[str, str], log, memir_dir: Optional[Path] = None) -> List[Dict]:
     repo = "requests"
     root = paths.corpus_dir(repo)
-    qs = {q["qid"]: q for q in load_queries(repo)}
+    mdir = Path(memir_dir) if memir_dir else paths.MEMIR_DIR
+    qs = {q["qid"]: q for q in load_queries(repo, queries_dir=paths.QUERIES)}
     # Six reads whose output is >= 1,500 B (dedup's floor), then the agent re-reads four of them.
     pick = ["requests-outline-02", "requests-outline-06", "requests-outline-07", "requests-outline-08",
             "requests-slice-01", "requests-callers-05"]
@@ -276,7 +284,7 @@ def run_replay(env: Dict[str, str], roots: Dict[str, str], log) -> List[Dict]:
     rows = []
     for mode in ("dedup_on", "dedup_off"):
         _clean_memir_cache(root)
-        with MemIRServer(paths.MEMIR_DIR, env=env, timeout=300) as srv:
+        with MemIRServer(mdir, env=env, timeout=300) as srv:
             for i, q in enumerate(seq):
                 if mode == "dedup_off":
                     srv.call("py_reset", {"session": "default"})
@@ -293,12 +301,13 @@ def run_replay(env: Dict[str, str], roots: Dict[str, str], log) -> List[Dict]:
 
 
 # ---------------------------------------------------------------- resident tools/list cost
-def run_schema(state: Path) -> List[Dict]:
+def run_schema(state: Path, memir_dir: Optional[Path] = None) -> List[Dict]:
+    mdir = Path(memir_dir) if memir_dir else paths.MEMIR_DIR
     rows = []
     for mode in ("split", "readonly", "minimal"):
         env = server_env(state / f"schema-{mode}")
         env["CODEMODE_MODE"] = mode
-        with MemIRServer(paths.MEMIR_DIR, env=env, timeout=60) as srv:
+        with MemIRServer(mdir, env=env, timeout=60) as srv:
             raw = srv.list_tools_raw()
             names = [t["name"] for t in srv.list_tools()]
         o200, cl100 = tokens(raw)
@@ -308,8 +317,23 @@ def run_schema(state: Path) -> List[Dict]:
 
 
 # ---------------------------------------------------------------- orchestration
-def run(repos: List[str], quick: bool = False, run_id: Optional[str] = None, log=print) -> Path:
+def _file_hashes(directory: Path, repos: List[str]) -> Dict[str, str]:
+    out = {}
+    for r in repos:
+        p = directory / f"{r}.jsonl"
+        if p.exists():
+            out[f"{r}.jsonl"] = hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    return out
+
+
+def run(repos: List[str], quick: bool = False, run_id: Optional[str] = None, log=print,
+        queries_dir: Optional[Path] = None, ground_truth_dir: Optional[Path] = None,
+        query_set: str = "original", memir_dir: Optional[Path] = None,
+        skip_latency: bool = False, skip_extras: bool = False) -> Path:
     run_id = run_id or _dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ("-quick" if quick else "")
+    qdir = Path(queries_dir) if queries_dir is not None else paths.QUERIES
+    gtdir = Path(ground_truth_dir) if ground_truth_dir is not None else paths.GROUND_TRUTH
+    mdir = Path(memir_dir) if memir_dir is not None else paths.MEMIR_DIR
     out = paths.RESULTS / run_id
     out.mkdir(parents=True, exist_ok=True)
     state = Path(tempfile.mkdtemp(prefix="state-", dir=str(paths.CACHE)))
@@ -320,25 +344,30 @@ def run(repos: List[str], quick: bool = False, run_id: Optional[str] = None, log
     cost, lat, acc = [], [], []
     for repo in repos:
         r_roots = dict(roots, **{"<REPO>": str(paths.corpus_dir(repo))})
-        log(f"[cost] {repo}")
-        cost += run_cost(repo, r_roots, env, log)
-        log(f"[latency] {repo}")
-        lat += run_latency(repo, lambda tag: server_env(state / tag), 1 if quick else 3, 3 if quick else 10, log)
+        log(f"[cost] {repo} ({query_set})")
+        cost += run_cost(repo, r_roots, env, log, queries_dir=qdir, memir_dir=mdir)
+        if not skip_latency:
+            log(f"[latency] {repo}")
+            lat += run_latency(repo, lambda tag: server_env(state / tag), 1 if quick else 3, 3 if quick else 10,
+                               log, queries_dir=qdir, memir_dir=mdir)
         if not (quick and repo == "django"):
-            log(f"[accuracy] {repo}")
-            acc += run_accuracy(repo, env, log)
+            log(f"[accuracy] {repo} ({query_set})")
+            acc += run_accuracy(repo, env, log, ground_truth_dir=gtdir, memir_dir=mdir)
     _write_jsonl(out / "queries.jsonl", cost)
     _write_jsonl(out / "latency.jsonl", lat)
     _write_jsonl(out / "accuracy.jsonl", acc)
-    log("[edits]")
-    _write_jsonl(out / "edits.jsonl", run_edits(env, roots, log) if "requests" in repos else [])
-    log("[replay]")
-    _write_jsonl(out / "replay.jsonl", run_replay(env, roots, log) if "requests" in repos else [])
-    log("[schema]")
-    _write_jsonl(out / "schema.jsonl", run_schema(state))
-    envj = envinfo.collect(env)
+    if not skip_extras:
+        log("[edits]")
+        _write_jsonl(out / "edits.jsonl", run_edits(env, roots, log, memir_dir=mdir) if "requests" in repos else [])
+        log("[replay]")
+        _write_jsonl(out / "replay.jsonl", run_replay(env, roots, log, memir_dir=mdir) if "requests" in repos else [])
+        log("[schema]")
+        _write_jsonl(out / "schema.jsonl", run_schema(state, memir_dir=mdir))
+    envj = envinfo.collect(env, memir_dir=mdir)
     envj["server_env"] = {k: scrub.normalize(v, roots) for k, v in envj["server_env"].items()}
-    envj["run"] = {"run_id": run_id, "repos": repos, "quick": quick,
+    envj["run"] = {"run_id": run_id, "repos": repos, "quick": quick, "query_set": query_set,
+                   "queries_sha256": _file_hashes(qdir, repos),
+                   "ground_truth_sha256": _file_hashes(gtdir, repos),
                    "started_utc": _dt.datetime.utcfromtimestamp(t_start).strftime("%Y-%m-%dT%H:%M:%SZ"),
                    "duration_s": round(time.time() - t_start, 1)}
     (out / "environment.json").write_text(json.dumps(envj, indent=2, sort_keys=True) + "\n", encoding="utf-8")

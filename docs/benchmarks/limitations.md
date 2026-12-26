@@ -31,7 +31,7 @@ In Antigravity, the installed `code-mode` plugin's `SessionStart` startup-snapsh
 
 The corpus consists of three popular public Python repositories (`psf/requests`, `pallets/flask`, `django/django`), all of which are certainly present in modern LLM pretraining corpora.
 - **Mitigation:** Tier 2 bugfix, feature, and refactor tasks apply deterministic `setup.patch` mutations (injected bugs, newly specified behaviors, and newly introduced or renamed symbols) with hidden tests that did not exist upstream. Even so, model familiarity with the surrounding frameworks' architecture remains a background advantage in both arms equally.
-- **Single language:** All three corpus repositories are Python. MemIR's language-specific parsers (TypeScript, Rust, Go, Luau, etc.) are not exercised by this suite.
+- **Language coverage:** The core Tier 1 + Tier 2 corpus consists of three public Python repositories. `v1.4.4` adds a TypeScript Tier 1 suite on `honojs/hono` `v5.0.6` (`outline`, `slice`, `search` only; TS `callers:`/`impact:` remain out of scope) plus read-only aggregate latency/byte measurements on local polyglot repositories (no names/paths/snippets published). Other language parsers (Rust, Go, C++, etc.) do not yet have full public completeness ground truth.
 
 ## 7. Antigravity-only full reproduction for Tier 2
 
