@@ -26,7 +26,7 @@ Core extraction, caller ranking/latency, UX audit accuracy, and reproducible mul
 - **Test prefs isolation (D8):** Isolated `tests/test_context_guard.py` from live user plugin prefs.
 
 ### Benchmarks (`benchmarks/memir_bench/`, `BENCHMARKS.md`)
-- Added anti-overfitting held-out Tier 1 sets (`held-out-1` `seed=20261226`, `held-out-2` `seed=20261227` post-fix), symmetric D6 grouped-diff checker expansion, TypeScript Tier 1 (`hono v5.0.6` via TS Compiler API), read-only anonymized 5-repo private aggregates (`0` writes verified), and initial Tier 2 agent A/B pilot (`2x2x1`).
+- Added anti-overfitting held-out Tier 1 sets (`held-out-1` `seed=20261226`, `held-out-2` `seed=20261227` post-fix), symmetric D6 grouped-diff checker expansion, TypeScript Tier 1 (`hono v5.0.6` via TS Compiler API), read-only anonymized 5-repo private aggregates (`0` writes verified), and Tier 2 agent A/B pilots (`2x2x2`, `n=8` trials across pre-sync and synced live plugin runs).
 - Tier 1 Original completeness improved `95/120` raw (`97/120` D6) -> **`117/120` (`97.5%`)**, Held-out-1 **`111/118` (`94.1%`)**, Held-out-2 **`114/120` (`95.0%`)**, TS `hono` **`23/24` (`95.8%`)**, with `0` bit-level repro diffs across 327 rows and all losses preserved.
 
 ## [1.4.3] - 2026-12-19

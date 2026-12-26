@@ -9,7 +9,7 @@ MemIR-Bench (`benchmarks/memir_bench/`) evaluates **MemIR-MCP `v1.4.4` (`cb50e09
   - Anti-Overfitting Held-Out Sets: [`2026-12-26-v144-heldout`](benchmarks/results/2026-12-26-v144-heldout/report.md) (`seed=20261226`, `n=118`) · [`2026-12-26-v144-heldout2`](benchmarks/results/2026-12-26-v144-heldout2/report.md) (`seed=20261227`, `n=120`, generated post-fix)
   - TypeScript Tier 1 (`hono v5.0.6`): [`2026-12-26-v144-ts`](benchmarks/results/2026-12-26-v144-ts/ts_report.md)
   - Private-Repo Read-Only Aggregates: [`2026-12-26-v144-private`](benchmarks/results/2026-12-26-v144-private/private_report.md)
-  - Tier 2 Pilot (`2 tasks × 2 arms × 1 trial`): [`2026-12-26-v144-pilot`](benchmarks/results/2026-12-26-v144-pilot/tier2_report.md)
+  - Tier 2 Pilots (`2 tasks × 2 arms × 2 pilot runs`, `n=8` trials): [`2026-12-26-v144-pilot`](benchmarks/results/2026-12-26-v144-pilot/tier2_report.md) (pre-sync) · [`2026-12-26-v144-live-pilot`](benchmarks/results/2026-12-26-v144-live-pilot/tier2_report.md) (synced `v1.4.4` live plugin)
 - **v1.4.3 (`253a5f0`) Baseline Reports:** [`2026-12-19-run-a`](benchmarks/results/2026-12-19-run-a/report.md) · [`2026-12-19-run-b`](benchmarks/results/2026-12-19-run-b/report.md) · [`2026-12-19-repro-diff.json`](benchmarks/results/2026-12-19-repro-diff.json)
 - **Docs:** [Methodology](docs/benchmarks/methodology.md) · [Baseline Policies](docs/benchmarks/baseline-policies.md) · [Limitations](docs/benchmarks/limitations.md) · [CI workflow](.github/workflows/bench-tier1.yml)
 
@@ -127,20 +127,24 @@ Measured in strict `CODEMODE_MODE=readonly` across 5 local repositories (`855` s
 
 ---
 
-## Tier 2 — End-to-End Agent A/B Pilot (`2026-12-26-v144-pilot`)
+## Tier 2 — End-to-End Agent A/B Pilots (`2026-12-26-v144-pilot` & `2026-12-26-v144-live-pilot`)
 
-**Status:** **Pilot complete (`2 tasks × 2 arms × 1 trial`, `n=4` trials; full 20-task multi-trial run pending).** Because `n = 1` per arm per task, **no statistical significance claims** are made. Full details: [`benchmarks/results/2026-12-26-v144-pilot/tier2_report.md`](benchmarks/results/2026-12-26-v144-pilot/tier2_report.md).
+**Status:** **Two pilot runs complete (`2 tasks × 2 arms × 2 pilot runs`, `n = 8` trials total; full 20-task multi-trial run pending).** Because sample size is small (`n = 2` trials/arm/task across 2 tasks), **no statistical significance claims** are made. Full reports: [`2026-12-26-v144-pilot`](benchmarks/results/2026-12-26-v144-pilot/tier2_report.md) · [`2026-12-26-v144-live-pilot`](benchmarks/results/2026-12-26-v144-live-pilot/tier2_report.md).
 
-- **Model & runtime disclosure:** Executed via Antigravity `run_workflow` (`tier2/workflow.py`, model tier `"pro"`, observed model ID `gemini-helium-tiered-xhigh` on all 4 trials). Because `install_antigravity.py` was not run during this swarm, the MemIR arm exercised the live installed Antigravity `code-mode` MCP server (`v1.4.3`).
-- **Blind grading & contamination audit:** **`4/4` PASS** (hidden pytest + post-hoc caps), **`0/2` baseline contaminated** (`code_mode_hits = []`).
+- **Model & runtime disclosure:** Executed via Antigravity `run_workflow` (`tier2/workflow.py`, model tier `"pro"`, observed model ID `gemini-helium-tiered-xhigh` on all 8 trials). Pilot 1 (`v144-pilot`) ran before `install_antigravity.py --write`; Pilot 2 (`v144-live-pilot`) ran after syncing `install_antigravity.py --write --auto` at `3754141` (`v1.4.4` rules/hooks and live `cm_helpers`/`memir` D1/D2 verified; the pre-restart IDE `server.py` process still kept `sym_max_lines=120` until IDE restart).
+- **Blind grading & contamination audit:** **`8/8` PASS** (hidden pytest + post-hoc caps), **`0/4` baseline contaminated** (`code_mode_hits = []`).
 
-| Task (`repo` / kind) | Arm | Pass | Contam | Turns | Work Calls | Wall (s) | Fresh In | Cache Read | Output Tok | Total Tok | Billable Eq (`1×in+0.1×cache+4×out`) |
+| Pilot / Task (`repo` / kind) | Arm | Pass | Contam | Turns | Work Calls | Wall (s) | Fresh In | Cache Read | Output Tok | Total Tok | Billable Eq (`1×in+0.1×cache+4×out`) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `req-bug-proxy-auth-unquote` (`requests` bugfix) | Baseline | PASS | No | 8 | 16 | 52.0 | 58,836 | 275,431 | 7,192 | 341,459 | 115,147 |
-| `req-bug-proxy-auth-unquote` (`requests` bugfix) | **MemIR** | PASS | No | **6** | **8** | 56.0 | **55,345** | **214,291** | 8,099 | **277,735** | **109,170** (`-5.2%`) |
-| `flask-ref-split-blueprint-path` (`flask` refactor) | Baseline | PASS | No | 7 | 13 | 47.0 | 51,908 | 219,500 | 6,156 | 277,564 | 98,482 |
-| `flask-ref-split-blueprint-path` (`flask` refactor) | **MemIR** | PASS | No | 7 | **8** | 53.0 | **51,799** | 228,087 | 7,618 | 287,504 | 105,080 (`+6.7%` **LOSS**) |
-| **Combined Pilot (`n=2`)** | **Base → MemIR** | **2/2 → 2/2** | **0** | **15 → 13 (`-13.3%`)** | **29 → 16 (`-44.8%`)** | **99 → 109 s (`+10.1%` LOSS)** | **110,744 → 107,144 (`-3.3%`)** | **494,931 → 442,378 (`-10.6%`)** | **13,348 → 15,717 (`+17.7%` LOSS)** | **619,023 → 565,239 (`-8.7%`)** | **213,629 → 214,250 (`+0.3%` slight LOSS)** |
+| *Pilot 1* `req-bug-proxy-auth-unquote` (`requests`) | Baseline | PASS | No | 8 | 16 | 52.0 | 58,836 | 275,431 | 7,192 | 341,459 | 115,147 |
+| *Pilot 1* `req-bug-proxy-auth-unquote` (`requests`) | **MemIR** | PASS | No | **6** | **8** | 56.0 | **55,345** | **214,291** | 8,099 | **277,735** | **109,170** (`-5.2%`) |
+| *Pilot 1* `flask-ref-split-blueprint-path` (`flask`) | Baseline | PASS | No | 7 | 13 | 47.0 | 51,908 | 219,500 | 6,156 | 277,564 | 98,482 |
+| *Pilot 1* `flask-ref-split-blueprint-path` (`flask`) | **MemIR** | PASS | No | 7 | **8** | 53.0 | **51,799** | 228,087 | 7,618 | 287,504 | 105,080 (`+6.7%` **LOSS**) |
+| *Pilot 2 (v1.4.4 synced)* `req-bug-proxy-auth-unquote` | Baseline | PASS | No | 7 | 14 | 49.0 | 57,447 | 263,599 | 6,904 | 327,950 | 111,423 |
+| *Pilot 2 (v1.4.4 synced)* `req-bug-proxy-auth-unquote` | **MemIR** | PASS | No | 7 | **13** | 104.0 | 59,580 | 278,419 | 8,790 | 346,789 | 122,582 (`+10.0%` **LOSS**) |
+| *Pilot 2 (v1.4.4 synced)* `flask-ref-split-blueprint-path` | Baseline | PASS | No | 8 | 14 | 57.0 | 55,470 | 260,042 | 7,098 | 322,610 | 109,866 |
+| *Pilot 2 (v1.4.4 synced)* `flask-ref-split-blueprint-path` | **MemIR** | PASS | No | **7** | **8** | 58.0 | **51,849** | **234,187** | 8,563 | **294,599** | **109,520** (`-0.3%`) |
+| **Combined Pilots (`n=8` trials)** | **Base → MemIR** | **4/4 → 4/4** | **0** | **30 → 27 (`-10.0%`)** | **57 → 37 (`-35.1%`)** | **205 → 271 s (`+32.2%` LOSS)** | **223,661 → 218,573 (`-2.3%`)** | **1,018,572 → 954,984 (`-6.2%`)** | **27,350 → 33,070 (`+20.9%` LOSS)** | **1,269,583 → 1,206,627 (`-5.0%`)** | **434,918 → 446,352 (`+2.6%` LOSS)** |
 
 ---
 

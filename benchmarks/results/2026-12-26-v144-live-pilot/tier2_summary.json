@@ -1,0 +1,26 @@
+{
+  "run_id": "2026-12-26-v144-live-pilot",
+  "n_trials": 4,
+  "arms": {
+    "baseline": {
+      "total": 2,
+      "contaminated": 0,
+      "passed": 2,
+      "pass_rate": 1.0,
+      "mean_tool_calls": 14.0,
+      "mean_wall_s": 53.0,
+      "mean_billable_eq": 110644.5,
+      "total_billable_eq": 221289
+    },
+    "memir": {
+      "total": 2,
+      "contaminated": 0,
+      "passed": 2,
+      "pass_rate": 1.0,
+      "mean_tool_calls": 10.5,
+      "mean_wall_s": 81.0,
+      "mean_billable_eq": 116051.0,
+      "total_billable_eq": 232102
+    }
+  }
+}
