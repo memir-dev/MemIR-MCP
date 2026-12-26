@@ -12,12 +12,13 @@ import random
 import re
 import subprocess
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from . import paths, symbols, groundtruth as gt
 from .baseline import Tools
 
 SEED = 20261219
+HELDOUT_SEED = 20261226
 
 REPOS = {
     "requests": {"src": ["src/requests"], "map": ["src/requests", "tests", "tests/testserver"], "glob": "tests/test_*.py",
@@ -48,8 +49,8 @@ def glob_regex(pat: str) -> "re.Pattern":
     return re.compile(out + r"\Z")
 
 
-def _rng(repo: str, salt: str) -> random.Random:
-    return random.Random(f"{SEED}:{repo}:{salt}")
+def _rng(repo: str, salt: str, seed: int = SEED) -> random.Random:
+    return random.Random(f"{seed}:{repo}:{salt}")
 
 
 def _in(prefixes: List[str], f: str) -> bool:
@@ -77,7 +78,7 @@ def _tertiles(items: List[str], counts: Dict[str, int]):
     return {"low": srt[: n // 3], "medium": srt[n // 3: 2 * n // 3], "high": srt[2 * n // 3:]}
 
 
-def generate(repo: str) -> Dict[str, List[Dict]]:
+def generate(repo: str, seed: int = SEED) -> Dict[str, List[Dict]]:
     cfg = REPOS[repo]
     root = paths.corpus_dir(repo)
     tools = Tools(root)
@@ -88,7 +89,7 @@ def generate(repo: str) -> Dict[str, List[Dict]]:
 
     # outline: files with >=3 top-level symbols
     cand = [f for f in src_files if sum(1 for s in idx[f] if s.toplevel) >= 3]
-    for i, f in enumerate(sorted(_rng(repo, "outline").sample(cand, min(8, len(cand))))):
+    for i, f in enumerate(sorted(_rng(repo, "outline", seed).sample(cand, min(8, len(cand))))):
         tops = [(s.name, s.start) for s in idx[f] if s.toplevel]
         queries.append({"qid": f"{repo}-outline-{i+1:02d}", "repo": repo, "type": "outline", "file": f,
                         "gold": {"toplevel": tops}})
@@ -100,7 +101,7 @@ def generate(repo: str) -> Dict[str, List[Dict]]:
         for s in idx[f]:
             if s.kind != "class" and 5 <= (s.end - s.start + 1) <= 150 and qn.count(s.qualname) == 1:
                 pool.append(s)
-    for i, s in enumerate(sorted(_rng(repo, "slice").sample(pool, 8), key=lambda s: (s.file, s.start))):
+    for i, s in enumerate(sorted(_rng(repo, "slice", seed).sample(pool, 8), key=lambda s: (s.file, s.start))):
         body = [l.strip() for l in tools.lines(s.file)[s.start - 1: s.end] if l.strip()]
         queries.append({"qid": f"{repo}-slice-{i+1:02d}", "repo": repo, "type": "slice", "file": s.file,
                         "symbol": s.qualname, "gold": {"start": s.start, "end": s.end, "lines": body}})
@@ -108,7 +109,7 @@ def generate(repo: str) -> Dict[str, List[Dict]]:
     # search: identifier -> files (2..40 files contain it), regex, glob
     names = sorted({s.name for f in src_files for s in idx[f] if len(s.name) >= 6 and not s.name.startswith("__")})
     file_hits = {}
-    rng = _rng(repo, "search")
+    rng = _rng(repo, "search", seed)
     rng.shuffle(names)
     for n in names:
         rx = re.compile(r"\b" + re.escape(n) + r"\b")
@@ -130,11 +131,11 @@ def generate(repo: str) -> Dict[str, List[Dict]]:
     exc = sorted({s.name for f in src_files for s in idx[f] if s.kind == "class" and s.name.endswith(("Error", "Exception", "Warning"))})
     regex_pats = []
     if exc:
-        regex_pats.append(r"raise " + _rng(repo, "regex1").choice(exc) + r"\(")
+        regex_pats.append(r"raise " + _rng(repo, "regex1", seed).choice(exc) + r"\(")
     attr = sorted({s.name for f in src_files for s in idx[f] if s.kind == "method" and not s.name.startswith("_") and len(s.name) >= 5})
     py_text = "\n".join("\n".join(tools.lines(f)) for f in tools.files if f.endswith(".py"))
     attr = [a for a in attr if re.search(r"\." + re.escape(a) + r"\(", py_text)]  # require >= 1 hit
-    regex_pats.append(r"\." + _rng(repo, "regex2").choice(attr) + r"\(")
+    regex_pats.append(r"\." + _rng(repo, "regex2", seed).choice(attr) + r"\(")
     for j, pat in enumerate(regex_pats):
         rx = re.compile(pat)
         gold = []
@@ -161,7 +162,7 @@ def generate(repo: str) -> Dict[str, List[Dict]]:
     terts = _tertiles(list(keyed), {k: counts[v.name] for k, v in keyed.items()})
     acc = []
     for bucket, k in (("low", 7), ("medium", 7), ("high", 6)):
-        picks = sorted(_rng(repo, "acc-" + bucket).sample(terts[bucket], min(k, len(terts[bucket]))))
+        picks = sorted(_rng(repo, "acc-" + bucket, seed).sample(terts[bucket], min(k, len(terts[bucket]))))
         for key in picks:
             acc.append((bucket, keyed[key]))
     gold_rows = []
@@ -211,24 +212,29 @@ def generate(repo: str) -> Dict[str, List[Dict]]:
     return {"queries": queries, "ground_truth": gold_rows}
 
 
-def write(repo: str) -> Dict[str, int]:
-    res = generate(repo)
-    paths.QUERIES.mkdir(parents=True, exist_ok=True)
-    paths.GROUND_TRUTH.mkdir(parents=True, exist_ok=True)
-    with open(paths.QUERIES / f"{repo}.jsonl", "w", encoding="utf-8", newline="\n") as fh:
+def write(repo: str, seed: int = SEED, queries_dir: Optional[Path] = None,
+          ground_truth_dir: Optional[Path] = None) -> Dict[str, int]:
+    res = generate(repo, seed=seed)
+    qdir = Path(queries_dir) if queries_dir is not None else paths.QUERIES
+    gtdir = Path(ground_truth_dir) if ground_truth_dir is not None else paths.GROUND_TRUTH
+    qdir.mkdir(parents=True, exist_ok=True)
+    gtdir.mkdir(parents=True, exist_ok=True)
+    with open(qdir / f"{repo}.jsonl", "w", encoding="utf-8", newline="\n") as fh:
         for q in res["queries"]:
             fh.write(json.dumps(q, ensure_ascii=False, sort_keys=True) + "\n")
-    with open(paths.GROUND_TRUTH / f"{repo}.jsonl", "w", encoding="utf-8", newline="\n") as fh:
+    with open(gtdir / f"{repo}.jsonl", "w", encoding="utf-8", newline="\n") as fh:
         for r in res["ground_truth"]:
             fh.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
     return {"queries": len(res["queries"]), "ground_truth": len(res["ground_truth"])}
 
 
-def load_queries(repo: str) -> List[Dict]:
-    with open(paths.QUERIES / f"{repo}.jsonl", encoding="utf-8") as fh:
+def load_queries(repo: str, queries_dir: Optional[Path] = None) -> List[Dict]:
+    qdir = Path(queries_dir) if queries_dir is not None else paths.QUERIES
+    with open(qdir / f"{repo}.jsonl", encoding="utf-8") as fh:
         return [json.loads(l) for l in fh if l.strip()]
 
 
-def load_ground_truth(repo: str) -> List[Dict]:
-    with open(paths.GROUND_TRUTH / f"{repo}.jsonl", encoding="utf-8") as fh:
+def load_ground_truth(repo: str, ground_truth_dir: Optional[Path] = None) -> List[Dict]:
+    gtdir = Path(ground_truth_dir) if ground_truth_dir is not None else paths.GROUND_TRUTH
+    with open(gtdir / f"{repo}.jsonl", encoding="utf-8") as fh:
         return [json.loads(l) for l in fh if l.strip()]

@@ -19,6 +19,10 @@ def main(argv=None) -> int:
     f.add_argument("--memir-src", default=None, help="alternate clone source for MemIR-MCP (default: GitHub)")
     g = sub.add_parser("gen-queries", help="regenerate queries/ and ground_truth/ (maintainers only)")
     g.add_argument("--repo", action="append", choices=REPOS)
+    g.add_argument("--seed", type=int, default=None, help="RNG seed (default: querygen.SEED, or HELDOUT_SEED with --heldout)")
+    g.add_argument("--heldout", action="store_true", help="write held-out set into queries_heldout/ and ground_truth_heldout/")
+    g.add_argument("--queries-dir", default=None, help="override output directory for query JSONL files")
+    g.add_argument("--gt-dir", default=None, help="override output directory for ground-truth JSONL files")
     t = sub.add_parser("tier1", help="run Tier 1 and write benchmarks/results/<run-id>/")
     t.add_argument("--repo", action="append", choices=REPOS)
     t.add_argument("--quick", action="store_true", help="1 cold + 3 warm reps, skip accuracy on django")
@@ -47,9 +51,12 @@ def main(argv=None) -> int:
         print(json.dumps(fetch_all(a.memir_src), indent=2))
         return 0
     if a.cmd == "gen-queries":
-        from .querygen import write
+        from .querygen import HELDOUT_SEED, SEED, write
+        seed = a.seed if a.seed is not None else (HELDOUT_SEED if a.heldout else SEED)
+        qdir = Path(a.queries_dir) if a.queries_dir else (paths.QUERIES_HELDOUT if a.heldout else paths.QUERIES)
+        gtdir = Path(a.gt_dir) if a.gt_dir else (paths.GROUND_TRUTH_HELDOUT if a.heldout else paths.GROUND_TRUTH)
         for repo in a.repo or REPOS:
-            print(repo, write(repo), flush=True)
+            print(repo, write(repo, seed=seed, queries_dir=qdir, ground_truth_dir=gtdir), flush=True)
         return 0
     if a.cmd == "tier1":
         from .tier1 import run

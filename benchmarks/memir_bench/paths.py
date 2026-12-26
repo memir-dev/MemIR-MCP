@@ -15,6 +15,8 @@ STATE = CACHE / "state"  # temp plugin-state dirs (compact epoch etc.)
 MANIFEST = PKG / "corpus" / "manifest.json"
 QUERIES = PKG / "queries"
 GROUND_TRUTH = PKG / "ground_truth"
+QUERIES_HELDOUT = PKG / "queries_heldout"
+GROUND_TRUTH_HELDOUT = PKG / "ground_truth_heldout"
 TASKS = PKG / "tasks"
 RESULTS = REPO_ROOT / "benchmarks" / "results"
 
