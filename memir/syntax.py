@@ -165,6 +165,9 @@ class IRFile:
     tables: List[IRTable] = field(default_factory=list)
     uis: List[IRUI] = field(default_factory=list)
     envs: List[IREnv] = field(default_factory=list)
+    class_bases: Dict[str, List[str]] = field(default_factory=dict)
+    class_spans: Dict[str, Tuple[int, int]] = field(default_factory=dict)
+    call_sites: Optional[Dict[str, List[Tuple[int, str]]]] = None
 
     @property
     def hotness(self) -> int:
@@ -348,9 +351,16 @@ def render_ir(
             for f in all_files:
                 rp = f.rel_path.replace("\\", "/")
                 for flt in norm_filters:
-                    if rp == flt or rp.startswith(flt + "/") or flt in rp:
+                    if rp == flt or rp.startswith(flt + "/"):
                         matched.append(f)
                         break
+            if not matched:
+                for f in all_files:
+                    rp = f.rel_path.replace("\\", "/")
+                    for flt in norm_filters:
+                        if flt in rp:
+                            matched.append(f)
+                            break
             selected_files = matched
 
     if query and str(query).strip():
@@ -571,23 +581,97 @@ def render_ir(
             parts.append(mem_block)
         return slice_utf8_bytes("\n".join(p for p in parts if p), cap)
 
-    # Tier 2 of progressive compression: file skeleton fits <= 55% of budget -> keep all files + hottest symbols
-    skeleton_lines = [format_file_header(f, include_hot_preview=files_only) for f in selected_files]
-    skel_bytes = len("\n".join(skeleton_lines).encode("utf-8"))
-    if not files_only and skel_bytes <= int(body_budget * 0.58):
-        rem = body_budget - skel_bytes - 90
-        # Rank symbols globally by query relevance + hotness
-        ranked_syms: List[Tuple[int, int, str, IRSymbol]] = []
+    # Tier 2 of progressive compression: keep all files + compact public top-level index + hottest full symbols
+    def _public_toplevel_names(f: IRFile) -> List[str]:
+        items: List[Tuple[int, str]] = []
+        seen_n = set()
+        for cname, (cs, _ce) in (f.class_spans or {}).items():
+            if "." not in cname and not cname.startswith("_") and cname not in seen_n:
+                seen_n.add(cname)
+                items.append((cs, cname))
+        for s in f.symbols:
+            if s.cls_name and "." not in s.cls_name and not s.cls_name.startswith("_") and s.cls_name not in seen_n:
+                seen_n.add(s.cls_name)
+                items.append((s.start_line, s.cls_name))
+            elif s.cls_name is None and "." not in s.local_key and not s.name.startswith("_") and s.name not in seen_n:
+                seen_n.add(s.name)
+                items.append((s.start_line, s.name))
+        items.sort(key=lambda x: (x[0], x[1]))
+        return [nm for _, nm in items]
+
+    def _base_file_hdr(f: IRFile) -> str:
+        if f.line_count > 0:
+            return "F %s (%d sym, %dL)" % (f.rel_path, len(f.symbols), f.line_count)
+        return "F %s (%d sym)" % (f.rel_path, len(f.symbols))
+
+    base_skel_lines = [_base_file_hdr(f) for f in selected_files]
+    base_skel_bytes = len("\n".join(base_skel_lines).encode("utf-8"))
+    if not files_only and base_skel_bytes <= int(body_budget * 0.58):
+        # Allocate up to 62% of body_budget to file headers + public top-level symbol previews (water-filled)
+        pub_lists = [_public_toplevel_names(f) for f in selected_files]
+        preview_needs = [
+            (len((",".join(pl)).encode("utf-8")) + 3) if pl else 0
+            for pl in pub_lists
+        ]
+        # Give up to 78% of body_budget to headers+public index when a package has many public symbols (keeps >=22% for hot full lines)
+        preview_share = 0.78 if (base_skel_bytes + sum(preview_needs)) > int(body_budget * 0.62) else 0.62
+        preview_pool = max(0, int(body_budget * preview_share) - base_skel_bytes)
+        # Water-fill preview_pool across files that have public top-level symbols
+        alloc_prev = [0] * len(selected_files)
+        rem_idx = [i for i, need in enumerate(preview_needs) if need > 0]
+        rem_p = preview_pool
+        while rem_idx and rem_p > 0:
+            fair = max(16, rem_p // len(rem_idx))
+            settled = [i for i in rem_idx if preview_needs[i] <= fair]
+            if not settled:
+                per = rem_p // len(rem_idx)
+                for i in rem_idx:
+                    alloc_prev[i] = per
+                break
+            for i in settled:
+                alloc_prev[i] = preview_needs[i]
+                rem_p = max(0, rem_p - preview_needs[i])
+            rem_idx = [i for i in rem_idx if i not in settled]
+
+        tier2_headers: Dict[str, str] = {}
+        skel_bytes = 0
+        for idx_f, f in enumerate(selected_files):
+            hdr = base_skel_lines[idx_f]
+            pl = pub_lists[idx_f]
+            p_cap = alloc_prev[idx_f]
+            if pl and p_cap >= 8:
+                picked_n: List[str] = []
+                used_n = 3  # " []"
+                for nm in pl:
+                    add_b = len(nm.encode("utf-8")) + (1 if picked_n else 0)
+                    reserve_more = 6 if len(picked_n) + 1 < len(pl) else 0
+                    if used_n + add_b + reserve_more <= p_cap or not picked_n:
+                        picked_n.append(nm)
+                        used_n += add_b
+                    else:
+                        break
+                extra_n = len(pl) - len(picked_n)
+                suffix_n = (",+%d" % extra_n) if extra_n > 0 else ""
+                hdr += " [" + ",".join(picked_n) + suffix_n + "]"
+            elif not pl and f.file_summary:
+                hdr += " | " + telegraphic(f.file_summary, max_words=10)
+            tier2_headers[f.rel_path] = hdr
+            skel_bytes += len(hdr.encode("utf-8")) + 1
+
+        rem = max(0, body_budget - skel_bytes - 90)
+        # Rank symbols globally by query relevance + hotness (prefer non-nested over deep closures)
+        ranked_syms: List[Tuple[int, int, int, str, IRSymbol]] = []
         for f in selected_files:
             for s in f.symbols:
                 qboost = 100 if (selected_sym_ids and s.sym_id in selected_sym_ids) else 0
-                ranked_syms.append((-(qboost + s.hotness), s.start_line, f.rel_path, s))
-        ranked_syms.sort(key=lambda x: (x[0], x[2], x[1]))
+                nested_pen = 1 if (s.cls_name is None and "." in s.local_key) else 0
+                ranked_syms.append((nested_pen, -(qboost + s.hotness), s.start_line, f.rel_path, s))
+        ranked_syms.sort(key=lambda x: (x[0], x[1], x[3], x[2]))
 
         picked_by_file: Dict[str, List[IRSymbol]] = {}
         used = 0
         omitted = 0
-        for _, _, rp, sym in ranked_syms:
+        for _, _, _, rp, sym in ranked_syms:
             ln = format_symbol_line(sym)
             need = len(ln.encode("utf-8")) + 1
             if used + need <= rem:
@@ -598,7 +682,7 @@ def render_ir(
 
         out_lines: List[str] = []
         for f in selected_files:
-            out_lines.append(format_file_header(f))
+            out_lines.append(tier2_headers[f.rel_path])
             for s in sorted(picked_by_file.get(f.rel_path, []), key=lambda x: x.start_line):
                 out_lines.append(format_symbol_line(s))
             if used + 80 <= rem:

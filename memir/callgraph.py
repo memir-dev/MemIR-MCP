@@ -208,9 +208,32 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
         direct = mod_to_file.get(mod_tok)
         if direct is not None and rel_to_lang_fam.get(direct.rel_path) == caller_fam:
             return direct
+        slash_tok = mod_tok.replace("\\", "/").replace(".", "/").strip("/").lower()
+        if slash_tok:
+            direct_slash = mod_to_file.get(slash_tok)
+            if direct_slash is not None and rel_to_lang_fam.get(direct_slash.rel_path) == caller_fam:
+                return direct_slash
+            exact_low = [cf for cf in mod_to_files_low.get(slash_tok, []) if rel_to_lang_fam.get(cf.rel_path) == caller_fam]
+            if len(exact_low) == 1:
+                return exact_low[0]
         tail = mod_tok.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[-1].lower()
         cands = [cf for cf in mod_to_files_low.get(tail, []) if rel_to_lang_fam.get(cf.rel_path) == caller_fam]
-        return cands[0] if len(cands) == 1 else None
+        if len(cands) == 1:
+            return cands[0]
+        if len(cands) > 1 and slash_tok:
+            sfx = "/" + slash_tok + "."
+            sfx_init = "/" + slash_tok + "/__init__."
+            narrow = [
+                cf for cf in cands
+                if cf.mod_key.lower() == slash_tok
+                or cf.mod_key.lower().endswith("/" + slash_tok)
+                or cf.rel_path.replace("\\", "/").lower().startswith(slash_tok + ".")
+                or sfx in ("/" + cf.rel_path.replace("\\", "/").lower())
+                or sfx_init in ("/" + cf.rel_path.replace("\\", "/").lower())
+            ]
+            if len(narrow) == 1:
+                return narrow[0]
+        return None
 
     # Clear existing edges before resolving
     for s in by_id.values():
@@ -235,6 +258,36 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                 out_c = [c for c in out_c if not rel_is_test_mock.get(c.rel_path, False)]
             return out_c
 
+        def _resolve_base_method(cls_key: str, method_name: str) -> Optional[IRSymbol]:
+            bases = (f.class_bases or {}).get(cls_key) or (f.class_bases or {}).get(cls_key.rsplit(".", 1)[-1]) or []
+            for base_ref in bases:
+                b_short = base_ref.rsplit(".", 1)[-1]
+                hit = by_file_cls_method.get((f.rel_path, b_short, method_name))
+                if hit is not None:
+                    return hit
+                al = aliases.get(base_ref) or aliases.get(b_short)
+                if al:
+                    al_mod = al
+                    if "." in al and al.rsplit(".", 1)[-1] == b_short:
+                        al_mod = al.rsplit(".", 1)[0]
+                    amf = _find_module_by_token(al_mod, ffam)
+                    if amf is not None:
+                        hit = by_file_cls_method.get((amf.rel_path, b_short, method_name))
+                        if hit is not None:
+                            return hit
+                cands_b = _filter_cands(by_local.get("%s.%s" % (b_short, method_name), []))
+                if len(cands_b) == 1:
+                    return cands_b[0]
+                if len(cands_b) > 1 and imp_tokens:
+                    imp_b = [
+                        c for c in cands_b
+                        if c.sym_id.split(":", 1)[0].rsplit("/", 1)[-1].lower() in imp_tokens
+                        or (c.cls_name and c.cls_name.lower() in imp_tokens)
+                    ]
+                    if len(imp_b) == 1:
+                        return imp_b[0]
+            return None
+
         for s in f.symbols:
             resolved_out: List[str] = []
             seen_out = set()
@@ -257,9 +310,13 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                     # Skip stdlib/engine API receivers (os.clock, TweenService:Create, Debris:AddItem, table.insert, etc.)
                     if target is None and not aliased_mod and left_head in _STDLIB_RECEIVERS:
                         continue
-                    # 1. self.m / this.m / cls.m -> exact same-class method
+                    # 1. super.m -> base class method; self.m / this.m / cls.m -> same-class or inherited method
+                    if target is None and left == "super" and s.cls_name:
+                        target = _resolve_base_method(s.cls_name, right)
                     if target is None and left in ("self", "this", "cls") and s.cls_name:
                         target = by_file_cls_method.get((f.rel_path, s.cls_name, right))
+                        if target is None:
+                            target = _resolve_base_method(s.cls_name, right)
                     # 2. Class.method exact local match (same lang family; prod ignores unimported test mocks)
                     if target is None:
                         cands = _filter_cands(by_local.get("%s.%s" % (left_head, right), []))
@@ -299,11 +356,15 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                             cands_al = _filter_cands(by_name.get(al_sym, []), allow_test_from_prod=True)
                             if len(cands_al) == 1:
                                 target = cands_al[0]
-                    # 1. Same file first
+                    # 1. Same file first (prefer top-level over nested closure if multiple share bare name)
                     if target is None:
                         same = by_file_name.get((f.rel_path, raw), [])
                         if len(same) == 1:
                             target = same[0]
+                        elif len(same) > 1:
+                            top_same = [c for c in same if "." not in c.local_key]
+                            if len(top_same) == 1:
+                                target = top_same[0]
                     # 2. Imported module / symbol disambiguation (same lang family, prod excludes test/mock unless imported)
                     if target is None:
                         cands = _filter_cands(by_name.get(raw, []))
@@ -348,9 +409,18 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
 
 
 _LINE_SPEC_RE = re.compile(r"^(.+):(\d+)(?:-(\d+))?$")
+_SLICE_HDR_RE = re.compile(r"^#\s+(.+?)\s+L(\d+)-(\d+)\s+\(of\s+(\d+)\)")
+_SLICE_TRUNC_RE = re.compile(r"^\[truncated at L(\d+); (\d+) more lines — call with (.+?):(\d+)-(\d+) or ")
+_SLICE_LN_RE = re.compile(r"^(\d+):")
 
 
-def _format_slice_lines(root_abs: str, full: str, start: int, end: int) -> str:
+def _format_slice_lines(
+    root_abs: str,
+    full: str,
+    start: int,
+    end: int,
+    sym_end: Optional[int] = None,
+) -> str:
     try:
         with open(full, "r", encoding="utf-8", errors="replace") as fh:
             lines = fh.readlines()
@@ -363,7 +433,66 @@ def _format_slice_lines(root_abs: str, full: str, start: int, end: int) -> str:
     out = ["# %s L%d-%d (of %d)" % (rel_disp, s_idx, e_idx, total)]
     for i in range(s_idx, e_idx + 1):
         out.append("%d: %s" % (i, lines[i - 1].rstrip("\r\n")))
+    if sym_end is not None and total:
+        full_sym_end = min(sym_end, total)
+        if e_idx < full_sym_end:
+            rem = full_sym_end - e_idx
+            needed = full_sym_end - s_idx + 1
+            out.append(
+                "[truncated at L%d; %d more lines — call with %s:%d-%d or max_lines=%d]"
+                % (e_idx, rem, rel_disp, e_idx + 1, full_sym_end, needed)
+            )
     return "\n".join(out)
+
+
+def cap_slice_to_bytes(text: str, max_bytes: int) -> str:
+    """Cap a formatted slice to <= max_bytes UTF-8 with an explicit line-aware truncation note."""
+    from .syntax import slice_utf8_bytes
+
+    if max_bytes <= 0:
+        return ""
+    if len(text.encode("utf-8", "replace")) <= max_bytes:
+        return text
+    lines = text.splitlines()
+    if not lines:
+        return slice_utf8_bytes(text, max_bytes)
+    hm = _SLICE_HDR_RE.match(lines[0])
+    if not hm:
+        return slice_utf8_bytes(text, max_bytes)
+    rel_disp = hm.group(1)
+    s_idx = int(hm.group(2))
+    full_end = int(hm.group(3))
+    tm = _SLICE_TRUNC_RE.match(lines[-1])
+    if tm:
+        full_end = max(full_end, int(tm.group(5)))
+        lines = lines[:-1]
+
+    sample_note = "\n[truncated at L%d; %d more lines — call with %s:%d-%d or max_chars=24000]" % (
+        full_end, full_end, rel_disp, full_end, full_end
+    )
+    budget = max(80, max_bytes - len(sample_note.encode("utf-8")))
+    kept = [lines[0]]
+    used = len(lines[0].encode("utf-8", "replace"))
+    last_ln = s_idx
+    for ln in lines[1:]:
+        need = len(ln.encode("utf-8", "replace")) + 1
+        if used + need > budget:
+            break
+        kept.append(ln)
+        used += need
+        lm = _SLICE_LN_RE.match(ln)
+        if lm:
+            last_ln = int(lm.group(1))
+    rem = max(1, full_end - last_ln)
+    next_s = min(full_end, last_ln + 1)
+    kept.append(
+        "[truncated at L%d; %d more lines — call with %s:%d-%d or max_chars=24000]"
+        % (last_ln, rem, rel_disp, next_s, full_end)
+    )
+    out = "\n".join(kept)
+    if len(out.encode("utf-8", "replace")) > max_bytes:
+        return slice_utf8_bytes(out, max_bytes)
+    return out
 
 
 def split_file_and_symbol_spec(target: str) -> Optional[Tuple[str, str]]:
@@ -388,12 +517,18 @@ def _match_symbol_in_file(symbols: List[IRSymbol], sym_part: str) -> Tuple[Optio
     if len(exact_local) == 1:
         return exact_local[0], None
     if len(exact_local) > 1:
+        # Conditional if/else redefinitions share identical local_key; return first rather than spurious ambiguity
+        if len({s.local_key for s in exact_local}) == 1:
+            return exact_local[0], None
         return None, "Ambiguous symbol %r; specify one of: %s" % (sym_part, ", ".join(s.local_key for s in exact_local[:6]))
 
     exact_name = [s for s in symbols if s.name == sym_part]
     if len(exact_name) == 1:
         return exact_name[0], None
     if len(exact_name) > 1:
+        top_exact = [s for s in exact_name if "." not in s.local_key]
+        if len(top_exact) == 1:
+            return top_exact[0], None
         return None, "Ambiguous symbol %r; specify one of: %s" % (sym_part, ", ".join(s.local_key for s in exact_name[:6]))
 
     s_low = sym_part.lower()
@@ -401,6 +536,8 @@ def _match_symbol_in_file(symbols: List[IRSymbol], sym_part: str) -> Tuple[Optio
     if len(ci_local) == 1:
         return ci_local[0], None
     if len(ci_local) > 1:
+        if len({s.local_key.lower() for s in ci_local}) == 1:
+            return ci_local[0], None
         return None, "Ambiguous symbol %r; specify one of: %s" % (sym_part, ", ".join(s.local_key for s in ci_local[:6]))
 
     ci_name = [s for s in symbols if s.name.lower() == s_low]
@@ -417,7 +554,7 @@ def _match_symbol_in_file(symbols: List[IRSymbol], sym_part: str) -> Tuple[Optio
     return None, None
 
 
-def try_fast_single_file_slice(root: str, target: str, max_lines: int = 120) -> Optional[str]:
+def try_fast_single_file_slice(root: str, target: str, max_lines: int = 200) -> Optional[str]:
     """O(1) single-file fast path for 'file:L1-L2' and 'path/to/file.ext:fn' (avoids full-repo scan)."""
     from .cache import ensure_within_root
     from .extractor import CODE_EXT_LANG, extract_file
@@ -469,23 +606,34 @@ def try_fast_single_file_slice(root: str, target: str, max_lines: int = 120) -> 
     hit, ambig_err = _match_symbol_in_file(ir_file.symbols, sym_part)
     if hit is not None:
         end = min(hit.end_line, hit.start_line + max_lines - 1)
-        return _format_slice_lines(root_abs, full, hit.start_line, end)
+        return _format_slice_lines(root_abs, full, hit.start_line, end, sym_end=hit.end_line)
     if ambig_err:
         return "[error] %s in %s" % (ambig_err, rel)
+    # Fallback: class with methods recorded in ir_file.class_spans
+    c_span = (ir_file.class_spans or {}).get(sym_part)
+    if c_span is None and ir_file.class_spans:
+        s_low = sym_part.lower()
+        ci_cls = [sp for ck, sp in ir_file.class_spans.items() if ck.lower() == s_low]
+        if len(ci_cls) == 1:
+            c_span = ci_cls[0]
+    if c_span is not None:
+        c_start, c_end = c_span
+        end = min(c_end, c_start + max_lines - 1)
+        return _format_slice_lines(root_abs, full, c_start, end, sym_end=c_end)
     avail = ", ".join(s.local_key for s in ir_file.symbols[:8])
     return "[error] Symbol %r not found in %s%s" % (sym_part, rel, (" (available: %s)" % avail) if avail else "")
 
 
-def resolve_slice_target(
+def _resolve_slice_target_full(
     root: str,
     target: str,
     by_id: Dict[str, IRSymbol],
-    max_lines: int = 120,
-) -> Tuple[Optional[str], int, int, Optional[str]]:
-    """Resolve 'path/to/file.py:10-40', 'path/to/file.py:fn', OR canonical symbol ID 'mod:Class.func'."""
+    max_lines: int = 200,
+) -> Tuple[Optional[str], int, int, Optional[int], Optional[str]]:
+    """Resolve slice target returning (rel_path, start, end, sym_end_or_None, err)."""
     t = (target or "").strip()
     if not t:
-        return None, 0, 0, "Empty slice target."
+        return None, 0, 0, None, "Empty slice target."
 
     # 1. Explicit file:line[-end] format
     m = _LINE_SPEC_RE.match(t)
@@ -493,13 +641,13 @@ def resolve_slice_target(
         p = m.group(1)
         s = max(1, int(m.group(2)))
         e = max(s, int(m.group(3))) if m.group(3) else min(s + 59, s + max_lines - 1)
-        return p, s, e, None
+        return p, s, e, None, None
 
     # 2. Exact canonical symbol ID (e.g. engine:WorkflowEngine.move_task)
     if t in by_id:
         sym = by_id[t]
         end = min(sym.end_line, sym.start_line + max_lines - 1)
-        return sym.rel_path, sym.start_line, end, None
+        return sym.rel_path, sym.start_line, end, sym.end_line, None
 
     # 2b. Relative file path + symbol name (e.g. src/core/engine.py:create_order or .github/ci.py:run)
     pair = split_file_and_symbol_spec(t)
@@ -514,33 +662,44 @@ def resolve_slice_target(
         if file_syms:
             hit, ambig_err = _match_symbol_in_file(file_syms, sym_part)
             if hit is not None:
-                return hit.rel_path, hit.start_line, min(hit.end_line, hit.start_line + max_lines - 1), None
+                return hit.rel_path, hit.start_line, min(hit.end_line, hit.start_line + max_lines - 1), hit.end_line, None
             if ambig_err:
-                return None, 0, 0, ambig_err
+                return None, 0, 0, None, ambig_err
 
     # 3. Suffix / case-insensitive unique match (e.g. WorkflowEngine.move_task or move_task)
     t_low = t.lower()
     exact_local = [s for s in by_id.values() if s.local_key.lower() == t_low or s.sym_id.lower() == t_low]
     if len(exact_local) == 1:
         sym = exact_local[0]
-        return sym.rel_path, sym.start_line, min(sym.end_line, sym.start_line + max_lines - 1), None
+        return sym.rel_path, sym.start_line, min(sym.end_line, sym.start_line + max_lines - 1), sym.end_line, None
 
     bare_hits = [s for s in by_id.values() if s.name.lower() == t_low]
     if len(bare_hits) == 1:
         sym = bare_hits[0]
-        return sym.rel_path, sym.start_line, min(sym.end_line, sym.start_line + max_lines - 1), None
+        return sym.rel_path, sym.start_line, min(sym.end_line, sym.start_line + max_lines - 1), sym.end_line, None
     if len(bare_hits) > 1 or len(exact_local) > 1:
         cands = (exact_local or bare_hits)[:6]
-        return None, 0, 0, "Ambiguous symbol %r; specify one of: %s" % (t, ", ".join(c.sym_id for c in cands))
+        return None, 0, 0, None, "Ambiguous symbol %r; specify one of: %s" % (t, ", ".join(c.sym_id for c in cands))
 
-    return None, 0, 0, "Symbol or range not found: %r" % (t,)
+    return None, 0, 0, None, "Symbol or range not found: %r" % (t,)
 
 
-def read_slice_text(root: str, target: str, by_id: Dict[str, IRSymbol], max_lines: int = 120) -> str:
+def resolve_slice_target(
+    root: str,
+    target: str,
+    by_id: Dict[str, IRSymbol],
+    max_lines: int = 200,
+) -> Tuple[Optional[str], int, int, Optional[str]]:
+    """Resolve 'path/to/file.py:10-40', 'path/to/file.py:fn', OR canonical symbol ID 'mod:Class.func'."""
+    rel, start, end, _sym_end, err = _resolve_slice_target_full(root, target, by_id, max_lines=max_lines)
+    return rel, start, end, err
+
+
+def read_slice_text(root: str, target: str, by_id: Dict[str, IRSymbol], max_lines: int = 200) -> str:
     """Read exact line range or canonical symbol body safely within workspace root (symlink & .git safe)."""
     from .cache import ensure_within_root
 
-    rel, start, end, err = resolve_slice_target(root, target, by_id, max_lines=max_lines)
+    rel, start, end, sym_end, err = _resolve_slice_target_full(root, target, by_id, max_lines=max_lines)
     if err or not rel:
         return "[error] %s" % (err or "unresolved target")
     root_abs = os.path.abspath(root)
@@ -551,7 +710,7 @@ def read_slice_text(root: str, target: str, by_id: Dict[str, IRSymbol], max_line
         return "[error] %s" % msg
     if not os.path.isfile(full):
         return "[missing file] %s" % rel
-    return _format_slice_lines(root_abs, full, start, end)
+    return _format_slice_lines(root_abs, full, start, end, sym_end=sym_end)
 
 
 def allocate_waterfill_budgets(texts: List[str], max_chars: int, min_share: int = 350) -> List[int]:
@@ -582,7 +741,7 @@ def read_slices_batch(
     root: str,
     targets: List[str],
     by_id: Dict[str, IRSymbol],
-    max_lines: int = 120,
+    max_lines: int = 200,
     max_chars: int = 8800,
     precomputed: Optional[Dict[str, str]] = None,
 ) -> str:
@@ -602,7 +761,7 @@ def read_slices_batch(
         txt = pre.get(cleaned[0])
         if txt is None:
             txt = read_slice_text(root, cleaned[0], by_id, max_lines=max_lines)
-        return slice_utf8_bytes(txt, max_chars)
+        return cap_slice_to_bytes(txt, max_chars)
 
     raw_texts: List[str] = []
     for tgt in cleaned[:12]:
@@ -611,10 +770,7 @@ def read_slices_batch(
             txt = read_slice_text(root, tgt, by_id, max_lines=max_lines)
         raw_texts.append(txt)
     budgets = allocate_waterfill_budgets(raw_texts, max_chars=max_chars, min_share=350)
-    blocks = [
-        slice_utf8_bytes(txt, cap, suffix="\n... [slice capped; pass max_chars=24000 for longer body]")
-        for txt, cap in zip(raw_texts, budgets)
-    ]
+    blocks = [cap_slice_to_bytes(txt, cap) for txt, cap in zip(raw_texts, budgets)]
     return slice_utf8_bytes("\n\n".join(blocks), max_chars)
 
 
@@ -752,13 +908,26 @@ def _strip_comments_and_strings_lines(lines: List[str], lang: str) -> List[str]:
     return out
 
 
+def _enclosing_symbol_id(symbols: List[IRSymbol], lineno: int) -> str:
+    """Pick the innermost enclosing symbol (preferring fn over cls, smallest span)."""
+    best: Optional[IRSymbol] = None
+    best_key: Optional[Tuple[int, int, int]] = None
+    for s in symbols:
+        if s.start_line <= lineno <= s.end_line:
+            cand_key = (0 if s.kind == "fn" else 1, s.end_line - s.start_line, -s.start_line)
+            if best_key is None or cand_key < best_key:
+                best = s
+                best_key = cand_key
+    return best.sym_id if best is not None else ""
+
+
 def find_caller_sites(
     root: str,
     files: List[IRFile],
     by_id: Dict[str, IRSymbol],
     target: str,
     max_chars: int = 7800,
-    max_sites: int = 40,
+    max_sites: Optional[int] = None,
 ) -> str:
     """Find exact call-site file paths, line numbers, enclosing symbols, and snippets for target (comment/docstring-free)."""
     from .cache import ensure_within_root
@@ -773,6 +942,19 @@ def find_caller_sites(
     if t in by_id:
         defs = [by_id[t]]
     else:
+        pair = split_file_and_symbol_spec(t)
+        if pair:
+            fp, sp = pair
+            norm_fp = re.sub(r"^(?:\./)+", "", fp.replace("\\", "/")).lstrip("/").lower()
+            fsyms = [
+                s for s in by_id.values()
+                if s.rel_path.replace("\\", "/").lower() == norm_fp
+                or s.rel_path.replace("\\", "/").lower().endswith("/" + norm_fp)
+            ]
+            hit, _ = _match_symbol_in_file(fsyms, sp)
+            if hit is not None:
+                defs = [hit]
+    if not defs:
         t_low = t.lower()
         exact = [s for s in by_id.values() if s.sym_id.lower() == t_low or s.local_key.lower() == t_low]
         if exact:
@@ -783,18 +965,108 @@ def find_caller_sites(
 
     bare_name = defs[0].name if defs else t.rsplit(":", 1)[-1].rsplit(".", 1)[-1]
     def_spans = {(d.rel_path, d.start_line) for d in defs}
+    def_files = {d.rel_path for d in defs}
     rel_to_fam = {f.rel_path: _lang_family(f.lang) for f in files}
     def_fams = {rel_to_fam[d.rel_path] for d in defs if d.rel_path in rel_to_fam}
+    is_module_fn = bool(defs) and all(d.cls_name is None and d.kind == "fn" for d in defs)
+
+    _generic_path_segs = {"src", "lib", "app", "pkg", "packages", "tests", "test", "__init__"}
+    def_leaf_mod_tokens: Set[str] = set()
+    def_pkg_mod_tokens: Set[str] = set()
+    def_cls_tokens: Set[str] = set()
+    for d in defs:
+        mod_short = d.sym_id.split(":", 1)[0].rsplit("/", 1)[-1].lower()
+        if mod_short and mod_short not in _generic_path_segs:
+            def_leaf_mod_tokens.add(mod_short)
+            def_pkg_mod_tokens.add(mod_short)
+        parts = d.rel_path.replace("\\", "/").split("/")
+        stem = os.path.splitext(parts[-1])[0].lower()
+        if stem and stem not in _generic_path_segs:
+            def_leaf_mod_tokens.add(stem)
+            def_pkg_mod_tokens.add(stem)
+        # Immediate parent package only (e.g. 'requests' for src/requests/api.py -> requests.request)
+        if len(parts) >= 2:
+            parent_seg = parts[-2].lower()
+            if parent_seg and parent_seg not in _generic_path_segs:
+                def_pkg_mod_tokens.add(parent_seg)
+        if d.cls_name:
+            def_cls_tokens.add(d.cls_name.rsplit(".", 1)[-1].lower())
+
     call_re = re.compile(r"(?:\b|[.:])" + re.escape(bare_name) + r"\s*\(")
+    attr_call_re = re.compile(r"([A-Za-z_][\w.]*)\s*[.:]\s*" + re.escape(bare_name) + r"\s*\(")
     def_kw_re = re.compile(r"^\s*(?:async\s+)?(?:def|function|local\s+function|func|fn|class)\b")
 
     root_abs = os.path.abspath(root)
-    sites_by_file: Dict[str, List[Tuple[int, str, str]]] = {}
+    # Per-file collected raw sites: list of (lineno, enclosing, snip, recv, call_tier)
+    sites_by_file: Dict[str, List[Tuple[int, str, str, str, int]]] = {}
     total_sites = 0
 
     for f in files:
         if def_fams and _lang_family(f.lang) not in def_fams:
             continue
+
+        # Fast path: Python AST call-site index collected once during extract_file (0 disk reads on non-matching files)
+        if f.call_sites is not None:
+            raw_hits = f.call_sites.get(bare_name)
+            if not raw_hits:
+                continue
+            try:
+                full = ensure_within_root(root_abs, f.rel_path, block_git=True)
+            except ValueError:
+                continue
+            try:
+                with open(full, "r", encoding="utf-8", errors="replace") as fh:
+                    lines = fh.read().splitlines()
+            except OSError:
+                continue
+
+            f_imp_tokens: Set[str] = set()
+            for imp in f.imports:
+                for tok in re.split(r"[./\\:]", imp):
+                    if tok:
+                        f_imp_tokens.add(tok.lower())
+            f_aliases = f.import_aliases or {}
+            in_def_file = f.rel_path in def_files
+            imports_target_cls = bool(def_cls_tokens and (f_imp_tokens & def_cls_tokens))
+            imports_target_mod = bool(def_leaf_mod_tokens and (f_imp_tokens & def_leaf_mod_tokens))
+            file_relevant = in_def_file or imports_target_cls or imports_target_mod
+
+            seen_ln_recv: Set[Tuple[int, str]] = set()
+            for lineno, recv in sorted(raw_hits):
+                if (f.rel_path, lineno) in def_spans:
+                    continue
+                if (lineno, recv) in seen_ln_recv:
+                    continue
+                seen_ln_recv.add((lineno, recv))
+                raw_ln = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+                stripped = raw_ln.strip()
+                enclosing = _enclosing_symbol_id(f.symbols, lineno)
+                snip = ascii_sanitize(stripped, allow_utf8_payload=True)
+                if len(snip) > 76:
+                    snip = snip[:73] + "..."
+
+                if is_module_fn:
+                    if not recv:
+                        call_tier = 0
+                    else:
+                        r_head = recv.split(".", 1)[0].lower()
+                        al_target = (f_aliases.get(recv) or f_aliases.get(recv.split(".", 1)[0]) or "").lower()
+                        al_toks = {tok for tok in re.split(r"[./\\:]", al_target) if tok}
+                        if r_head in def_pkg_mod_tokens or bool(al_toks & def_leaf_mod_tokens):
+                            call_tier = 1
+                        else:
+                            call_tier = 2
+                else:
+                    if file_relevant and not (not in_def_file and not imports_target_cls and recv in ("self", "cls", "super")):
+                        call_tier = 0
+                    else:
+                        call_tier = 1
+
+                sites_by_file.setdefault(f.rel_path, []).append((lineno, enclosing, snip, recv, call_tier))
+                total_sites += 1
+            continue
+
+        # Fallback path (non-Python files or IRFile loaded without AST call_sites)
         try:
             full = ensure_within_root(root_abs, f.rel_path, block_git=True)
         except ValueError:
@@ -814,16 +1086,26 @@ def find_caller_sites(
         if py_hit_lines is None:
             clean_lines = _strip_comments_and_strings_lines(lines, f.lang)
 
-        # Map line -> enclosing symbol quickly
+        f_imp_tokens = set()
+        for imp in f.imports:
+            for tok in re.split(r"[./\\:]", imp):
+                if tok:
+                    f_imp_tokens.add(tok.lower())
+        file_relevant = (
+            f.rel_path in def_files
+            or bool(def_cls_tokens and (f_imp_tokens & def_cls_tokens))
+            or bool(def_leaf_mod_tokens and (f_imp_tokens & def_leaf_mod_tokens))
+        )
+
         for idx, raw_ln in enumerate(lines):
             lineno = idx + 1
             if (f.rel_path, lineno) in def_spans:
                 continue
+            code_ln = clean_lines[idx] if clean_lines is not None else raw_ln
             if py_hit_lines is not None:
                 if lineno not in py_hit_lines:
                     continue
             else:
-                code_ln = clean_lines[idx] if clean_lines is not None else raw_ln
                 if not code_ln.strip():
                     continue
                 if def_kw_re.match(code_ln) and bare_name in code_ln:
@@ -831,23 +1113,57 @@ def find_caller_sites(
                 if not call_re.search(code_ln):
                     continue
             stripped = raw_ln.strip()
-            enclosing = ""
-            for s in f.symbols:
-                if s.start_line <= lineno <= s.end_line:
-                    enclosing = s.sym_id
-                    break
+            enclosing = _enclosing_symbol_id(f.symbols, lineno)
             snip = ascii_sanitize(stripped, allow_utf8_payload=True)
-            if len(snip) > 96:
-                snip = snip[:93] + "..."
-            sites_by_file.setdefault(f.rel_path, []).append((lineno, enclosing, snip))
+            if len(snip) > 76:
+                snip = snip[:73] + "..."
+            am = attr_call_re.search(code_ln)
+            recv = am.group(1) if am else ""
+            if is_module_fn:
+                if not recv:
+                    call_tier = 0
+                elif recv.split(".", 1)[0].lower() in def_pkg_mod_tokens:
+                    call_tier = 1
+                else:
+                    call_tier = 2
+            else:
+                call_tier = 0 if file_relevant else 1
+            sites_by_file.setdefault(f.rel_path, []).append((lineno, enclosing, snip, recv, call_tier))
             total_sites += 1
 
-    # Production files before test files, then higher site count
-    ordered_files = sorted(
-        sites_by_file.items(),
-        key=lambda kv: (1 if ("test" in kv[0].lower() or "spec" in kv[0].lower()) else 0, -len(kv[1]), kv[0]),
-    )
-    prod_files = sum(1 for rp, _ in ordered_files if "test" not in rp.lower() and "spec" not in rp.lower())
+    # Collapse repeated call sites inside the same (file, enclosing_symbol, call_tier) so one line covers each caller symbol
+    # Entry tuple: (call_tier, is_test, -file_tier_count, rp, lineno, enclosing, snip, recv, extra_in_sym)
+    collapsed_entries: List[Tuple[int, int, int, str, int, str, str, str, int]] = []
+    for rp, slist in sites_by_file.items():
+        is_test = 1 if _is_test_or_mock_path(rp) else 0
+        # Count distinct sites per tier in this file for stable ordering
+        tier_counts: Dict[int, int] = {}
+        for _, _, _, _, ct in slist:
+            tier_counts[ct] = tier_counts.get(ct, 0) + 1
+
+        grouped: Dict[Tuple[str, int], List[Tuple[int, str, str, str, int]]] = {}
+        order_keys: List[Tuple[str, int]] = []
+        mod_seq = 0
+        for item in slist:
+            lineno, enc, snip, recv, ct = item
+            if enc:
+                gk = (enc, ct)
+            else:
+                mod_seq += 1
+                gk = ("<mod:%d>" % mod_seq, ct)
+            if gk not in grouped:
+                grouped[gk] = []
+                order_keys.append(gk)
+            grouped[gk].append(item)
+
+        for gk in order_keys:
+            items = grouped[gk]
+            first_ln, enc, snip, recv, ct = items[0]
+            extra = len(items) - 1
+            collapsed_entries.append((ct, is_test, -tier_counts.get(ct, 1), rp, first_ln, enc, snip, recv, extra))
+
+    collapsed_entries.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+    prod_files = sum(1 for rp in sites_by_file if not _is_test_or_mock_path(rp))
 
     out: List[str] = []
     for d in defs[:4]:
@@ -856,22 +1172,35 @@ def find_caller_sites(
         out.append("def %s (%s L%d-%d of %dL) (%s)" % (d.sym_id, d.rel_path, d.start_line, d.end_line, lc, d.args))
     out.append(
         "callers %s (%d files [%d prod], %d sites) [static heuristic; verify dynamic dispatch/aliases via tests]:"
-        % (bare_name, len(ordered_files), prod_files, total_sites)
+        % (bare_name, len(sites_by_file), prod_files, total_sites)
     )
-    shown = 0
-    for rp, slist in ordered_files:
-        for lineno, enc, snip in slist[:3]:
-            if shown >= max_sites:
-                break
-            enc_tag = (" [%s]" % enc) if enc else ""
-            out.append("  %s:%d%s %s" % (rp, lineno, enc_tag, snip))
-            shown += 1
-        if len(slist) > 3 and shown < max_sites:
-            out.append("  %s (+%d more sites in file)" % (rp, len(slist) - 3))
-        if shown >= max_sites:
+
+    used_bytes = sum(len(ln.encode("utf-8", "replace")) + 1 for ln in out)
+    footer_reserve = 56
+    budget = max(200, int(max_chars or 7800) - footer_reserve)
+    shown_lines = 0
+    covered_sites = 0
+
+    for ct, _is_t, _neg_c, rp, lineno, enc, snip, recv, extra in collapsed_entries:
+        if max_sites is not None and shown_lines >= max_sites:
             break
-    if total_sites > shown:
-        out.append("# +%d more call sites omitted" % (total_sites - shown))
+        enc_tag = (" [%s]" % enc) if enc else ""
+        attr_tag = ""
+        if is_module_fn and recv:
+            recv_disp = recv if recv != "." else "<expr>"
+            attr_tag = " (attr: %s.%s)" % (recv_disp, bare_name)
+        more_tag = (" (+%d)" % extra) if extra > 0 else ""
+        line = "  %s:%d%s%s %s%s" % (rp, lineno, enc_tag, attr_tag, snip, more_tag)
+        need = len(line.encode("utf-8", "replace")) + 1
+        if used_bytes + need > budget and shown_lines > 0:
+            break
+        out.append(line)
+        used_bytes += need
+        shown_lines += 1
+        covered_sites += 1 + extra
+
+    if total_sites > covered_sites:
+        out.append("# +%d more call sites omitted" % (total_sites - covered_sites))
     return slice_utf8_bytes("\n".join(out), max_chars)
 
 
@@ -996,7 +1325,7 @@ def find_impact_radius(
         for r in routes_hit[:12]:
             out.append("  route %s %s (%s L%d) > %s" % (r.method, r.path, r.rel_path, r.start_line, r.handler or "-"))
 
-    # Related test files to run for verification
+    # Related test files to run for verification (direct/transitive callers + test files importing target & calling it)
     test_files: List[str] = []
     seen_tf = set()
     for cid in test_h1 + [c2 for c2, _ in test_h2]:
@@ -1005,6 +1334,34 @@ def find_impact_radius(
         if rp not in seen_tf:
             seen_tf.add(rp)
             test_files.append(rp)
+    target_mod_toks: Set[str] = set()
+    target_bare_names: Set[str] = set()
+    for sym in primary:
+        target_bare_names.add(sym.name)
+        m_short = sym.sym_id.split(":", 1)[0].rsplit("/", 1)[-1].lower()
+        if m_short:
+            target_mod_toks.add(m_short)
+        if sym.cls_name:
+            target_mod_toks.add(sym.cls_name.rsplit(".", 1)[-1].lower())
+    for f in doc.files:
+        if f.rel_path in seen_tf or not _is_test_path(f.rel_path):
+            continue
+        f_imps = {tok.lower() for imp in f.imports for tok in re.split(r"[./\\:]", imp) if tok}
+        if not (f_imps & target_mod_toks):
+            continue
+        has_call = False
+        if f.call_sites is not None:
+            has_call = any(bn in f.call_sites for bn in target_bare_names)
+        else:
+            has_call = any(
+                any(rc == bn or rc.endswith("." + bn) for bn in target_bare_names)
+                for s in f.symbols for rc in s.raw_calls
+            )
+        if not has_call:
+            has_call = any(s.name in target_bare_names for s in f.symbols)
+        if has_call:
+            seen_tf.add(f.rel_path)
+            test_files.append(f.rel_path)
     if test_files:
         out.append("TESTS related (%d files):" % len(test_files))
         for tf in test_files[:12]:

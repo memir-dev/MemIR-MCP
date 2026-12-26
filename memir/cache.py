@@ -480,6 +480,8 @@ def _serialize_ir_file(f: IRFile, mtime_ns: int, size: int) -> Dict:
         "tb": [[t.name, [[fld.name, fld.type_name, list(fld.constraints)] for fld in t.fields]] for t in f.tables],
         "ui": [[u.name, u.props, u.state, list(u.targets), u.intent] for u in f.uis],
         "ev": [[e.name, bool(e.required), e.purpose] for e in f.envs],
+        "cb": {k: list(v) for k, v in (f.class_bases or {}).items()},
+        "cs": {k: [int(v[0]), int(v[1])] for k, v in (f.class_spans or {}).items()},
     }
 
 
@@ -546,6 +548,12 @@ def _deserialize_ir_file(rel_path: str, d: Dict) -> Optional[Tuple[int, int, IRF
             tables=tables,
             uis=uis,
             envs=envs,
+            class_bases={str(k): [str(x) for x in (v or [])] for k, v in (d.get("cb") or {}).items()},
+            class_spans={
+                str(k): (int(v[0]), int(v[1]))
+                for k, v in (d.get("cs") or {}).items()
+                if isinstance(v, list) and len(v) == 2
+            },
         )
         return mtime_ns, size, irf
     except Exception:

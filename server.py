@@ -1350,7 +1350,7 @@ def do_cm_read(args, default_session=None):
                 return text_result("op='slices' requires 'ranges' (or 'slices' alias, e.g. ['src/a.py:1-40'] or ['mod:Class.fn']) or 'paths'.", True)
             chunks = []
             cap = effective_cap
-            sym_max_lines = max(120, min(400, cap // 45)) if cap > DEFAULT_MAX_CHARS else 120
+            sym_max_lines = max(120, min(400, cap // 45))
             if specs and symbol_targets:
                 spec_cap = max(400, cap // 2)
                 sym_cap = max(400, cap - spec_cap)

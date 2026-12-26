@@ -2673,24 +2673,40 @@ def _outline_python(text):
         tree_ast = ast.parse(text)
     except SyntaxError:
         return None
-    for node in tree_ast.body:
-        if isinstance(node, ast.ClassDef):
-            end = getattr(node, "end_lineno", node.lineno)
-            symbols.append((node.lineno, end, "class %s" % node.name))
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    prefix = "async def" if isinstance(item, ast.AsyncFunctionDef) else "def"
-                    iend = getattr(item, "end_lineno", item.lineno)
-                    symbols.append((item.lineno, iend, "  %s %s(%s)" % (prefix, item.name, _format_py_args(item.args))))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-            end = getattr(node, "end_lineno", node.lineno)
-            symbols.append((node.lineno, end, "%s %s(%s)" % (prefix, node.name, _format_py_args(node.args))))
-        elif isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and (t.id.isupper() or t.id == "__all__"):
-                    end = getattr(node, "end_lineno", node.lineno)
-                    symbols.append((node.lineno, end, "const %s" % t.id))
+    try_star_cls = getattr(ast, "TryStar", None)
+    match_cls = getattr(ast, "Match", None)
+    ctrl_types = (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)
+    if try_star_cls is not None:
+        ctrl_types = ctrl_types + (try_star_cls,)
+
+    def _walk_stmts(stmts, in_class=False):
+        for node in stmts:
+            if isinstance(node, ast.ClassDef):
+                end = getattr(node, "end_lineno", node.lineno)
+                indent = "  " if in_class else ""
+                symbols.append((node.lineno, end, "%sclass %s" % (indent, node.name)))
+                _walk_stmts(node.body, in_class=True)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                end = getattr(node, "end_lineno", node.lineno)
+                indent = "  " if in_class else ""
+                symbols.append((node.lineno, end, "%s%s %s(%s)" % (indent, prefix, node.name, _format_py_args(node.args))))
+            elif not in_class and isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and (t.id.isupper() or t.id == "__all__"):
+                        end = getattr(node, "end_lineno", node.lineno)
+                        symbols.append((node.lineno, end, "const %s" % t.id))
+            elif isinstance(node, ctrl_types):
+                _walk_stmts(getattr(node, "body", ()), in_class=in_class)
+                for handler in getattr(node, "handlers", ()):
+                    _walk_stmts(getattr(handler, "body", ()), in_class=in_class)
+                _walk_stmts(getattr(node, "orelse", ()), in_class=in_class)
+                _walk_stmts(getattr(node, "finalbody", ()), in_class=in_class)
+            elif match_cls is not None and isinstance(node, match_cls):
+                for case in getattr(node, "cases", ()):
+                    _walk_stmts(getattr(case, "body", ()), in_class=in_class)
+
+    _walk_stmts(tree_ast.body, in_class=False)
     return symbols
 
 
@@ -3291,7 +3307,8 @@ def _plan_single_file_edit(spec, cwd_abs, allow_outside_cwd, want_diff):
         orig_mode = None
         orig_bytes = None
         if existed:
-            raw = open(abs_path, "rb").read()
+            with open(abs_path, "rb") as _fh:
+                raw = _fh.read()
             orig_bytes = raw
             has_bom = raw.startswith(b"\xef\xbb\xbf")
             old_text = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
@@ -3344,7 +3361,8 @@ def _plan_single_file_edit(spec, cwd_abs, allow_outside_cwd, want_diff):
     if not os.path.isfile(abs_path):
         raise ValueError("Target file does not exist: %s" % rel_path)
 
-    raw = open(abs_path, "rb").read()
+    with open(abs_path, "rb") as _fh:
+        raw = _fh.read()
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         raise ValueError("Refusing to edit UTF-16 file: %s" % rel_path)
     if b"\x00" in raw[:8192]:
@@ -4468,7 +4486,7 @@ def repo_map(root=".", paths=None, query=None, lod=0, files_only=False, max_char
     )
 
 
-def slice_symbol(target, root=".", max_lines=120, max_chars=7800):
+def slice_symbol(target, root=".", max_lines=200, max_chars=7800):
     """Read exact body for one or multiple canonical MemIR symbol IDs ('mod:Class.func') or 'file:start-end'."""
     m = _load_memir_module()
     if isinstance(target, (list, tuple)):

@@ -23,6 +23,7 @@ from .cache import (
 from .callgraph import (
     allocate_waterfill_budgets,
     build_callgraph,
+    cap_slice_to_bytes,
     find_caller_sites,
     find_impact_radius,
     read_slice_text,
@@ -281,12 +282,12 @@ def repo_map(
     return text
 
 
-def slice_target(root: str, target: str, max_lines: int = 120, max_chars: int = DEFAULT_MAX_CHARS) -> str:
+def slice_target(root: str, target: str, max_lines: int = 200, max_chars: int = DEFAULT_MAX_CHARS) -> str:
     """Read exact body for one or comma-separated symbol IDs ('mod:Class.func'), 'path/file.ext:fn', or 'file:start-end'."""
     return slice_targets(root, [target], max_lines=max_lines, max_chars=max_chars)
 
 
-def slice_targets(root: str, targets: Sequence[str], max_lines: int = 120, max_chars: int = DEFAULT_MAX_CHARS) -> str:
+def slice_targets(root: str, targets: Sequence[str], max_lines: int = 200, max_chars: int = DEFAULT_MAX_CHARS) -> str:
     """Read multiple symbol IDs, 'path/file.ext:fn', or 'file:L1-L2' ranges in 1 zero-spill call (single-file fast path)."""
     cleaned = []
     for raw in targets or []:
@@ -309,13 +310,10 @@ def slice_targets(root: str, targets: Sequence[str], max_lines: int = 120, max_c
 
     if not need_project:
         if len(cleaned) == 1:
-            return slice_utf8_bytes(fast_hits[cleaned[0]], max_chars)
+            return cap_slice_to_bytes(fast_hits[cleaned[0]], max_chars)
         raw_texts = [fast_hits[t] for t in cleaned[:12]]
         budgets = allocate_waterfill_budgets(raw_texts, max_chars=max_chars, min_share=350)
-        blocks = [
-            slice_utf8_bytes(txt, cap, suffix="\n... [slice capped; pass max_chars=24000 for longer body]")
-            for txt, cap in zip(raw_texts, budgets)
-        ]
+        blocks = [cap_slice_to_bytes(txt, cap) for txt, cap in zip(raw_texts, budgets)]
         return slice_utf8_bytes("\n\n".join(blocks), max_chars)
 
     _, by_id = extract_project(root)

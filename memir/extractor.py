@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import ast
+import collections
 import hashlib
 import json
 import os
@@ -167,7 +168,7 @@ def discover_files(root: str) -> Tuple[List[str], int]:
             st = os.stat(full)
         except OSError:
             continue
-        if st.st_size > MAX_FILE_BYTES or st.st_size == 0:
+        if st.st_size > MAX_FILE_BYTES or (st.st_size == 0 and base != "__init__.py"):
             continue
         _, ext = os.path.splitext(base)
         if ext in CODE_EXT_LANG:
@@ -194,6 +195,8 @@ def _py_dotted_name(node: ast.AST) -> str:
     if isinstance(node, ast.Attribute):
         base = _py_dotted_name(node.value)
         return (base + "." + node.attr) if base else node.attr
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super":
+        return "super"
     return ""
 
 
@@ -214,12 +217,24 @@ def _py_format_args(args: ast.arguments) -> str:
 
 
 def _py_scan_fn(node: ast.AST, name: str, need_hint: bool) -> Tuple[List[str], str]:
-    """Single-pass AST scan collecting unique outgoing calls + optional zero-token auto-hint."""
+    """Single-pass scope-aware AST scan collecting unique outgoing calls + optional zero-token auto-hint."""
     calls: List[str] = []
     seen_calls = set()
     has_raise = False
     cues: List[str] = []
-    for sub in ast.walk(node):
+    queue = collections.deque(getattr(node, "body", ()))
+    while queue:
+        sub = queue.popleft()
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            queue.extend(sub.decorator_list)
+            queue.extend(sub.args.defaults)
+            queue.extend(d for d in sub.args.kw_defaults if d is not None)
+            continue
+        if isinstance(sub, ast.ClassDef):
+            queue.extend(sub.decorator_list)
+            queue.extend(sub.bases)
+            queue.extend(kw.value for kw in sub.keywords)
+            continue
         if isinstance(sub, ast.Call):
             dn = _py_dotted_name(sub.func)
             if dn:
@@ -242,6 +257,7 @@ def _py_scan_fn(node: ast.AST, name: str, need_hint: bool) -> Tuple[List[str], s
                             cues.append("runs subprocess")
         elif need_hint and not has_raise and isinstance(sub, ast.Raise):
             has_raise = True
+        queue.extend(ast.iter_child_nodes(sub))
 
     if not need_hint:
         return calls, ""
@@ -251,6 +267,43 @@ def _py_scan_fn(node: ast.AST, name: str, need_hint: bool) -> Tuple[List[str], s
         return calls, ", ".join(cues[:2])
     parts = [p for p in name.lstrip("_").split("_") if p]
     return calls, (" ".join(parts[:4]) if len(parts) >= 2 else "")
+
+
+_PY_TRY_STAR_CLS = getattr(ast, "TryStar", None)
+_PY_MATCH_CLS = getattr(ast, "Match", None)
+_PY_CTRL_TYPES = (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While) + (
+    (_PY_TRY_STAR_CLS,) if _PY_TRY_STAR_CLS is not None else ()
+)
+
+
+def _py_iter_ctrl_blocks(node: ast.AST):
+    if isinstance(node, _PY_CTRL_TYPES):
+        body = getattr(node, "body", None)
+        if body:
+            yield body
+        for handler in getattr(node, "handlers", ()):
+            if handler.body:
+                yield handler.body
+        orelse = getattr(node, "orelse", None)
+        if orelse:
+            yield orelse
+        finalbody = getattr(node, "finalbody", None)
+        if finalbody:
+            yield finalbody
+    elif _PY_MATCH_CLS is not None and isinstance(node, _PY_MATCH_CLS):
+        for case in getattr(node, "cases", ()):
+            if case.body:
+                yield case.body
+
+
+def _py_has_methods_in_stmts(stmts) -> bool:
+    for item in stmts:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return True
+        for sub_block in _py_iter_ctrl_blocks(item):
+            if _py_has_methods_in_stmts(sub_block):
+                return True
+    return False
 
 
 def _extract_python(rel_path: str, text: str) -> IRFile:
@@ -271,26 +324,33 @@ def _extract_python(rel_path: str, text: str) -> IRFile:
     if mod_doc:
         irf.file_summary = telegraphic(mod_doc, max_words=12)
 
-    # Imports + alias map + __init__.py barrel re-exports
+    # Imports + alias map + __init__.py barrel re-exports (including conditional if/try blocks)
     is_pkg_init = os.path.basename(rel_path) == "__init__.py"
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                irf.imports.append(alias.name)
-                local_name = alias.asname or alias.name.split(".", 1)[0]
-                if local_name:
-                    irf.import_aliases[local_name] = alias.name
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            for alias in node.names:
-                full_imp = (mod + "." + alias.name).strip(".")
-                irf.imports.append(full_imp)
-                if alias.name != "*":
-                    local_name = alias.asname or alias.name
+
+    def _walk_imports(stmts) -> None:
+        for node in stmts:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    irf.imports.append(alias.name)
+                    local_name = alias.asname or alias.name.split(".", 1)[0]
                     if local_name:
-                        irf.import_aliases[local_name] = full_imp
-            if is_pkg_init and mod:
-                irf.reexports.append(mod)
+                        irf.import_aliases[local_name] = alias.name
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for alias in node.names:
+                    full_imp = (mod + "." + alias.name).strip(".")
+                    irf.imports.append(full_imp)
+                    if alias.name != "*":
+                        local_name = alias.asname or alias.name
+                        if local_name:
+                            irf.import_aliases[local_name] = full_imp
+                if is_pkg_init and mod:
+                    irf.reexports.append(mod)
+            else:
+                for sub_block in _py_iter_ctrl_blocks(node):
+                    _walk_imports(sub_block)
+
+    _walk_imports(tree.body)
     irf.sections = _extract_section_banners(lines, "python")
 
     # Env vars
@@ -301,91 +361,103 @@ def _extract_python(rel_path: str, text: str) -> IRFile:
             seen_env.add(v)
             irf.envs.append(IREnv(name=v, required=bool(m.group(2)), rel_path=rel_path))
 
-    # Top-level classes and functions
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            start = node.lineno
-            end = getattr(node, "end_lineno", start)
-            cdoc = ast.get_docstring(node) or ""
-            bases = ",".join(_py_dotted_name(b) for b in node.bases if _py_dotted_name(b))
-            body_lines = lines[start - 1:end]
+    # Top-level, conditional (if/try/with/for/while/match), and nested classes & functions
+    def _walk_defs(stmts, prefix: str = "", cls_qual: Optional[str] = None, depth: int = 0) -> None:
+        for node in stmts:
+            if isinstance(node, ast.ClassDef):
+                start = node.lineno
+                end = getattr(node, "end_lineno", start)
+                cdoc = ast.get_docstring(node) or ""
+                base_list = [_py_dotted_name(b) for b in node.bases if _py_dotted_name(b)]
+                bases = ",".join(base_list)
+                qual = "%s.%s" % (prefix, node.name) if prefix else node.name
+                irf.class_spans[qual] = (start, end)
+                if base_list:
+                    irf.class_bases[qual] = base_list
+                body_lines = lines[start - 1:end]
 
-            # Extract typed dataclass / model fields as T record
-            ann_fields: List[IRTableField] = []
-            is_model = any(
-                "dataclass" in _py_dotted_name(d).lower() for d in node.decorator_list
-            ) or any(
-                k in bases.lower() for k in ("basemodel", "model", "typeddict", "namedtuple")
-            )
-            for item in node.body:
-                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                    tstr = ast.unparse(item.annotation) if hasattr(ast, "unparse") else "any"
-                    tstr = re.sub(r"\s+", "", tstr)[:24]
-                    ann_fields.append(IRTableField(name=item.target.id, type_name=tstr))
-            if is_model and ann_fields:
-                irf.tables.append(IRTable(name=node.name, fields=ann_fields, rel_path=rel_path))
+                # Extract typed dataclass / model fields as T record
+                if depth <= 1:
+                    ann_fields: List[IRTableField] = []
+                    is_model = any(
+                        "dataclass" in _py_dotted_name(d).lower() for d in node.decorator_list
+                    ) or any(
+                        k in bases.lower() for k in ("basemodel", "model", "typeddict", "namedtuple")
+                    )
+                    for item in node.body:
+                        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                            tstr = ast.unparse(item.annotation) if hasattr(ast, "unparse") else "any"
+                            tstr = re.sub(r"\s+", "", tstr)[:24]
+                            ann_fields.append(IRTableField(name=item.target.id, type_name=tstr))
+                    if is_model and ann_fields:
+                        irf.tables.append(IRTable(name=node.name, fields=ann_fields, rel_path=rel_path))
 
-            methods = [n for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-            if not methods:
-                irf.symbols.append(IRSymbol(
-                    sym_id="",
-                    local_key=node.name,
-                    kind="cls",
-                    name=node.name,
-                    cls_name=None,
-                    rel_path=rel_path,
-                    start_line=start,
-                    end_line=end,
-                    bases=bases,
-                    docstring=telegraphic(cdoc, max_words=12),
-                    body_sha1=_sha1_lines(body_lines),
-                ))
-            for fn in methods:
-                fstart = fn.lineno
-                fend = getattr(fn, "end_lineno", fstart)
-                fdoc = ast.get_docstring(fn) or ""
-                fcalls, fhint = _py_scan_fn(fn, fn.name, need_hint=not fdoc)
-                local_k = "%s.%s" % (node.name, fn.name)
+                if not _py_has_methods_in_stmts(node.body):
+                    irf.symbols.append(IRSymbol(
+                        sym_id="",
+                        local_key=qual,
+                        kind="cls",
+                        name=node.name,
+                        cls_name=cls_qual,
+                        rel_path=rel_path,
+                        start_line=start,
+                        end_line=end,
+                        bases=bases,
+                        docstring=telegraphic(cdoc, max_words=12),
+                        body_sha1=_sha1_lines(body_lines),
+                    ))
+                if depth < 4:
+                    _walk_defs(node.body, prefix=qual, cls_qual=qual, depth=depth + 1)
+
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fstart = node.lineno
+                fend = getattr(node, "end_lineno", fstart)
+                fdoc = ast.get_docstring(node) or ""
+                fcalls, fhint = _py_scan_fn(node, node.name, need_hint=not fdoc)
+                qual = "%s.%s" % (prefix, node.name) if prefix else node.name
                 sym = IRSymbol(
                     sym_id="",
-                    local_key=local_k,
+                    local_key=qual,
                     kind="fn",
-                    name=fn.name,
-                    cls_name=node.name,
+                    name=node.name,
+                    cls_name=cls_qual,
                     rel_path=rel_path,
                     start_line=fstart,
                     end_line=fend,
-                    args=_py_format_args(fn.args),
+                    args=_py_format_args(node.args),
                     docstring=telegraphic(fdoc, max_words=12),
                     auto_hint=fhint,
                     body_sha1=_sha1_lines(lines[fstart - 1:fend]),
                     raw_calls=fcalls,
                 )
                 irf.symbols.append(sym)
-                _py_extract_routes_from_fn(fn, local_k, rel_path, lines, irf)
+                _py_extract_routes_from_fn(node, qual, rel_path, lines, irf)
+                if depth < 4:
+                    _walk_defs(node.body, prefix=qual, cls_qual=None, depth=depth + 1)
 
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            fstart = node.lineno
-            fend = getattr(node, "end_lineno", fstart)
-            fdoc = ast.get_docstring(node) or ""
-            fcalls, fhint = _py_scan_fn(node, node.name, need_hint=not fdoc)
-            sym = IRSymbol(
-                sym_id="",
-                local_key=node.name,
-                kind="fn",
-                name=node.name,
-                cls_name=None,
-                rel_path=rel_path,
-                start_line=fstart,
-                end_line=fend,
-                args=_py_format_args(node.args),
-                docstring=telegraphic(fdoc, max_words=12),
-                auto_hint=fhint,
-                body_sha1=_sha1_lines(lines[fstart - 1:fend]),
-                raw_calls=fcalls,
-            )
-            irf.symbols.append(sym)
-            _py_extract_routes_from_fn(node, node.name, rel_path, lines, irf)
+            else:
+                for sub_block in _py_iter_ctrl_blocks(node):
+                    _walk_defs(sub_block, prefix=prefix, cls_qual=cls_qual, depth=depth)
+
+    _walk_defs(tree.body)
+
+    # AST call-site index (bare_name -> [(lineno, receiver_str)]) for O(1) warm callers & bare vs attr ranking
+    call_sites: Dict[str, List[Tuple[int, str]]] = {}
+    for sub in ast.walk(tree):
+        if isinstance(sub, ast.Call):
+            fn_node = sub.func
+            if isinstance(fn_node, ast.Name):
+                bname = fn_node.id
+                recv = ""
+                ln = getattr(fn_node, "lineno", sub.lineno)
+            elif isinstance(fn_node, ast.Attribute):
+                bname = fn_node.attr
+                recv = _py_dotted_name(fn_node.value) or "."
+                ln = getattr(fn_node, "end_lineno", None) or getattr(fn_node, "lineno", sub.lineno)
+            else:
+                continue
+            call_sites.setdefault(bname, []).append((ln, recv))
+    irf.call_sites = call_sites
 
     return irf
 
@@ -1439,6 +1511,9 @@ def _clone_ir_file(f: IRFile) -> IRFile:
         tables=list(f.tables),
         uis=list(f.uis),
         envs=list(f.envs),
+        class_bases={k: list(v) for k, v in (f.class_bases or {}).items()},
+        class_spans=dict(f.class_spans or {}),
+        call_sites=f.call_sites,
     )
 
 
