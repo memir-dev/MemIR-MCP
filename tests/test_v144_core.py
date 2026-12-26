@@ -325,6 +325,223 @@ class TestV144CoreFixes(unittest.TestCase):
         self.assertIn("tests/test_base.py", mp_tests, mp_tests)
         self.assertNotIn("examples/tests/noise.py", mp_tests, mp_tests)
 
+    def test_r2a_extract_js_ts_indented_paren_in_class_no_crash(self):
+        _write(
+            self.repo,
+            "src/engine.ts",
+            "export class Engine<\n"
+            "  E extends Record<string, unknown> = {},\n"
+            "  S extends string = '/',\n"
+            "> {\n"
+            "  /**\n"
+            "   * Example with unbalanced brace and fake route in JSDoc:\n"
+            "   * app.get('/fake-doc-route', () => {\n"
+            "   */\n"
+            "  run(x: unknown) {\n"
+            "    (x as { ping(): void }).ping()\n"
+            "    (\n"
+            "      1 + 2\n"
+            "    )\n"
+            "    return true\n"
+            "  }\n\n"
+            "  route<\n"
+            "    SubPath extends string,\n"
+            "  >(\n"
+            "    path: SubPath\n"
+            "  ): void {\n"
+            "    return\n"
+            "  }\n\n"
+            "  fetch: (\n"
+            "    req: string,\n"
+            "    env?: Record<string, string> | {}\n"
+            "  ) => string = (req) => {\n"
+            "    return req\n"
+            "  }\n"
+            "}\n",
+        )
+        doc, by_id = memir.extract_project(str(self.repo))
+        self.assertEqual(len(doc.files), 1)
+        irf = doc.files[0]
+        # Must not crash on indented `(x as ...)` or `(\n 1 + 2 \n)` and must capture full class + methods
+        self.assertEqual(irf.class_spans.get("Engine"), (1, 31))
+        locals_found = {s.local_key for s in irf.symbols}
+        for expected in ("Engine.run", "Engine.route", "Engine.fetch"):
+            self.assertIn(expected, locals_found, locals_found)
+        # JSDoc example must not produce a phantom route
+        self.assertEqual(irf.routes, [])
+
+    def test_r2b_outline_js_ts_generics_multiline_arrows_typed_exports(self):
+        _write(
+            self.repo,
+            "src/modern.ts",
+            "export type Decoder = (str: string) => string\n"
+            "export type CoreOptions<E extends Record<string, unknown> = {}> = {\n"
+            "  /**\n"
+            "   * JSDoc with unbalanced brace: new Core({\n"
+            "   */\n"
+            "  strict?: boolean\n"
+            "} & (\n"
+            "  | { mode: 'a' }\n"
+            "  | { mode: 'b' }\n"
+            ")\n\n"
+            "export const TEXT_PLAIN: string = 'text/plain'\n\n"
+            "export function compose<E extends Record<string, unknown>>(x: E): E {\n"
+            "  return x\n"
+            "}\n\n"
+            "export const tryDecodeURI = (s: string): string => decodeURI(s)\n\n"
+            "export const mergePath: (...parts: string[]) => string = (\n"
+            "  a: string,\n"
+            "  b: string\n"
+            "): string => {\n"
+            "  return `${a}${\n"
+            "    b === '/' ? '' : `${b}`\n"
+            "  }`\n"
+            "}\n\n"
+            "export const hc = <T extends CoreOptions<Record<string, string>>>(\n"
+            "  baseUrl: string\n"
+            ") =>\n"
+            "  makeProxy(() => {\n"
+            "    return baseUrl\n"
+            "  })\n\n"
+            "class Core<\n"
+            "  S extends Record<string, unknown> = {},\n"
+            "> {\n"
+            "  get req(): string {\n"
+            "    return 'ok'\n"
+            "  }\n\n"
+            "  param<K extends string>(\n"
+            "    key: K\n"
+            "  ): string\n"
+            "  param(key?: string): string {\n"
+            "    return key || ''\n"
+            "  }\n\n"
+            "  #clone(): Core<S> {\n"
+            "    return this\n"
+            "  }\n\n"
+            "  fetch: (\n"
+            "    req: string\n"
+            "  ) => string = (req) => {\n"
+            "    return req\n"
+            "  }\n"
+            "}\n\n"
+            "export { Core as CoreBase }\n",
+        )
+        ol = cm_helpers.outline(["src/modern.ts"], root=str(self.repo))
+        for expected in (
+            "L1 type Decoder",
+            "L2-10 type CoreOptions",
+            "L12 const TEXT_PLAIN",
+            "L14-16 fn compose",
+            "L18 fn tryDecodeURI",
+            "L20-27 fn mergePath",
+            "L29-34 fn hc",
+            "L36-59 class Core",
+            "L39-41   get req",
+            "L46-48   fn param",
+            "L50-52   fn #clone",
+            "L54-58   fn fetch",
+            "L61 export CoreBase",
+        ):
+            self.assertIn(expected, ol, ol)
+        # Overload parameter `key: K` on L44 must NOT appear as a phantom symbol
+        self.assertNotIn("fn key", ol, ol)
+
+        # Slice accuracy on class, exported alias, template-literal arrow, and 1-line expression arrow
+        sl_core = cm_helpers.slice_symbol("src/modern.ts:Core", root=str(self.repo))
+        self.assertIn("# src/modern.ts L36-59", sl_core)
+        sl_alias = cm_helpers.slice_symbol("src/modern.ts:CoreBase", root=str(self.repo))
+        self.assertIn("# src/modern.ts L36-59", sl_alias)
+        sl_merge = cm_helpers.slice_symbol("src/modern.ts:mergePath", root=str(self.repo))
+        self.assertIn("# src/modern.ts L20-27", sl_merge)
+        sl_uri = cm_helpers.slice_symbol("src/modern.ts:tryDecodeURI", root=str(self.repo))
+        self.assertIn("# src/modern.ts L18-18", sl_uri)
+        sl_hc = cm_helpers.slice_symbol("src/modern.ts:hc", root=str(self.repo))
+        self.assertIn("# src/modern.ts L29-34", sl_hc)
+
+    def test_r2c_impact_overrides_reexports_module_calls_and_fixture_tests(self):
+        # 1. Inheritance hierarchy + template method + unrelated same-name class in another module
+        _write(self.repo, "pkg/__init__.py", "from .sub import compute_widget\n")
+        _write(self.repo, "pkg/sub/__init__.py", "from .worker import compute_widget\n")
+        _write(
+            self.repo,
+            "pkg/sub/worker.py",
+            "def compute_widget(x):\n"
+            "    return x * 2\n",
+        )
+        _write(
+            self.repo,
+            "pkg/api.py",
+            "def get(url):\n"
+            "    return url\n",
+        )
+        _write(
+            self.repo,
+            "pkg/client.py",
+            "from pkg.api import get\n"
+            "import pkg\n"
+            "def fetch_widget(url):\n"
+            "    u = get(url)\n"
+            "    return pkg.compute_widget(len(u))\n",
+        )
+        _write(
+            self.repo,
+            "pkg/bootstrap.py",
+            "from pkg import compute_widget\n"
+            "BOOT_VAL = compute_widget(7)\n",
+        )
+        _write(
+            self.repo,
+            "pkg/base_handler.py",
+            "class BaseHandler:\n"
+            "    def process_step(self, v):\n"
+            "        return v\n"
+            "    def dispatch(self, v):\n"
+            "        return self.process_step(v)\n",
+        )
+        _write(
+            self.repo,
+            "pkg/sub_handler.py",
+            "from pkg.base_handler import BaseHandler\n"
+            "class SubHandler(BaseHandler):\n"
+            "    def process_step(self, v):\n"
+            "        return super().process_step(v) + 1\n",
+        )
+        _write(
+            self.repo,
+            "other/unrelated_handler.py",
+            "class SubHandler:\n"
+            "    def process_step(self, v):\n"
+            "        return v\n"
+            "    def unrelated_caller(self, v):\n"
+            "        return self.process_step(v)\n",
+        )
+        _write(
+            self.repo,
+            "tests/test_fixture_widget.py",
+            "def test_via_fixture(app_client):\n"
+            "    assert app_client.compute_widget(3) == 6\n",
+        )
+
+        # (a) 2-hop barrel re-export + module-level caller + pytest-fixture test
+        imp_w = memir.find_impact(str(self.repo), "compute_widget")
+        self.assertIn("pkg/client.py", imp_w, imp_w)
+        self.assertIn("pkg/bootstrap.py (<module>)", imp_w, imp_w)
+        self.assertIn("tests/test_fixture_widget.py", imp_w, imp_w)
+
+        # (b) Builtin-name project symbol imported explicitly (`from pkg.api import get`)
+        imp_get = memir.find_impact(str(self.repo), "pkg/api.py:get")
+        self.assertIn("pkg/client.py", imp_get, imp_get)
+
+        # (c) Subclass override + ancestor template-method caller + no cross-file same-name class collision
+        imp_base = memir.find_impact(str(self.repo), "pkg/base_handler.py:BaseHandler.process_step")
+        self.assertIn("SUBCLASS OVERRIDES", imp_base, imp_base)
+        self.assertIn("sub_handler:SubHandler.process_step", imp_base, imp_base)
+        self.assertNotIn("unrelated_handler", imp_base, imp_base)
+
+        imp_sub = memir.find_impact(str(self.repo), "pkg/sub_handler.py:SubHandler.process_step")
+        self.assertIn("base_handler:BaseHandler.dispatch", imp_sub, imp_sub)
+        self.assertNotIn("unrelated_handler", imp_sub, imp_sub)
+
     def test_hard_invariants_helpers_and_tools_list_bytes(self):
         self.assertEqual(len(cm_helpers.get_helpers()), 27)
         expected_sizes = {"split": 2866, "readonly": 1238}

@@ -344,8 +344,13 @@ def _extract_python(rel_path: str, text: str) -> IRFile:
                         local_name = alias.asname or alias.name
                         if local_name:
                             irf.import_aliases[local_name] = full_imp
-                if is_pkg_init and mod:
-                    irf.reexports.append(mod)
+                if is_pkg_init:
+                    if mod:
+                        irf.reexports.append(mod)
+                    else:
+                        for alias in node.names:
+                            if alias.name and alias.name != "*":
+                                irf.reexports.append(alias.name)
             else:
                 for sub_block in _py_iter_ctrl_blocks(node):
                     _walk_imports(sub_block)
@@ -510,17 +515,17 @@ _JS_IMPORT_CLAUSE_RE = re.compile(r"""^\s*import\s+(.+?)\s+from\s+["']([^"']+)["
 _JS_REQUIRE_ALIAS_RE = re.compile(r"""^\s*(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*require\(\s*["']([^"']+)["']\s*\)""")
 _JS_REEXPORT_RE = re.compile(r"""^\s*export\s+(?:\*|\{[^}]*\})\s+from\s+["']([^"']+)["']""")
 _JS_ENV_RE = re.compile(r"\bprocess\.env\.([A-Z][A-Z0-9_]+)\b")
-_JS_CLASS_RE = re.compile(r"^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_]\w*)(?:\s+extends\s+([A-Za-z_]\w*))?")
+_JS_CLASS_RE = re.compile(r"^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)(?:<[^>]*>)?(?:\s+extends\s+([A-Za-z_$][\w$]*))?")
 _JS_FUNC_RE = re.compile(
-    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*\(([^)]*)\)"
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*\(([^)]*)\)"
 )
 _JS_ARROW_RE = re.compile(
-    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)(?:\s*:\s*[^=]+|\s*)=\s*(?:async\s+)?(?:<[^>]*>\s*)?\(([^)]*)\)(?:\s*:\s*[^=]+|\s*)=>"
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=]+|\s*)=\s*(?:async\s+)?(?:<[^>]*>\s*)?\(([^)]*)\)(?:\s*:\s*[^=]+|\s*)=>"
 )
 _JS_METHOD_RE = re.compile(
-    r"^\s{2,}(?:(?:public|private|protected|readonly|override|static|async)\s+)*(#?[A-Za-z_]\w*)(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*[^{]+|\s*)\{"
+    r"^\s{2,}(?:(?:public|private|protected|readonly|override|static|async|get|set)\s+)*(#?[A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*[^{]+|\s*)\{"
 )
-_JS_IFACE_RE = re.compile(r"^\s*(?:export\s+)?(?:interface\s+([A-Za-z_]\w*)(?:\s+extends\s+[^{]+|\s*)|type\s+([A-Za-z_]\w*)\s*=\s*)\{")
+_JS_IFACE_RE = re.compile(r"^\s*(?:export\s+)?(?:declare\s+)?(?:interface\s+([A-Za-z_$][\w$]*)(?:<[^>]*>)?(?:\s+extends\s+[^{]+|\s*)|type\s+([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*=\s*)\{")
 _JS_ROUTE_RE = re.compile(
     r"""(?:\.(get|post|put|patch|delete)\(\s*["'](/[^"']+)["']|method\s*===\s*["'](GET|POST|PUT|PATCH|DELETE)["'].*?["'](/[^"']+)["'])""",
     re.I,
@@ -731,6 +736,379 @@ def _extract_calls_from_lines(body_lines: List[str]) -> List[str]:
     return calls
 
 
+def _strip_balanced_angles(sig: str) -> str:
+    """Collapse balanced TS generic `<...>` segments (skipping `=>`, `<=`) in O(N) so regexes match nested generics."""
+    if "<" not in sig:
+        return sig
+    out: List[str] = []
+    i = 0
+    n = len(sig)
+    depth = 0
+    while i < n:
+        ch = sig[i]
+        if ch == "=" and i + 1 < n and sig[i + 1] == ">":
+            if depth == 0:
+                out.append("=>")
+            i += 2
+            continue
+        if ch == "<":
+            if depth == 0 and i + 1 < n and sig[i + 1] == "=":
+                out.append("<=")
+                i += 2
+                continue
+            depth += 1
+            i += 1
+            continue
+        if ch == ">":
+            if depth > 0:
+                depth -= 1
+                i += 1
+                continue
+        if depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out) if depth == 0 else sig
+
+
+_JS_REGEX_PREV_CHARS = frozenset("=(,:!?&|[{;~+-*%^<>")
+_JS_TOP_DECL_START_RE = re.compile(
+    r"^(?:export\s+|import\s+|declare\s+|abstract\s+|async\s+|"
+    r"class\s+|interface\s+|type\s+|enum\s+|namespace\s+|"
+    r"function\b|const\s+|let\s+|var\s+)"
+)
+_JS_CONT_END_RE = re.compile(r"(?:=>|&&|\|\||\?\?|[=,|&?:(\[<+\-*/])$")
+_JS_CONT_START_RE = re.compile(r"^(?:[|&?:.)}\]]|&&|\|\||\?\?|as\b|extends\b)")
+_JS_LOCAL_EXPORT_ALIAS_RE = re.compile(r"^\s*export\s*\{([^}]+)\}\s*;?\s*$")
+
+
+def _js_strip_line_code(line: str, in_block_comment: bool, tpl_stack: Optional[List[int]] = None) -> Tuple[str, bool, List[int]]:
+    """Strip comments, strings, multi-line template literals, and simple regex literals from one JS/TS line (O(N))."""
+    if tpl_stack is None:
+        tpl_stack = []
+    out: List[str] = []
+    i = 0
+    n = len(line)
+    quote = None
+    last_sig = ""
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            end_c = line.find("*/", i)
+            if end_c == -1:
+                return "".join(out), True, tpl_stack
+            in_block_comment = False
+            i = end_c + 2
+            continue
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if tpl_stack and tpl_stack[-1] == -1:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and line[i + 1] == "{":
+                tpl_stack[-1] = 0
+                i += 2
+                continue
+            if ch == "`":
+                tpl_stack.pop()
+                last_sig = "`"
+            i += 1
+            continue
+        if tpl_stack and tpl_stack[-1] >= 0:
+            if ch == "/" and i + 1 < n:
+                if line[i + 1] == "/":
+                    break
+                if line[i + 1] == "*":
+                    in_block_comment = True
+                    i += 2
+                    continue
+            if ch in ('"', "'"):
+                quote = ch
+                i += 1
+                continue
+            if ch == "`":
+                tpl_stack.append(-1)
+                i += 1
+                continue
+            if ch == "{":
+                tpl_stack[-1] += 1
+            elif ch == "}":
+                if tpl_stack[-1] == 0:
+                    tpl_stack[-1] = -1
+                else:
+                    tpl_stack[-1] -= 1
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = line[i + 1]
+            if nxt == "/":
+                break
+            if nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if (not last_sig or last_sig in _JS_REGEX_PREV_CHARS) and nxt != " ":
+                j = i + 1
+                in_cc = False
+                found_end = -1
+                while j < n:
+                    rc = line[j]
+                    if rc == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if rc == "[":
+                        in_cc = True
+                    elif rc == "]":
+                        in_cc = False
+                    elif rc == "/" and not in_cc:
+                        found_end = j
+                        break
+                    j += 1
+                if found_end != -1:
+                    i = found_end + 1
+                    last_sig = ")"
+                    continue
+        if ch == "`":
+            tpl_stack.append(-1)
+            last_sig = "`"
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            last_sig = ch
+            i += 1
+            continue
+        out.append(ch)
+        if not ch.isspace():
+            last_sig = ch
+        i += 1
+    return "".join(out), in_block_comment, tpl_stack
+
+
+def _find_js_end(lines: List[str], start_idx: int, is_arrow: bool = False, max_header_lines: int = 20) -> Tuple[int, bool]:
+    """Comment/string/generic-aware JS/TS end-line finder returning (end_line_1based, has_brace_body)."""
+    n_lines = len(lines)
+    start_line = lines[start_idx]
+    start_indent = len(start_line) - len(start_line.lstrip(" \t"))
+    in_block_comment = False
+    tpl_stack: List[int] = []
+    brace = 0
+    paren = 0
+    bracket = 0
+    angle = 0
+    seen_open = False
+    seen_assign = not is_arrow
+    seen_arrow = not is_arrow
+    arrow_expr_mode = False
+    last_code_line = start_idx + 1
+    prev_ended_cont = False
+    limit_open = min(n_lines, start_idx + max_header_lines)
+
+    for i in range(start_idx, n_lines):
+        raw = lines[i]
+        raw_strip = raw.strip()
+        indent = len(raw) - len(raw.lstrip(" \t"))
+
+        if i > start_idx and not tpl_stack:
+            if not seen_open and brace == 0 and paren == 0 and bracket == 0 and angle == 0:
+                if not raw_strip:
+                    if not prev_ended_cont:
+                        return last_code_line, False
+                elif raw_strip.startswith(("/*", "//")) and indent <= start_indent:
+                    if not prev_ended_cont:
+                        return last_code_line, False
+                elif indent <= start_indent and _JS_TOP_DECL_START_RE.match(raw_strip):
+                    return last_code_line, False
+                elif (
+                    not is_arrow
+                    and indent <= start_indent
+                    and not prev_ended_cont
+                    and not raw_strip.startswith(("{", "extends ", "implements ", "where ", ")", "]", ">"))
+                ):
+                    return last_code_line, False
+                elif arrow_expr_mode and not prev_ended_cont and not _JS_CONT_START_RE.match(raw_strip):
+                    return last_code_line, False
+            elif arrow_expr_mode and brace == 0 and paren == 0 and bracket == 0:
+                if not raw_strip or (indent <= start_indent and _JS_TOP_DECL_START_RE.match(raw_strip)):
+                    if not prev_ended_cont:
+                        return last_code_line, False
+
+        code, in_block_comment, tpl_stack = _js_strip_line_code(raw, in_block_comment, tpl_stack)
+        cs = code.strip()
+        if not cs:
+            if not seen_open and i >= limit_open - 1 and paren == 0 and bracket == 0 and angle == 0 and not prev_ended_cont:
+                return last_code_line, False
+            continue
+
+        last_code_line = i + 1
+        k = 0
+        nc = len(code)
+        while k < nc:
+            ch = code[k]
+            nxt = code[k + 1] if k + 1 < nc else ""
+            prev = code[k - 1] if k > 0 else ""
+
+            if ch == "=" and nxt == ">":
+                if not seen_arrow and seen_assign and paren == 0 and bracket == 0 and brace == 0 and angle == 0:
+                    seen_arrow = True
+                    rest_after = code[k + 2 :].lstrip()
+                    if rest_after and not rest_after.startswith("{"):
+                        arrow_expr_mode = True
+                k += 2
+                continue
+            if ch in ("<", ">") and nxt == "=":
+                k += 2
+                continue
+            if ch == "=" and not seen_assign and paren == 0 and bracket == 0 and brace == 0 and angle == 0:
+                if nxt != "=" and prev not in ("!", "<", ">"):
+                    seen_assign = True
+                k += 1
+                continue
+
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                if paren > 0:
+                    paren -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                if bracket > 0:
+                    bracket -= 1
+            elif ch == "<":
+                if not seen_open and not arrow_expr_mode:
+                    angle += 1
+            elif ch == ">":
+                if angle > 0:
+                    angle -= 1
+            elif ch == "{":
+                if seen_open:
+                    brace += 1
+                elif not is_arrow:
+                    if paren == 0 and bracket == 0 and angle == 0:
+                        brace += 1
+                        seen_open = True
+                else:
+                    if seen_arrow and not arrow_expr_mode and paren == 0 and bracket == 0 and angle == 0:
+                        brace += 1
+                        seen_open = True
+                    elif arrow_expr_mode:
+                        brace += 1
+            elif ch == "}":
+                if brace > 0:
+                    brace -= 1
+                    if seen_open and brace == 0:
+                        rem = code[k + 1 :].lstrip()
+                        if rem.startswith("{"):
+                            seen_open = False
+                        else:
+                            return i + 1, True
+            elif ch == ";" and not seen_open and brace == 0 and paren == 0 and bracket == 0 and angle == 0:
+                if not is_arrow or seen_arrow:
+                    return i + 1, False
+            k += 1
+
+        if is_arrow and seen_arrow and not seen_open and not arrow_expr_mode:
+            if not cs.endswith("=>"):
+                arrow_expr_mode = True
+
+        prev_ended_cont = bool(_JS_CONT_END_RE.search(cs))
+        if not seen_open and not arrow_expr_mode and i >= limit_open - 1 and paren == 0 and bracket == 0 and angle == 0 and not prev_ended_cont:
+            return last_code_line, False
+
+    return (n_lines if seen_open else last_code_line), seen_open
+
+
+def _match_js_typed_arrow(sig: str, class_field: bool = False) -> Optional[Tuple[str, str]]:
+    """Linear-time matcher for TS typed/generic arrow decls like `export const f: (a) => B = <T>(x) =>`."""
+    if class_field:
+        m = re.match(
+            r"^\s+(?:(?:public|private|protected|readonly|override|static)\s+)*(#?[A-Za-z_$][\w$]*)\s*(?:\??\s*:|=)",
+            sig,
+        )
+        if not m:
+            return None
+        name = m.group(1)
+        if name in _JS_KEYWORDS:
+            return None
+        scan_start = m.end(1)
+    else:
+        m = re.match(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b", sig)
+        if not m:
+            return None
+        name = m.group(1)
+        scan_start = m.end()
+    # Find assignment '=' at bracket/paren/brace/angle depth 0 (skipping '=>')
+    paren = bracket = brace = angle = 0
+    rhs = None
+    i = scan_start
+    n = len(sig)
+    while i < n:
+        ch = sig[i]
+        if ch == "=" and i + 1 < n and sig[i + 1] == ">":
+            i += 2
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren > 0:
+                paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            if bracket > 0:
+                bracket -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            if brace > 0:
+                brace -= 1
+        elif ch == "<":
+            if i + 1 < n and sig[i + 1] == "=":
+                i += 2
+                continue
+            angle += 1
+        elif ch == ">":
+            if angle > 0:
+                angle -= 1
+        elif ch == "=" and paren == 0 and bracket == 0 and brace == 0 and angle == 0:
+            nxt = sig[i + 1] if i + 1 < n else ""
+            prev = sig[i - 1] if i > 0 else ""
+            if nxt != "=" and prev not in ("!", "<", ">"):
+                rhs = sig[i + 1 :].lstrip()
+                break
+        i += 1
+    if not rhs or "=>" not in rhs:
+        return None
+    s = rhs
+    if s.startswith("async") and len(s) > 5 and (s[5].isspace() or s[5] in ("<", "(")):
+        s = s[5:].lstrip()
+    s = _strip_balanced_angles(s).lstrip()
+    if s.startswith("("):
+        d = 0
+        end_p = -1
+        for k, ch in enumerate(s):
+            if ch == "(":
+                d += 1
+            elif ch == ")":
+                d -= 1
+                if d == 0:
+                    end_p = k
+                    break
+        if end_p != -1 and "=>" in s[end_p + 1 :]:
+            return name, s[1:end_p].strip()
+    m1 = re.match(r"^([A-Za-z_$][\w$]*)\s*=>", s)
+    if m1:
+        return name, m1.group(1)
+    return None
+
+
 def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
     lines = text.splitlines()
     irf = IRFile(rel_path=rel_path, mod_key="", lang=lang, file_sha1=_sha1_text(text), line_count=len(lines))
@@ -749,11 +1127,11 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
             clause, src = im_c.group(1).strip(), im_c.group(2).strip()
             src_mod = src.rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
             if clause.startswith("* as "):
-                al = clause[5:].strip().split()[0]
+                al_parts = clause[5:].strip().split()
+                al = al_parts[0] if al_parts else ""
                 if al:
                     irf.import_aliases[al] = src_mod
             else:
-                # Default import before '{' or whole clause
                 if "{" in clause:
                     before, rest = clause.split("{", 1)
                     default_al = before.strip().rstrip(",").strip()
@@ -790,11 +1168,39 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
 
     cur_class: Optional[str] = None
     cur_class_end = -1
+    cur_class_body_start = -1
+    cur_class_indent = -1
+    cur_member_end = -1
+    in_block_comment = False
 
     for idx, ln in enumerate(lines):
         lineno = idx + 1
         if cur_class and lineno > cur_class_end:
             cur_class = None
+            cur_class_end = -1
+            cur_class_body_start = -1
+            cur_class_indent = -1
+            cur_member_end = -1
+
+        s_trim = ln.strip()
+        if in_block_comment:
+            end_c = s_trim.find("*/")
+            if end_c == -1:
+                continue
+            in_block_comment = False
+            s_trim = s_trim[end_c + 2 :].strip()
+            if not s_trim:
+                continue
+        if not s_trim or s_trim.startswith("//"):
+            continue
+        if s_trim.startswith("/*"):
+            end_c = s_trim.find("*/", 2)
+            if end_c == -1:
+                in_block_comment = True
+                continue
+            s_trim = s_trim[end_c + 2 :].strip()
+            if not s_trim:
+                continue
 
         # Route detection (Express or node:http)
         rm = _JS_ROUTE_RE.search(ln)
@@ -804,78 +1210,206 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
             irf.routes.append(IRRoute(method=meth, path=rpath, rel_path=rel_path, start_line=lineno, end_line=lineno))
 
         # TypeScript interface / object type -> T
-        im = _JS_IFACE_RE.match(ln)
-        if im:
-            iname = im.group(1) or im.group(2)
-            iend = _find_brace_end(lines, idx)
-            flds: List[IRTableField] = []
-            for fln in lines[idx + 1:iend - 1]:
-                fm = re.match(r"^\s*(?:readonly\s+)?([A-Za-z_]\w*)\??\s*:\s*([^;,]+)", fln)
+        if not cur_class:
+            im = _JS_IFACE_RE.match(ln)
+            if im:
+                iname = im.group(1) or im.group(2)
+                iend, _ = _find_js_end(lines, idx, is_arrow=False)
+                flds: List[IRTableField] = []
+                for fln in lines[idx + 1:iend - 1]:
+                    fm = re.match(r"^\s*(?:readonly\s+)?([A-Za-z_]\w*)\??\s*:\s*([^;,]+)", fln)
+                    if fm:
+                        flds.append(IRTableField(name=fm.group(1), type_name=fm.group(2).strip()[:24]))
+                if flds:
+                    irf.tables.append(IRTable(name=iname, fields=flds, rel_path=rel_path))
+                continue
+
+            cm = _JS_CLASS_RE.match(_strip_balanced_angles(ln))
+            if cm:
+                cur_class = cm.group(1)
+                cur_class_end, has_body = _find_js_end(lines, idx, is_arrow=False)
+                cur_class_indent = len(ln) - len(ln.lstrip(" \t"))
+                cur_member_end = -1
+                irf.class_spans[cur_class] = (lineno, cur_class_end)
+                base_name = cm.group(2)
+                if not base_name:
+                    # Multi-line generic class header: look ahead for `extends Base` before body `{`
+                    for j in range(idx + 1, min(len(lines), idx + 12)):
+                        ext_m = re.search(r"\bextends\s+([A-Za-z_$][\w$]*)", _strip_balanced_angles(lines[j]))
+                        if ext_m:
+                            base_name = ext_m.group(1)
+                            break
+                        if "{" in lines[j] and ">" in lines[j]:
+                            break
+                if base_name:
+                    irf.class_bases[cur_class] = [base_name]
+                # Locate body opening `{` past multi-line `<...>` generics
+                ang = 0
+                bc = False
+                ts_cls: List[int] = []
+                body_ln = lineno
+                for j in range(idx, min(len(lines), cur_class_end)):
+                    cd, bc, ts_cls = _js_strip_line_code(lines[j], bc, ts_cls)
+                    found_open = False
+                    for k_ch, ch in enumerate(cd):
+                        if ch == "=" and k_ch + 1 < len(cd) and cd[k_ch + 1] == ">":
+                            continue
+                        if ch == "<":
+                            ang += 1
+                        elif ch == ">" and ang > 0:
+                            ang -= 1
+                        elif ch == "{" and ang == 0:
+                            body_ln = j + 1
+                            found_open = True
+                            break
+                    if found_open:
+                        break
+                cur_class_body_start = body_ln if has_body else cur_class_end
+                if not has_body:
+                    cur_class = None
+                continue
+
+            # Local `export { Hono as HonoBase }` alias
+            ma = _JS_LOCAL_EXPORT_ALIAS_RE.match(ln)
+            if ma and " from " not in ln:
+                for part in ma.group(1).split(","):
+                    p = part.strip()
+                    if " as " in p:
+                        orig, al = [x.strip() for x in p.split(" as ", 1)]
+                        if orig in irf.class_spans and al and al not in irf.class_spans:
+                            irf.class_spans[al] = irf.class_spans[orig]
+                continue
+
+            clean_ln = _strip_balanced_angles(ln)
+            fm_fn = _JS_FUNC_RE.match(clean_ln)
+            fm_arr = None if fm_fn else _JS_ARROW_RE.match(clean_ln)
+            fm = fm_fn or fm_arr
+            typed_arrow = None if fm else (_match_js_typed_arrow(ln) if ("=>" in ln and "=" in ln) else None)
+            is_arrow_decl = bool(fm_arr or typed_arrow)
+            sig_end = idx
+            if not fm and not typed_arrow and ("(" in ln or "<" in ln or "=" in ln):
+                ls = ln.lstrip()
+                if "function " in ln or ls.startswith(("export ", "const ", "let ", "var ", "async ")):
+                    want_arrow = "function " not in ln
+                    # Join multi-line header tracking paren depth so destructured param objects `{ a }: { a: T }` don't break early
+                    cand_parts = [ls]
+                    p_depth = ls.count("(") - ls.count(")")
+                    sig_end = idx
+                    for j in range(idx + 1, min(len(lines), idx + 16)):
+                        rj = lines[j].strip()
+                        if not rj or rj.startswith(("//", "/*", "*")):
+                            continue
+                        cand_parts.append(rj)
+                        p_depth += rj.count("(") - rj.count(")")
+                        sig_end = j
+                        if p_depth <= 0:
+                            if want_arrow and "=>" in rj:
+                                break
+                            if not want_arrow and ("{" in rj or rj.endswith(";")):
+                                break
+                    cand_ln = _collapse_nested_parens(" ".join(cand_parts))
+                    clean_cand = _strip_balanced_angles(cand_ln)
+                    fm_fn = _JS_FUNC_RE.match(clean_cand)
+                    fm_arr = None if fm_fn else _JS_ARROW_RE.match(clean_cand)
+                    fm = fm_fn or fm_arr
+                    if not fm and "=>" in cand_ln and "=" in cand_ln:
+                        typed_arrow = _match_js_typed_arrow(cand_ln)
+                    is_arrow_decl = bool(fm_arr or typed_arrow)
+            if fm or typed_arrow:
                 if fm:
-                    flds.append(IRTableField(name=fm.group(1), type_name=fm.group(2).strip()[:24]))
-            if flds:
-                irf.tables.append(IRTable(name=iname, fields=flds, rel_path=rel_path))
-            continue
-
-        cm = _JS_CLASS_RE.match(ln)
-        if cm:
-            cur_class = cm.group(1)
-            cur_class_end = _find_brace_end(lines, idx)
-            continue
-
-        fm = _JS_FUNC_RE.match(ln) or _JS_ARROW_RE.match(ln)
-        sig_end = idx
-        if not fm and not cur_class and "(" in ln:
-            ls = ln.lstrip()
-            if (
-                not ls.startswith(("//", "/*", "*"))
-                and ("function " in ln or ls.startswith(("export ", "const ", "let ", "var ", "async ")))
-            ):
-                cand_ln, sig_end = _join_signature_lines(
-                    lines, idx, max_lookahead=12, need_brace=False, need_arrow=("function " not in ln)
-                )
-                fm = _JS_FUNC_RE.match(cand_ln) or _JS_ARROW_RE.match(cand_ln)
-        if fm and not cur_class:
-            fname = fm.group(1)
-            fargs = fm.group(2).strip()
-            fend = _find_brace_end(lines, sig_end)
-            body = lines[idx:fend]
-            doc = _leading_doc_comment(lines, idx, lang=lang)
-            calls = _extract_calls_from_lines(lines[sig_end + 1:fend])
-            # Detect React/JSX UI component (PascalCase + JSX return)
-            if lang in ("jsx", "tsx") and fname[0].isupper() and ("<" in "\n".join(body) and "/>" in "\n".join(body)):
-                irf.uis.append(IRUI(name=fname, props=fargs[:40], intent=doc, rel_path=rel_path))
-            irf.symbols.append(IRSymbol(
-                sym_id="",
-                local_key=fname,
-                kind="fn",
-                name=fname,
-                cls_name=None,
-                rel_path=rel_path,
-                start_line=lineno,
-                end_line=fend,
-                args=fargs[:48],
-                docstring=doc,
-                body_sha1=_sha1_lines(body),
-                raw_calls=calls,
-            ))
-            continue
+                    fname = fm.group(1)
+                    fargs = fm.group(2).strip()
+                else:
+                    fname, fargs = typed_arrow
+                fend, _ = _find_js_end(lines, idx, is_arrow=is_arrow_decl)
+                body = lines[idx:fend]
+                doc = _leading_doc_comment(lines, idx, lang=lang)
+                calls = _extract_calls_from_lines(lines[sig_end + 1:fend])
+                if lang in ("jsx", "tsx") and fname[0].isupper() and ("<" in "\n".join(body) and "/>" in "\n".join(body)):
+                    irf.uis.append(IRUI(name=fname, props=fargs[:40], intent=doc, rel_path=rel_path))
+                irf.symbols.append(IRSymbol(
+                    sym_id="",
+                    local_key=fname,
+                    kind="fn",
+                    name=fname,
+                    cls_name=None,
+                    rel_path=rel_path,
+                    start_line=lineno,
+                    end_line=fend,
+                    args=fargs[:48],
+                    docstring=doc,
+                    body_sha1=_sha1_lines(body),
+                    raw_calls=calls,
+                ))
+                continue
 
         if cur_class:
-            mm = _JS_METHOD_RE.match(ln)
+            if lineno <= cur_class_body_start or lineno <= cur_member_end:
+                continue
+            indent_len = len(ln) - len(ln.lstrip(" \t"))
+            if indent_len <= cur_class_indent:
+                continue
+            mm = _JS_METHOD_RE.match(_strip_balanced_angles(ln))
             msig_end = idx
-            if not mm and "(" in ln and (len(ln) - len(ln.lstrip(" \t"))) >= 2:
+            arrow_member = None
+            if not mm and ("(" in ln or "<" in ln or "=" in ln or ":" in ln):
                 ls = ln.lstrip()
-                first_tok = ls.split("(", 1)[0].split()[0] if ls and not ls.startswith(("//", "/*", "*")) else ""
+                head_toks = re.split(r"[<(:\s=]", ls, maxsplit=1)
+                first_tok = head_toks[0] if head_toks else ""
                 if first_tok and first_tok not in _CONTROL_FLOW_PREFIXES and not ls.endswith(";"):
-                    cand_ln, msig_end = _join_signature_lines(lines, idx, max_lookahead=12, need_brace=True)
-                    mm = _JS_METHOD_RE.match(cand_ln)
-            if mm:
-                mname = mm.group(1)
-                if mname in _JS_KEYWORDS:
-                    continue
-                margs = mm.group(2).strip()
-                mend = _find_brace_end(lines, msig_end)
+                    # Try multi-line method signature (handles generic `route<\n ... \n>(...) {`)
+                    if "(" in ln or "<" in ln:
+                        cand_parts = [ln.rstrip()]
+                        p_depth = ln.count("(") - ln.count(")")
+                        msig_end = idx
+                        for j in range(idx + 1, min(len(lines), min(cur_class_end, idx + 16))):
+                            rj = lines[j].strip()
+                            if not rj or rj.startswith(("//", "/*", "*")):
+                                continue
+                            cand_parts.append(rj)
+                            p_depth += rj.count("(") - rj.count(")")
+                            msig_end = j
+                            if p_depth <= 0 and ("{" in rj or rj.endswith(";")):
+                                break
+                        cand_ln = _collapse_nested_parens(" ".join(cand_parts))
+                        mm = _JS_METHOD_RE.match(_strip_balanced_angles(cand_ln))
+                    if not mm and ("=" in ln or ":" in ln):
+                        arrow_member = _match_js_typed_arrow(ln, class_field=True)
+                        if not arrow_member:
+                            cand_parts = [ln.rstrip()]
+                            msig_end = idx
+                            for j in range(idx + 1, min(len(lines), min(cur_class_end, idx + 12))):
+                                raw_j = lines[j]
+                                rj = raw_j.strip()
+                                if not rj:
+                                    break
+                                if rj.startswith(("//", "/*", "*")):
+                                    continue
+                                ind_j = len(raw_j) - len(raw_j.lstrip(" \t"))
+                                if ind_j <= indent_len and not rj.startswith((")", "}", "]", ">", "=>", "=")):
+                                    break
+                                cand_parts.append(rj)
+                                msig_end = j
+                                if "=>" in rj and ("{" in rj or rj.endswith("=>")):
+                                    break
+                                if rj.endswith(";"):
+                                    break
+                            cand_ln = " ".join(cand_parts)
+                            if "=>" in cand_ln and "=" in cand_ln:
+                                arrow_member = _match_js_typed_arrow(cand_ln, class_field=True)
+            if mm or arrow_member:
+                if mm:
+                    mname = mm.group(1)
+                    if mname in _JS_KEYWORDS:
+                        continue
+                    margs = mm.group(2).strip()
+                    mend, has_body = _find_js_end(lines, idx, is_arrow=False)
+                    if not has_body:
+                        continue
+                else:
+                    mname, margs = arrow_member
+                    mend, _ = _find_js_end(lines, idx, is_arrow=True)
+                cur_member_end = mend
                 body = lines[idx:mend]
                 doc = _leading_doc_comment(lines, idx, lang=lang)
                 calls = _extract_calls_from_lines(lines[msig_end + 1:mend])

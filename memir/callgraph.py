@@ -172,16 +172,47 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
             if s.cls_name:
                 by_file_cls_method[(f.rel_path, s.cls_name, s.name)] = s
 
-    # Map barrel files (index.ts, __init__.py, init.luau) -> re-exported IRFiles (1-hop, same lang family)
+    # Map barrel files (index.ts, __init__.py, init.luau) -> re-exported IRFiles (directory-relative first, same lang family)
+    rel_low_to_file: Dict[str, IRFile] = {f.rel_path.replace("\\", "/").lower(): f for f in files}
     barrel_children: Dict[str, List[IRFile]] = {}
     for f in files:
         if not f.reexports:
             continue
         ffam = rel_to_lang_fam[f.rel_path]
+        f_dir = os.path.dirname(f.rel_path.replace("\\", "/")).lower()
         kids: List[IRFile] = []
         seen_rp = set()
         for rx in f.reexports:
-            tok = rx.strip("./\\").replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
+            rx_clean = rx.strip().lstrip("./\\").replace("\\", "/")
+            if not rx_clean:
+                continue
+            # Try directory-relative paths first (e.g. `from .sansio.app import App` in `src/flask/__init__.py`)
+            rx_slash = rx_clean.replace(".", "/") if "/" not in rx_clean else rx_clean
+            rx_no_ext = re.sub(r"\.(?:py|ts|tsx|js|jsx|mjs|cjs|luau|lua)$", "", rx_slash, flags=re.I)
+            local_hits: List[IRFile] = []
+            for base_prefix in ([f_dir + "/"] if f_dir else [""]):
+                for cand_rel in (
+                    base_prefix + rx_no_ext + ".py",
+                    base_prefix + rx_no_ext + "/__init__.py",
+                    base_prefix + rx_no_ext + ".ts",
+                    base_prefix + rx_no_ext + ".tsx",
+                    base_prefix + rx_no_ext + "/index.ts",
+                    base_prefix + rx_no_ext + ".js",
+                    base_prefix + rx_no_ext + ".mjs",
+                    base_prefix + rx_no_ext + "/index.js",
+                    base_prefix + rx_no_ext + ".luau",
+                    base_prefix + rx_no_ext + "/init.luau",
+                ):
+                    hit_f = rel_low_to_file.get(cand_rel.lower())
+                    if hit_f is not None and hit_f.rel_path != f.rel_path and rel_to_lang_fam[hit_f.rel_path] == ffam:
+                        local_hits.append(hit_f)
+            if local_hits:
+                for cand_f in local_hits:
+                    if cand_f.rel_path not in seen_rp:
+                        seen_rp.add(cand_f.rel_path)
+                        kids.append(cand_f)
+                continue
+            tok = rx_clean.rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
             for cand_f in mod_to_files_low.get(tok, []):
                 if cand_f.rel_path != f.rel_path and cand_f.rel_path not in seen_rp and rel_to_lang_fam[cand_f.rel_path] == ffam:
                     seen_rp.add(cand_f.rel_path)
@@ -189,15 +220,23 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
         if kids:
             barrel_children[f.rel_path] = kids
 
-    def _lookup_in_module_file(mf: IRFile, fn_name: str) -> Optional[IRSymbol]:
+    def _lookup_in_module_file(mf: IRFile, fn_name: str, _depth: int = 0) -> Optional[IRSymbol]:
         mc = by_file_name.get((mf.rel_path, fn_name), [])
         if len(mc) == 1:
             return mc[0]
+        if len(mc) > 1:
+            top_mc = [c for c in mc if "." not in c.local_key]
+            if len(top_mc) == 1:
+                return top_mc[0]
+        if _depth >= 2:
+            return None
         kids = barrel_children.get(mf.rel_path)
         if kids:
-            khits = []
+            khits: List[IRSymbol] = []
             for kf in kids:
-                khits.extend(by_file_name.get((kf.rel_path, fn_name), []))
+                sub = _lookup_in_module_file(kf, fn_name, _depth=_depth + 1)
+                if sub is not None:
+                    khits.append(sub)
             if len(khits) == 1:
                 return khits[0]
         return None
@@ -240,6 +279,16 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
         s.callers = []
         s.callees = []
 
+    # Pre-index class declarations (rel_path, cls_short) -> (IRFile, cls_qual, bases) for multi-level inheritance
+    cls_defs_by_short: Dict[str, List[Tuple[IRFile, str, List[str]]]] = {}
+    file_cls_bases_map: Dict[Tuple[str, str], List[str]] = {}
+    for f in files:
+        for ck, blist in (f.class_bases or {}).items():
+            short_c = ck.rsplit(".", 1)[-1]
+            cls_defs_by_short.setdefault(short_c, []).append((f, ck, blist))
+            file_cls_bases_map[(f.rel_path, ck)] = blist
+            file_cls_bases_map.setdefault((f.rel_path, short_c), blist)
+
     for f in files:
         fdir = os.path.dirname(f.rel_path.replace("\\", "/")).lower()
         ffam = rel_to_lang_fam[f.rel_path]
@@ -258,14 +307,39 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                 out_c = [c for c in out_c if not rel_is_test_mock.get(c.rel_path, False)]
             return out_c
 
-        def _resolve_base_method(cls_key: str, method_name: str) -> Optional[IRSymbol]:
-            bases = (f.class_bases or {}).get(cls_key) or (f.class_bases or {}).get(cls_key.rsplit(".", 1)[-1]) or []
+        def _resolve_base_method(
+            cur_file: IRFile,
+            cls_key: str,
+            method_name: str,
+            _depth: int = 0,
+            _visited: Optional[Set[Tuple[str, str]]] = None,
+        ) -> Optional[IRSymbol]:
+            if _depth >= 4:
+                return None
+            if _visited is None:
+                _visited = set()
+            state_k = (cur_file.rel_path, cls_key)
+            if state_k in _visited:
+                return None
+            _visited.add(state_k)
+            cur_aliases = cur_file.import_aliases or {}
+            bases = (
+                file_cls_bases_map.get((cur_file.rel_path, cls_key))
+                or file_cls_bases_map.get((cur_file.rel_path, cls_key.rsplit(".", 1)[-1]))
+                or []
+            )
             for base_ref in bases:
                 b_short = base_ref.rsplit(".", 1)[-1]
-                hit = by_file_cls_method.get((f.rel_path, b_short, method_name))
+                # 1. Same file base class
+                hit = by_file_cls_method.get((cur_file.rel_path, b_short, method_name))
                 if hit is not None:
                     return hit
-                al = aliases.get(base_ref) or aliases.get(b_short)
+                if (cur_file.rel_path, b_short) in file_cls_bases_map:
+                    rec = _resolve_base_method(cur_file, b_short, method_name, _depth + 1, _visited)
+                    if rec is not None:
+                        return rec
+                # 2. Imported base class module
+                al = cur_aliases.get(base_ref) or cur_aliases.get(b_short)
                 if al:
                     al_mod = al
                     if "." in al and al.rsplit(".", 1)[-1] == b_short:
@@ -275,6 +349,20 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                         hit = by_file_cls_method.get((amf.rel_path, b_short, method_name))
                         if hit is not None:
                             return hit
+                        # Follow 1-hop barrel if amf is a package __init__.py re-exporting base class
+                        for bkid in barrel_children.get(amf.rel_path, []):
+                            hit = by_file_cls_method.get((bkid.rel_path, b_short, method_name))
+                            if hit is not None:
+                                return hit
+                            if (bkid.rel_path, b_short) in file_cls_bases_map:
+                                rec = _resolve_base_method(bkid, b_short, method_name, _depth + 1, _visited)
+                                if rec is not None:
+                                    return rec
+                        if (amf.rel_path, b_short) in file_cls_bases_map:
+                            rec = _resolve_base_method(amf, b_short, method_name, _depth + 1, _visited)
+                            if rec is not None:
+                                return rec
+                # 3. Unique project base class match
                 cands_b = _filter_cands(by_local.get("%s.%s" % (b_short, method_name), []))
                 if len(cands_b) == 1:
                     return cands_b[0]
@@ -286,20 +374,25 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                     ]
                     if len(imp_b) == 1:
                         return imp_b[0]
+                # Recurse through unique class definition with same short name
+                b_defs = [
+                    (bf, bq) for bf, bq, _ in cls_defs_by_short.get(b_short, [])
+                    if rel_to_lang_fam.get(bf.rel_path) == ffam and (f_is_test or not rel_is_test_mock.get(bf.rel_path, False))
+                ]
+                if len(b_defs) == 1:
+                    rec = _resolve_base_method(b_defs[0][0], b_defs[0][1], method_name, _depth + 1, _visited)
+                    if rec is not None:
+                        return rec
             return None
 
         for s in f.symbols:
             resolved_out: List[str] = []
             seen_out = set()
             for raw in s.raw_calls:
-                if raw in _BUILTIN_CALLS:
-                    continue
                 target: Optional[IRSymbol] = None
 
                 if "." in raw:
                     left, right = raw.rsplit(".", 1)
-                    if right in _BUILTIN_CALLS:
-                        continue
                     left_head = left.rsplit(".", 1)[-1]
                     # 0. Explicit import alias (e.g. `local CS = require(...CombatService)` -> `CS:ApplyDamage()`)
                     aliased_mod = aliases.get(left) or aliases.get(left_head)
@@ -311,18 +404,22 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                     if target is None and not aliased_mod and left_head in _STDLIB_RECEIVERS:
                         continue
                     # 1. super.m -> base class method; self.m / this.m / cls.m -> same-class or inherited method
+                    #    (Checked BEFORE _BUILTIN_CALLS so self.get/close/update/copy/clear resolve on project classes!)
                     if target is None and left == "super" and s.cls_name:
-                        target = _resolve_base_method(s.cls_name, right)
+                        target = _resolve_base_method(f, s.cls_name, right)
                     if target is None and left in ("self", "this", "cls") and s.cls_name:
                         target = by_file_cls_method.get((f.rel_path, s.cls_name, right))
                         if target is None:
-                            target = _resolve_base_method(s.cls_name, right)
+                            target = _resolve_base_method(f, s.cls_name, right)
                     # 2. Class.method exact local match (same lang family; prod ignores unimported test mocks)
                     if target is None:
                         cands = _filter_cands(by_local.get("%s.%s" % (left_head, right), []))
                         if len(cands) == 1:
                             target = cands[0]
-                    # 3. mod.fn match (with 1-hop barrel re-export support, same lang family)
+                    # Skip generic builtin method names for fuzzy module/name-only fallback
+                    if target is None and right in _BUILTIN_CALLS:
+                        continue
+                    # 3. mod.fn match (with 2-hop barrel re-export support, same lang family)
                     if target is None:
                         mf = _find_module_by_token(left_head, ffam)
                         if mf is not None and (f_is_test or not rel_is_test_mock.get(mf.rel_path, False) or left_head.lower() in imp_tokens):
@@ -334,17 +431,31 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                         if imp_tokens and cands:
                             imp_hits = [
                                 c for c in cands
-                                if c.rel_path != f.rel_path and (
-                                    c.sym_id.split(":", 1)[0].rsplit("/", 1)[-1].lower() in imp_tokens
-                                    or (c.cls_name and c.cls_name.lower() in imp_tokens)
-                                )
+                                if c.sym_id.split(":", 1)[0].rsplit("/", 1)[-1].lower() in imp_tokens
+                                or (c.cls_name and c.cls_name.lower() in imp_tokens)
                             ]
                             if len(imp_hits) == 1:
                                 target = imp_hits[0]
                         if target is None and not is_generic_meth and len(cands) == 1:
                             target = cands[0]
+                        # If all candidates belong to one class hierarchy (1 base + overrides), link to the base method
+                        if target is None and not is_generic_meth and 2 <= len(cands) <= 8:
+                            cand_cls_set = {c.cls_name.rsplit(".", 1)[-1] for c in cands if c.cls_name}
+                            if len(cand_cls_set) == len(cands):
+                                roots = [
+                                    c for c in cands
+                                    if not any(
+                                        b.rsplit(".", 1)[-1] in cand_cls_set
+                                        for b in (file_cls_bases_map.get((c.rel_path, c.cls_name or "")) or [])
+                                    )
+                                ]
+                                if len(roots) == 1:
+                                    target = roots[0]
                 else:
                     # Bare call fn()
+                    # Allow project-defined or explicitly imported names even if they collide with a builtin (e.g. `from api import get`)
+                    if raw in _BUILTIN_CALLS and raw not in aliases and not by_file_name.get((f.rel_path, raw)):
+                        continue
                     # 0. Explicit symbol import alias (e.g. `from pricing import compute_total as calc` -> `calc()`)
                     al_spec = aliases.get(raw)
                     if al_spec and "." in al_spec:
@@ -365,6 +476,8 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                             top_same = [c for c in same if "." not in c.local_key]
                             if len(top_same) == 1:
                                 target = top_same[0]
+                    if target is None and raw in _BUILTIN_CALLS:
+                        continue
                     # 2. Imported module / symbol disambiguation (same lang family, prod excludes test/mock unless imported)
                     if target is None:
                         cands = _filter_cands(by_name.get(raw, []))
@@ -1249,6 +1362,279 @@ def find_impact_radius(
     def _is_test_path(rp: str) -> bool:
         return _is_test_or_mock_path(rp)
 
+    # Lightweight lazy in-RAM structural indices (0 disk reads, no eager regex over all files)
+    rel_to_file: Dict[str, IRFile] = {f.rel_path: f for f in doc.files}
+    rel_low_to_file: Dict[str, IRFile] = {f.rel_path.replace("\\", "/").lower(): f for f in doc.files}
+    rel_to_fam: Dict[str, str] = {f.rel_path: _lang_family(f.lang) for f in doc.files}
+    file_imp_toks_cache: Dict[str, Set[str]] = {}
+    _imp_trans = str.maketrans({"/": ".", "\\": ".", ":": "."})
+
+    def _get_file_imp_toks(f: IRFile) -> Set[str]:
+        toks = file_imp_toks_cache.get(f.rel_path)
+        if toks is None:
+            toks = set()
+            for imp in f.imports:
+                for tok in imp.translate(_imp_trans).split("."):
+                    if tok:
+                        toks.add(tok.lower())
+            file_imp_toks_cache[f.rel_path] = toks
+        return toks
+
+    # Build reverse barrel re-export map: child rel_path -> set of package/barrel tokens that re-export it (up to 2 hops)
+    _generic_pkg_segs = {"src", "lib", "app", "pkg", "packages", "tests", "test", "__init__", "index", "init"}
+    barrel_kids_map: Dict[str, List[IRFile]] = {}
+    file_reexp_pkgs: Dict[str, Set[str]] = {}
+    subclasses_by_base_low: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+    bases_by_file_cls: Dict[Tuple[str, str], List[str]] = {}
+    cls_defs_by_short_low: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+
+    for f in doc.files:
+        ffam = rel_to_fam[f.rel_path]
+        if f.class_bases:
+            for ck, blist in f.class_bases.items():
+                c_short_low = ck.rsplit(".", 1)[-1].lower()
+                bases_by_file_cls[(f.rel_path, ck)] = blist
+                bases_by_file_cls.setdefault((f.rel_path, ck.rsplit(".", 1)[-1]), blist)
+                cls_defs_by_short_low.setdefault((ffam, c_short_low), []).append((f.rel_path, ck))
+                for b_ref in blist:
+                    b_short_low = b_ref.rsplit(".", 1)[-1].lower()
+                    if b_short_low:
+                        subclasses_by_base_low.setdefault((ffam, b_short_low), []).append((f.rel_path, ck))
+        if f.class_spans:
+            for ck in f.class_spans:
+                if (f.rel_path, ck) not in bases_by_file_cls:
+                    c_short_low = ck.rsplit(".", 1)[-1].lower()
+                    cls_defs_by_short_low.setdefault((ffam, c_short_low), []).append((f.rel_path, ck))
+        if f.reexports:
+            f_dir = os.path.dirname(f.rel_path.replace("\\", "/")).lower()
+            kids: List[IRFile] = []
+            for rx in f.reexports:
+                rx_clean = rx.strip().lstrip("./\\").replace("\\", "/")
+                if not rx_clean:
+                    continue
+                rx_slash = rx_clean.replace(".", "/") if "/" not in rx_clean else rx_clean
+                rx_no_ext = re.sub(r"\.(?:py|ts|tsx|js|jsx|mjs|cjs|luau|lua)$", "", rx_slash, flags=re.I)
+                pref = (f_dir + "/") if f_dir else ""
+                for cand_rel in (
+                    pref + rx_no_ext + ".py",
+                    pref + rx_no_ext + "/__init__.py",
+                    pref + rx_no_ext + ".ts",
+                    pref + rx_no_ext + "/index.ts",
+                    pref + rx_no_ext + ".js",
+                    pref + rx_no_ext + "/index.js",
+                ):
+                    hf = rel_low_to_file.get(cand_rel.lower())
+                    if hf is not None and hf.rel_path != f.rel_path and rel_to_fam[hf.rel_path] == ffam:
+                        kids.append(hf)
+            if kids:
+                barrel_kids_map[f.rel_path] = kids
+                b_tok = f.mod_key.rsplit("/", 1)[-1].lower()
+                for kf in kids:
+                    if b_tok and b_tok not in _generic_pkg_segs:
+                        file_reexp_pkgs.setdefault(kf.rel_path, set()).add(b_tok)
+    # Propagate 1 extra hop (e.g. pkg/__init__.py -> pkg/sub/__init__.py -> pkg/sub/mod.py)
+    for b_rp, kids in barrel_kids_map.items():
+        bf = rel_to_file.get(b_rp)
+        b_tok = bf.mod_key.rsplit("/", 1)[-1].lower() if bf else ""
+        if not b_tok or b_tok in _generic_pkg_segs:
+            continue
+        for kf in kids:
+            for gkf in barrel_kids_map.get(kf.rel_path, []):
+                file_reexp_pkgs.setdefault(gkf.rel_path, set()).add(b_tok)
+
+    def _file_imports_target_cls(sub_file: IRFile, target_rel: str, target_cls_short_low: str) -> bool:
+        """Return True if sub_file plausibly imports target_cls from target_rel (prevents unrelated same-name class collisions)."""
+        if sub_file.rel_path == target_rel:
+            return True
+        target_stem = os.path.splitext(os.path.basename(target_rel))[0].lower()
+        target_reexps = file_reexp_pkgs.get(target_rel, set())
+        f_imps = _get_file_imp_toks(sub_file)
+        if target_cls_short_low not in f_imps:
+            # Might be imported as `mod.Base`
+            if target_stem and target_stem not in _generic_pkg_segs and target_stem in f_imps:
+                return True
+            return False
+        # Check explicit alias target if present
+        for k_al, v_al in (sub_file.import_aliases or {}).items():
+            if k_al.lower() == target_cls_short_low or v_al.rsplit(".", 1)[-1].lower() == target_cls_short_low:
+                v_toks = {t.lower() for t in v_al.translate(_imp_trans).split(".") if t}
+                if target_stem and target_stem not in _generic_pkg_segs and target_stem in v_toks:
+                    return True
+                if target_reexps and (target_reexps & v_toks):
+                    return True
+                # Imported from a completely different explicit module -> mismatch
+                return False
+        if target_stem and target_stem not in _generic_pkg_segs and target_stem in f_imps:
+            return True
+        if target_reexps and (target_reexps & f_imps):
+            return True
+        return False
+
+    def _collect_subclass_pairs(target_rel: str, cls_name: str) -> Set[Tuple[str, str]]:
+        """Return (rel_path, cls_qual) pairs of cls_name and verified transitive subclasses (depth <= 4)."""
+        t_fam = rel_to_fam.get(target_rel, "python")
+        found: Set[Tuple[str, str]] = {(target_rel, cls_name)}
+        frontier: List[Tuple[str, str]] = [(target_rel, cls_name)]
+        for _ in range(4):
+            nxt: List[Tuple[str, str]] = []
+            for cur_rp, cur_ck in frontier:
+                cur_short_low = cur_ck.rsplit(".", 1)[-1].lower()
+                is_unique_cls = len(cls_defs_by_short_low.get((t_fam, cur_short_low), [])) <= 1
+                for sub_rp, sub_q in subclasses_by_base_low.get((t_fam, cur_short_low), []):
+                    pair = (sub_rp, sub_q)
+                    if pair in found:
+                        continue
+                    sub_f = rel_to_file.get(sub_rp)
+                    if sub_f is None:
+                        continue
+                    if is_unique_cls or _file_imports_target_cls(sub_f, cur_rp, cur_short_low):
+                        found.add(pair)
+                        nxt.append(pair)
+            if not nxt:
+                break
+            frontier = nxt
+        return found
+
+    def _collect_ancestor_pairs(target_rel: str, cls_name: str) -> Set[Tuple[str, str]]:
+        """Return (rel_path, cls_qual) pairs of verified transitive base classes of (target_rel, cls_name) (depth <= 4)."""
+        t_fam = rel_to_fam.get(target_rel, "python")
+        anc: Set[Tuple[str, str]] = set()
+        frontier: List[Tuple[str, str]] = [(target_rel, cls_name)]
+        for _ in range(4):
+            nxt: List[Tuple[str, str]] = []
+            for cur_rp, cur_ck in frontier:
+                cur_f = rel_to_file.get(cur_rp)
+                if cur_f is None:
+                    continue
+                for b_ref in bases_by_file_cls.get((cur_rp, cur_ck)) or bases_by_file_cls.get((cur_rp, cur_ck.rsplit(".", 1)[-1])) or []:
+                    bl = b_ref.rsplit(".", 1)[-1].lower()
+                    if not bl:
+                        continue
+                    cands = cls_defs_by_short_low.get((t_fam, bl), [])
+                    for cand_rp, cand_ck in cands:
+                        pair = (cand_rp, cand_ck)
+                        if pair in anc or pair == (cur_rp, cur_ck):
+                            continue
+                        if len(cands) == 1 or _file_imports_target_cls(cur_f, cand_rp, bl):
+                            anc.add(pair)
+                            nxt.append(pair)
+            if not nxt:
+                break
+            frontier = nxt
+        return anc
+
+    by_name_cache: Dict[Tuple[str, str], List[IRSymbol]] = {}
+
+    def _syms_by_name(fam: str, bname: str) -> List[IRSymbol]:
+        key = (fam, bname)
+        res = by_name_cache.get(key)
+        if res is None:
+            res = [s for s in by_id.values() if s.name == bname and rel_to_fam.get(s.rel_path) == fam]
+            by_name_cache[key] = res
+        return res
+
+    def _batch_callsite_files(names: Set[str]) -> Dict[str, List[IRFile]]:
+        """Single-pass scan over doc.files returning only files whose AST call_sites contain a name in `names`."""
+        hits_map: Dict[str, List[IRFile]] = {nm: [] for nm in names}
+        if not names:
+            return hits_map
+        for f in doc.files:
+            cs = f.call_sites
+            if not cs:
+                continue
+            for nm in names:
+                if nm in cs:
+                    hits_map[nm].append(f)
+        return hits_map
+
+    def _find_callsite_callers(
+        sym: IRSymbol,
+        cand_files: List[IRFile],
+    ) -> Tuple[List[str], List[str]]:
+        """In-RAM high-confidence call-site lookup over pre-filtered files (0 disk reads)."""
+        if not cand_files:
+            return [], []
+        t_fam = rel_to_fam.get(sym.rel_path, "python")
+        bname = sym.name
+        leaf_stem = os.path.splitext(os.path.basename(sym.rel_path))[0].lower()
+        reexp_pkgs = file_reexp_pkgs.get(sym.rel_path, set())
+        cls_short_low = sym.cls_name.rsplit(".", 1)[-1].lower() if sym.cls_name else ""
+        sub_pairs = _collect_subclass_pairs(sym.rel_path, sym.cls_name) if sym.cls_name else set()
+        anc_pairs = _collect_ancestor_pairs(sym.rel_path, sym.cls_name) if sym.cls_name else set()
+        hier_pairs = sub_pairs | anc_pairs
+        hier_short_lows = {ck.rsplit(".", 1)[-1].lower() for _, ck in hier_pairs}
+
+        same_name_syms = _syms_by_name(t_fam, bname)
+        is_non_generic = (
+            len(bname) >= 5
+            and bname.lower() not in _GENERIC_ENGINE_METHODS
+            and bname not in _BUILTIN_CALLS
+        )
+        all_in_family = is_non_generic and bool(same_name_syms) and all(
+            (s2.rel_path == sym.rel_path)
+            or (sym.cls_name is not None and s2.cls_name is not None and (s2.rel_path, s2.cls_name) in hier_pairs)
+            for s2 in same_name_syms
+        )
+
+        sym_ids_out: List[str] = []
+        seen_sids: Set[str] = set()
+        mod_files_out: List[str] = []
+        seen_mf: Set[str] = set()
+
+        for f in cand_files:
+            if rel_to_fam.get(f.rel_path) != t_fam or f.call_sites is None:
+                continue
+            cs_hits = f.call_sites.get(bname)
+            if not cs_hits:
+                continue
+            f_imps = _get_file_imp_toks(f)
+            f_aliases = f.import_aliases or {}
+            in_same = f.rel_path == sym.rel_path
+            imp_sym = (bname in f_aliases) or any(imp.endswith("." + bname) for imp in f.imports)
+            imp_cls = bool(cls_short_low and (cls_short_low in f_imps) and _file_imports_target_cls(f, sym.rel_path, cls_short_low))
+            imp_mod = bool(leaf_stem and leaf_stem not in _generic_pkg_segs and (leaf_stem in f_imps))
+            imp_pkg = bool(reexp_pkgs and (reexp_pkgs & f_imps))
+
+            for lineno, recv in cs_hits:
+                if in_same and lineno == sym.start_line:
+                    continue
+                matched = False
+                if sym.cls_name is None:
+                    if not recv:
+                        matched = in_same or imp_sym or imp_mod or all_in_family
+                    else:
+                        r_head = recv.split(".", 1)[0].lower()
+                        al_t = (f_aliases.get(recv) or f_aliases.get(recv.split(".", 1)[0]) or "").lower()
+                        al_toks = {tk for tk in al_t.translate(_imp_trans).split(".") if tk}
+                        matched = (
+                            (bool(leaf_stem) and leaf_stem not in _generic_pkg_segs and (r_head == leaf_stem or leaf_stem in al_toks))
+                            or (r_head in reexp_pkgs)
+                            or bool(reexp_pkgs & al_toks)
+                        )
+                else:
+                    if recv in ("self", "cls", "super"):
+                        enc_s = _enclosing_symbol_id(f.symbols, lineno)
+                        enc_obj = by_id.get(enc_s) if enc_s else None
+                        if enc_obj is not None and enc_obj.cls_name:
+                            matched = (f.rel_path, enc_obj.cls_name) in hier_pairs
+                    elif in_same:
+                        file_name_cnt = sum(1 for s2 in f.symbols if s2.name == bname)
+                        matched = (file_name_cnt == 1) or all_in_family or (recv.split(".", 1)[0].lower() in hier_short_lows)
+                    else:
+                        matched = imp_cls or (imp_mod and (is_non_generic or len(same_name_syms) <= 4)) or all_in_family or (imp_pkg and is_non_generic)
+                if not matched:
+                    continue
+                enc_id = _enclosing_symbol_id(f.symbols, lineno)
+                if enc_id:
+                    if enc_id != sym.sym_id and enc_id not in seen_sids:
+                        seen_sids.add(enc_id)
+                        sym_ids_out.append(enc_id)
+                else:
+                    if f.rel_path not in seen_mf:
+                        seen_mf.add(f.rel_path)
+                        mod_files_out.append(f.rel_path)
+        return sym_ids_out, mod_files_out
+
     out: List[str] = [
         "@impact %s [static heuristic; verify dynamic dispatch/callbacks via tests]" % t,
     ]
@@ -1257,9 +1643,20 @@ def find_impact_radius(
 
     all_hop1_ids: List[str] = []
     all_hop2_pairs: List[Tuple[str, str]] = []
+    mod_level_files: List[str] = []
+    override_syms: List[IRSymbol] = []
     target_ids = {s.sym_id for s in primary}
-    seen_hop1 = set()
-    seen_hop2 = set()
+    seen_hop1: Set[str] = set()
+    seen_hop2: Set[str] = set()
+    seen_mod_files: Set[str] = set()
+    seen_overrides: Set[str] = set()
+
+    def _add_hop1(cid: str) -> None:
+        if cid not in target_ids and cid not in seen_hop1:
+            seen_hop1.add(cid)
+            all_hop1_ids.append(cid)
+
+    primary_cs_files = _batch_callsite_files({s.name for s in primary})
 
     for sym in primary:
         out.append(
@@ -1269,11 +1666,45 @@ def find_impact_radius(
         if sym.callees:
             out.append("  > callees: %s" % ", ".join(sym.callees[:8]))
         for c1 in sym.callers:
-            if c1 not in target_ids and c1 not in seen_hop1:
-                seen_hop1.add(c1)
-                all_hop1_ids.append(c1)
+            _add_hop1(c1)
+        cs_h1, cs_mod = _find_callsite_callers(sym, primary_cs_files.get(sym.name, []))
+        for c1 in cs_h1:
+            _add_hop1(c1)
+        for mf in cs_mod:
+            if mf not in seen_mod_files:
+                seen_mod_files.add(mf)
+                mod_level_files.append(mf)
 
-    for c1 in all_hop1_ids:
+        # Verified subclass overrides + ancestor template-method callers
+        if sym.cls_name:
+            t_fam = rel_to_fam.get(sym.rel_path, "python")
+            sub_pairs = _collect_subclass_pairs(sym.rel_path, sym.cls_name)
+            sub_pairs.discard((sym.rel_path, sym.cls_name))
+            if sub_pairs:
+                for cand in _syms_by_name(t_fam, sym.name):
+                    if cand.sym_id in target_ids or cand.sym_id in seen_overrides or not cand.cls_name:
+                        continue
+                    if (cand.rel_path, cand.cls_name) in sub_pairs:
+                        seen_overrides.add(cand.sym_id)
+                        override_syms.append(cand)
+                        for ov_caller in cand.callers:
+                            _add_hop1(ov_caller)
+            anc_pairs = _collect_ancestor_pairs(sym.rel_path, sym.cls_name)
+            if anc_pairs:
+                for cand in _syms_by_name(t_fam, sym.name):
+                    if cand.sym_id in target_ids or not cand.cls_name:
+                        continue
+                    if (cand.rel_path, cand.cls_name) in anc_pairs:
+                        for base_caller in cand.callers:
+                            bc_obj = by_id.get(base_caller)
+                            if bc_obj is not None and bc_obj.rel_path == cand.rel_path:
+                                _add_hop1(base_caller)
+
+    # Single-pass batch lookup for Hop-2 call_sites across top 20 Hop-1 symbols
+    hop1_batch_syms = [by_id[c1] for c1 in all_hop1_ids[:20] if c1 in by_id]
+    hop1_cs_files = _batch_callsite_files({s1.name for s1 in hop1_batch_syms})
+
+    for idx_h1, c1 in enumerate(all_hop1_ids):
         s1 = by_id.get(c1)
         if not s1:
             continue
@@ -1281,31 +1712,50 @@ def find_impact_radius(
             if c2 not in target_ids and c2 not in seen_hop1 and c2 not in seen_hop2:
                 seen_hop2.add(c2)
                 all_hop2_pairs.append((c2, c1))
+        if idx_h1 < 20:
+            cs_h2, cs_h2_mod = _find_callsite_callers(s1, hop1_cs_files.get(s1.name, []))
+            for c2 in cs_h2:
+                if c2 not in target_ids and c2 not in seen_hop1 and c2 not in seen_hop2:
+                    seen_hop2.add(c2)
+                    all_hop2_pairs.append((c2, c1))
+            for mf in cs_h2_mod:
+                if mf not in seen_mod_files:
+                    seen_mod_files.add(mf)
+                    mod_level_files.append(mf)
 
     prod_h1 = [cid for cid in all_hop1_ids if not _is_test_path(by_id[cid].rel_path if cid in by_id else cid)]
     test_h1 = [cid for cid in all_hop1_ids if cid not in prod_h1]
     prod_h2 = [(c2, c1) for c2, c1 in all_hop2_pairs if not _is_test_path(by_id[c2].rel_path if c2 in by_id else c2)]
     test_h2 = [(c2, c1) for c2, c1 in all_hop2_pairs if (c2, c1) not in prod_h2]
+    prod_mod_files = [mf for mf in mod_level_files if not _is_test_path(mf)]
+    test_mod_files = [mf for mf in mod_level_files if _is_test_path(mf)]
 
-    out.append("HOP1 direct callers (%d prod, %d test):" % (len(prod_h1), len(test_h1)))
-    if not prod_h1 and not test_h1:
+    out.append("HOP1 direct callers (%d prod, %d test):" % (len(prod_h1) + len(prod_mod_files), len(test_h1) + len(test_mod_files)))
+    if not prod_h1 and not test_h1 and not prod_mod_files and not test_mod_files:
         out.append("  (none detected statically)")
-    for cid in prod_h1[:20]:
+    for cid in prod_h1[:25]:
         cs = by_id.get(cid)
         loc = "%s L%d-%d" % (cs.rel_path, cs.start_line, cs.end_line) if cs else ""
         out.append("  < %s (%s)" % (cid, loc))
-    if len(prod_h1) > 20:
-        out.append("  # +%d more Hop-1 prod callers" % (len(prod_h1) - 20))
+    for mf in prod_mod_files[:8]:
+        out.append("  < %s (<module>)" % mf)
+    if len(prod_h1) > 25:
+        out.append("  # +%d more Hop-1 prod callers" % (len(prod_h1) - 25))
 
     out.append("HOP2 transitive callers (%d prod, %d test):" % (len(prod_h2), len(test_h2)))
     if not prod_h2 and not test_h2:
         out.append("  (none detected statically)")
-    for c2, c1 in prod_h2[:20]:
+    for c2, c1 in prod_h2[:25]:
         cs = by_id.get(c2)
         loc = "%s L%d" % (cs.rel_path, cs.start_line) if cs else ""
         out.append("  << %s -> %s (%s)" % (c2, c1, loc))
-    if len(prod_h2) > 20:
-        out.append("  # +%d more Hop-2 prod callers" % (len(prod_h2) - 20))
+    if len(prod_h2) > 25:
+        out.append("  # +%d more Hop-2 prod callers" % (len(prod_h2) - 25))
+
+    if override_syms:
+        out.append("SUBCLASS OVERRIDES (%d):" % len(override_syms))
+        for ov in override_syms[:12]:
+            out.append("  override %s (%s L%d-%d)" % (ov.sym_id, ov.rel_path, ov.start_line, ov.end_line))
 
     # Affected routes (handlers matching target / hop1 / hop2)
     affected_syms = target_ids | seen_hop1 | seen_hop2
@@ -1314,6 +1764,8 @@ def find_impact_radius(
     affected_files = {by_id[sid].rel_path for sid in affected_syms if sid in by_id}
     routes_hit = []
     for f in doc.files:
+        if not f.routes:
+            continue
         for r in f.routes:
             if (
                 (r.handler and (r.handler in affected_syms or r.handler in affected_locals or r.handler in affected_names))
@@ -1321,50 +1773,86 @@ def find_impact_radius(
             ):
                 routes_hit.append(r)
     if routes_hit:
+        prod_routes = [r for r in routes_hit if not _is_test_path(r.rel_path)]
+        if prod_routes:
+            routes_hit = prod_routes
         out.append("ROUTES affected (%d):" % len(routes_hit))
         for r in routes_hit[:12]:
             out.append("  route %s %s (%s L%d) > %s" % (r.method, r.path, r.rel_path, r.start_line, r.handler or "-"))
 
-    # Related test files to run for verification (direct/transitive callers + test files importing target & calling it)
+    # Related test files to run for verification (direct/transitive callers + test files importing/calling target)
     test_files: List[str] = []
-    seen_tf = set()
+    seen_tf: Set[str] = set()
     for cid in test_h1 + [c2 for c2, _ in test_h2]:
         cs = by_id.get(cid)
         rp = cs.rel_path if cs else cid
         if rp not in seen_tf:
             seen_tf.add(rp)
             test_files.append(rp)
+    for mf in test_mod_files:
+        if mf not in seen_tf:
+            seen_tf.add(mf)
+            test_files.append(mf)
+
+    primary_fams = {rel_to_fam.get(s.rel_path, "python") for s in primary}
     target_mod_toks: Set[str] = set()
+    target_reexp_toks: Set[str] = set()
     target_bare_names: Set[str] = set()
+    target_non_generic_names: Set[str] = set()
     for sym in primary:
         target_bare_names.add(sym.name)
+        if len(sym.name) >= 5 and sym.name.lower() not in _GENERIC_ENGINE_METHODS and sym.name not in _BUILTIN_CALLS:
+            target_non_generic_names.add(sym.name)
         m_short = sym.sym_id.split(":", 1)[0].rsplit("/", 1)[-1].lower()
-        if m_short:
+        if m_short and m_short not in _generic_pkg_segs:
             target_mod_toks.add(m_short)
+        leaf_s = os.path.splitext(os.path.basename(sym.rel_path))[0].lower()
+        if leaf_s and leaf_s not in _generic_pkg_segs:
+            target_mod_toks.add(leaf_s)
         if sym.cls_name:
             target_mod_toks.add(sym.cls_name.rsplit(".", 1)[-1].lower())
+        target_reexp_toks |= file_reexp_pkgs.get(sym.rel_path, set())
+
     for f in doc.files:
         if f.rel_path in seen_tf or not _is_test_path(f.rel_path):
             continue
-        f_imps = {tok.lower() for imp in f.imports for tok in re.split(r"[./\\:]", imp) if tok}
-        if not (f_imps & target_mod_toks):
+        if rel_to_fam.get(f.rel_path) not in primary_fams:
             continue
-        has_call = False
         if f.call_sites is not None:
-            has_call = any(bn in f.call_sites for bn in target_bare_names)
+            calls_target = any(bn in f.call_sites for bn in target_bare_names)
+            calls_non_generic = any(bn in f.call_sites for bn in target_non_generic_names)
         else:
-            has_call = any(
+            calls_target = any(
                 any(rc == bn or rc.endswith("." + bn) for bn in target_bare_names)
                 for s in f.symbols for rc in s.raw_calls
             )
-        if not has_call:
-            has_call = any(s.name in target_bare_names for s in f.symbols)
-        if has_call:
+            calls_non_generic = any(
+                any(rc == bn or rc.endswith("." + bn) for bn in target_non_generic_names)
+                for s in f.symbols for rc in s.raw_calls
+            )
+        if calls_non_generic:
+            seen_tf.add(f.rel_path)
+            test_files.append(f.rel_path)
+            continue
+        f_aliases = f.import_aliases or {}
+        imports_sym_directly = any(
+            (bn in f_aliases) or any(imp.endswith("." + bn) for imp in f.imports)
+            for bn in target_bare_names
+        )
+        if imports_sym_directly:
+            seen_tf.add(f.rel_path)
+            test_files.append(f.rel_path)
+            continue
+        defines_target = any(s.name in target_bare_names for s in f.symbols)
+        if not calls_target and not defines_target:
+            continue
+        f_imps = _get_file_imp_toks(f)
+        if (f_imps & target_mod_toks) or (defines_target and (f_imps & target_reexp_toks)):
             seen_tf.add(f.rel_path)
             test_files.append(f.rel_path)
     if test_files:
         out.append("TESTS related (%d files):" % len(test_files))
-        for tf in test_files[:12]:
+        for tf in test_files[:18]:
             out.append("  test %s" % tf)
 
     return slice_utf8_bytes("\n".join(out), max_chars)
