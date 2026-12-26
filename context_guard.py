@@ -63,6 +63,10 @@ HOG_AUDIT_MIN_FILE_TOKENS = 8_000
 HOG_SPIKE_MIN_CTX = 80_000
 HOG_SPIKE_DELTA_TOKENS = 18_000
 HOG_ATTACH_MIN_FILE_TOKENS = 1_500
+REREAD_LARGE_FILE_MIN_LINES = 800
+REREAD_LARGE_FILE_MIN_COUNT = 3
+REREAD_PROBE_MAX_BYTES = 512 * 1024
+SCHEMA_DRIFT_MIN_BYTES = 64 * 1024
 
 # v1.4.1 Cold-Cache Circuit Breaker, Local Handoff, Detached Watcher & GUI Gate defaults
 COLD_BREAKER_DEFAULT_TOKENS = 180_000
@@ -835,6 +839,7 @@ def summarize_recent_file_hogs(steps, ws_dir=None, top_n=3):
                 pos_delta = nxt_eff - cur_eff
 
         tc_records = []
+        write_tok_sum = 0
         for tc in tcs:
             tname = str(tc.get("name") or "").strip()
             low = tname.lower()
@@ -843,9 +848,15 @@ def summarize_recent_file_hogs(steps, ws_dir=None, top_n=3):
             args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
             files = _extract_hog_files_from_tc(tname, args, ws_dir=ws_dir)
             try:
-                arg_b = len(json.dumps(args, ensure_ascii=False))
+                arg_b = len(json.dumps(args, ensure_ascii=False).encode("utf-8", errors="replace"))
             except (TypeError, ValueError):
                 arg_b = 64
+            is_write_edit = low in _WRITE_TOOL_NAMES or low in ("edit", "multiedit", "write", "notebookedit")
+            if is_write_edit:
+                wtok = max(1, int(round(float(arg_b) / 3.8))) if arg_b > 0 else 0
+                write_tok_sum += wtok
+                tc_records.append((tname, low, files, 0, True, wtok))
+                continue
             if low in _HOG_RAW_READ_TOOLS:
                 base_w = 2400
             elif low == "cm_read":
@@ -854,19 +865,23 @@ def summarize_recent_file_hogs(steps, ws_dir=None, top_n=3):
                 base_w = 1200
             else:
                 base_w = 400
-            tc_records.append((tname, low, files, max(64, base_w + arg_b)))
+            tc_records.append((tname, low, files, max(64, base_w + arg_b), False, 0))
 
         if not tc_records:
             continue
         total_w = max(1, sum(r[3] for r in tc_records))
-        for tname, low, files, w in tc_records:
+        rem_delta = max(0, pos_delta - write_tok_sum)
+        for tname, low, files, w, is_write_edit, wtok in tc_records:
             if not files:
                 continue
-            tc_tok = int(round(pos_delta * (float(w) / float(total_w)))) if pos_delta > 0 else 0
+            if is_write_edit:
+                tc_tok = wtok
+            else:
+                tc_tok = int(round(rem_delta * (float(w) / float(total_w)))) if rem_delta > 0 else 0
             per_file_tok = max(1, tc_tok // len(files)) if tc_tok > 0 else 0
             is_raw = low in _HOG_RAW_READ_TOOLS
             is_cm = low == "cm_read"
-            is_ed = low in _WRITE_TOOL_NAMES or low in ("edit", "multiedit", "write", "py_exec")
+            is_ed = is_write_edit or low == "py_exec"
             for fp in files:
                 fs = file_stats.setdefault(
                     fp,
@@ -936,6 +951,174 @@ def _extract_model(obj):
     return ""
 
 
+def _resolve_raw_read_targets(tc, ws_dir=None):
+    """Extract `(display_path, disk_path)` pairs for raw single-file read calls (`read_file`/`view_file`/`read`/`cat`)."""
+    if not isinstance(tc, dict):
+        return []
+    low = str(tc.get("name") or "").strip().lower()
+    if low not in _HOG_RAW_READ_TOOLS:
+        return []
+    args = tc.get("args")
+    if not isinstance(args, dict):
+        return []
+
+    real_ws = None
+    if ws_dir and os.path.isdir(ws_dir):
+        try:
+            real_ws = os.path.realpath(ws_dir)
+        except OSError:
+            real_ws = None
+
+    out = []
+    seen = set()
+    for sk in ("Path", "TargetFile", "AbsolutePath", "file", "path", "file_path", "filePath"):
+        v = args.get(sk)
+        if not isinstance(v, str) or not v.strip():
+            continue
+        p = v.strip().strip("\"'`")
+        clean_p = re.sub(r":(?:\d+(?:[-:,]\d+)*|[A-Za-z_][A-Za-z0-9_.]*)$", "", p).strip()
+        if len(clean_p) == 1 and len(p) >= 3 and p[1] == ":":
+            clean_p = p
+        if not clean_p or "*" in clean_p or "?" in clean_p:
+            continue
+        disp = _sanitize_hog_display_path(clean_p, ws_dir=ws_dir)
+        if not disp or disp == "[REDACTED_SECRET_FILE]" or disp in seen:
+            continue
+        disk_path = ""
+        try:
+            if os.path.isabs(clean_p):
+                if not _is_sensitive_rel(clean_p):
+                    disk_path = os.path.realpath(clean_p)
+            elif real_ws:
+                cand = os.path.realpath(os.path.join(real_ws, clean_p))
+                if os.path.commonpath([real_ws, cand]) == real_ws and not _is_sensitive_rel(clean_p):
+                    disk_path = cand
+        except (OSError, ValueError):
+            disk_path = ""
+        seen.add(disp)
+        out.append((disp, disk_path))
+    return out
+
+
+def _file_exceeds_lines(path, line_limit=REREAD_LARGE_FILE_MIN_LINES, max_probe_bytes=REREAD_PROBE_MAX_BYTES):
+    """Bounded check whether `path` exceeds `line_limit` lines; stops immediately once exceeded."""
+    try:
+        if not path or not os.path.isfile(path):
+            return False
+        if os.path.getsize(path) <= line_limit:
+            return False
+        nl_count = 0
+        rem = int(max_probe_bytes)
+        last_byte = b""
+        eof_reached = False
+        with open(path, "rb") as fh:
+            chunk = fh.read(min(4096, rem))
+            if not chunk or b"\x00" in chunk:
+                return False
+            nl_count += chunk.count(b"\n")
+            if nl_count > line_limit:
+                return True
+            last_byte = chunk[-1:]
+            rem -= len(chunk)
+            if len(chunk) < 4096:
+                eof_reached = True
+            while not eof_reached and rem > 0:
+                want = min(32768, rem)
+                chunk = fh.read(want)
+                if not chunk:
+                    eof_reached = True
+                    break
+                nl_count += chunk.count(b"\n")
+                if nl_count > line_limit:
+                    return True
+                last_byte = chunk[-1:]
+                rem -= len(chunk)
+                if len(chunk) < want:
+                    eof_reached = True
+        if eof_reached:
+            total_lines = nl_count + (0 if last_byte == b"\n" else 1)
+            return total_lines > line_limit
+        return False
+    except OSError:
+        return False
+
+
+def _evaluate_large_file_reread_alerts(st, steps, ws_dir=None):
+    """Emit a 0-token card once per >800-line file per session when raw `read_file` hits 3+ times."""
+    counts = st.get("raw_read_counts")
+    counts = dict(counts) if isinstance(counts, dict) else {}
+    counted_step = int(st.get("raw_read_counted_step", -1))
+    warned = [str(x) for x in (st.get("reread_warned_files") or []) if isinstance(x, str)]
+    warned_set = set(warned)
+    small_cache = st.get("reread_small_sizes")
+    small_cache = dict(small_cache) if isinstance(small_cache, dict) else {}
+
+    max_si = counted_step
+    newly_hit = {}
+    for s in steps:
+        try:
+            si = int(s.get("step_index", -1))
+        except (TypeError, ValueError):
+            si = -1
+        if si <= counted_step:
+            continue
+        if si > max_si:
+            max_si = si
+        for tc in s.get("tool_calls") or []:
+            for disp, disk_path in _resolve_raw_read_targets(tc, ws_dir=ws_dir):
+                cnt = int(counts.get(disp) or 0) + 1
+                counts[disp] = cnt
+                if cnt >= REREAD_LARGE_FILE_MIN_COUNT and disp not in warned_set:
+                    newly_hit[disp] = disk_path
+
+    reread_alerts = []
+    for disp, disk_path in newly_hit.items():
+        if disp in warned_set or not disk_path:
+            continue
+        try:
+            cur_sz = os.path.getsize(disk_path)
+        except OSError:
+            continue
+        if small_cache.get(disp) == cur_sz:
+            continue
+        if _file_exceeds_lines(disk_path, line_limit=REREAD_LARGE_FILE_MIN_LINES):
+            warned.append(disp)
+            warned_set.add(disp)
+            small_cache.pop(disp, None)
+            reread_alerts.append(
+                "**Repeated Large-File Read (`%s`, `%dx` raw `read_file`, `>800L`):** "
+                "Use `cm_read(op=\"slices\", ranges=[\"%s:start-end\"], max_chars=9000)` or `cm_read(op=\"outline\", paths=[\"%s\"])` "
+                "instead of re-reading the file (identical `cm_read` calls also dedup automatically)."
+                % (disp, int(counts.get(disp) or REREAD_LARGE_FILE_MIN_COUNT), disp, disp)
+            )
+        else:
+            small_cache[disp] = cur_sz
+
+    if len(counts) > 64:
+        top_keys = sorted(counts.keys(), key=lambda k: (-int(counts.get(k) or 0), k))[:64]
+        counts = {k: counts[k] for k in top_keys}
+    if len(warned) > 64:
+        warned = warned[-64:]
+    if len(small_cache) > 64:
+        for old_k in list(small_cache.keys())[:-64]:
+            small_cache.pop(old_k, None)
+
+    st["raw_read_counts"] = counts
+    st["raw_read_counted_step"] = max_si
+    st["reread_warned_files"] = warned
+    st["reread_small_sizes"] = small_cache
+    return reread_alerts
+
+
+def _fmt_bytes_short(num_bytes):
+    n = float(max(0, int(num_bytes or 0)))
+    if n >= 1_048_576:
+        return "%.1f MB" % (n / 1_048_576.0)
+    if n >= 1024:
+        return "%.1f KB" % (n / 1024.0)
+    return "%d B" % int(n)
+
+
 def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
     """O(1) tail-read of `transcript.jsonl` (safe UTF-8 & CRLF, <20ms even on 10MB+ files)."""
     empty = {
@@ -946,6 +1129,7 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
         "prev_assistant_text": "",
         "last_assistant_text": "",
         "recent_files": [],
+        "file_size": 0,
     }
     if not transcript_path or not isinstance(transcript_path, str) or not os.path.isfile(transcript_path):
         return empty
@@ -967,7 +1151,9 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
         if nl != -1:
             raw = raw[nl + 1 :]
         else:
-            return empty
+            res_empty = dict(empty)
+            res_empty["file_size"] = size
+            return res_empty
 
     text = raw.decode("utf-8", errors="replace")
     steps = []
@@ -1075,6 +1261,7 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
         "prev_assistant_text": assistant_texts[-2] if len(assistant_texts) >= 2 else "",
         "last_assistant_text": last_assistant_text,
         "recent_files": _extract_raw_files_from_steps(steps),
+        "file_size": size,
     }
 
 
@@ -2589,6 +2776,32 @@ def handle_pre_invocation(payload, now_ts=None):
     parsed = read_transcript_tail(tp)
     steps = parsed["steps"]
     if not steps:
+        file_size = int(parsed.get("file_size") or 0)
+        if file_size > SCHEMA_DRIFT_MIN_BYTES:
+            state_path = _state_file_path(payload, tp)
+            st = _load_state(state_path)
+            if not st.get("warned_schema_drift") and st.get("last_seen_step") is None:
+                st["warned_schema_drift"] = True
+                st["transcript_path"] = tp
+                st["last_activity_ts"] = now
+                _save_state(state_path, st)
+                md = (
+                    "**[CodeMode Context Guard]**\n"
+                    "- **Transcript Schema Drift** (`%s`, `0` model steps parsed from tail): "
+                    "host transcript format may have changed, so token/cache thresholds are inactive "
+                    "(non-blocking fail-open). Run `/codemode-setup` or check for a MemIR-MCP update."
+                    % _fmt_bytes_short(file_size)
+                )
+                return {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": "",
+                                "metadata": {"user_markdown": md},
+                            }
+                        }
+                    ]
+                }
         return {}
 
     last = steps[-1]
@@ -2846,6 +3059,11 @@ def handle_pre_invocation(payload, now_ts=None):
                     % edit_streak
                 )
 
+    # 4b. Repeated raw `read_file` on the same >800-line file (3rd+ time, once per file per session)
+    reread_alerts = _evaluate_large_file_reread_alerts(st, steps, ws_dir=ws_dir)
+    if reread_alerts:
+        alerts.extend(reread_alerts)
+
     # 5. 0-token Top Context-Hog surfacing (spike card, >=120K milestone card, or attached to active cards)
     hog_info = summarize_recent_file_hogs(steps, ws_dir=ws_dir, top_n=3)
     top_hogs = hog_info["top_files"]
@@ -3092,6 +3310,32 @@ def handle_pre_tool_use(payload, now_ts=None):
     parsed = read_transcript_tail(tp)
     steps = parsed["steps"]
     if not steps:
+        file_size = int(parsed.get("file_size") or 0)
+        if file_size > SCHEMA_DRIFT_MIN_BYTES:
+            state_path = _state_file_path(payload, tp)
+            st = _load_state(state_path)
+            if not st.get("warned_schema_drift") and st.get("last_seen_step") is None:
+                st["warned_schema_drift"] = True
+                st["transcript_path"] = tp
+                st["last_activity_ts"] = now
+                _save_state(state_path, st)
+                md = (
+                    "**[CodeMode Context Guard]**\n"
+                    "- **Transcript Schema Drift** (`%s`, `0` model steps parsed from tail): "
+                    "host transcript format may have changed, so token/cache thresholds are inactive "
+                    "(non-blocking fail-open). Run `/codemode-setup` or check for a MemIR-MCP update."
+                    % _fmt_bytes_short(file_size)
+                )
+                return {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": "",
+                                "metadata": {"user_markdown": md},
+                            }
+                        }
+                    ]
+                }
         return {}
 
     last = steps[-1]

@@ -59,6 +59,26 @@ _LOCKFILE_NAMES = {
     "gemfile.lock", "go.sum",
 }
 
+_SOURCE_CODE_EXTS = {
+    ".py", ".pyi", ".pyw", ".pyx",
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx",
+    ".cs", ".fs", ".fsx", ".vb",
+    ".java", ".kt", ".kts", ".scala", ".groovy", ".gradle",
+    ".go", ".rs", ".zig", ".nim", ".d", ".v", ".odin",
+    ".rb", ".rake", ".php", ".pl", ".pm", ".lua", ".luau",
+    ".swift", ".m", ".mm", ".dart", ".ex", ".exs", ".erl", ".hrl",
+    ".hs", ".ml", ".mli", ".clj", ".cljs", ".cljc", ".el", ".lisp", ".scm", ".rkt",
+    ".r", ".jl", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".psd1", ".bat", ".cmd",
+    ".vue", ".svelte", ".astro", ".html", ".htm", ".css", ".scss", ".sass", ".less",
+    ".proto", ".graphql", ".gql", ".tf", ".hcl", ".nix", ".sol", ".wgsl", ".glsl", ".hlsl",
+    ".cmake", ".mk",
+}
+
+_SOURCE_CODE_NAMES = {
+    "makefile", "gnumakefile", "dockerfile",
+}
+
 _RAW_READ_TOOLS = {
     "read_file", "view_file", "read", "cat",
 }
@@ -68,8 +88,8 @@ _SEARCH_TOOLS = {
 }
 
 _WRITE_EDIT_TOOLS = {
-    "edit_file", "replace_file_content", "multi_replace_file_content",
-    "write_to_file", "create_file", "edit", "multiedit", "write", "notebookedit",
+    "edit_file", "multi_edit", "replace_file_content", "multi_replace_file_content",
+    "write_file", "write_to_file", "create_file", "edit", "multiedit", "write", "notebookedit",
 }
 
 _SHELL_TOOLS = {
@@ -518,22 +538,47 @@ def audit_transcript(transcript_path, ws_dir=None, top_n=10, now_ts=None):
         # Distribute generic_out_bytes across tool calls without explicit Claude tool_use_id bytes
         unassigned_tcs = [tc for tc in tcs if tc["out_bytes"] == 0]
         if st["generic_out_bytes"] > 0 and unassigned_tcs:
-            share = st["generic_out_bytes"] // len(unassigned_tcs)
-            rem = st["generic_out_bytes"] - share * len(unassigned_tcs)
-            for j, tc in enumerate(unassigned_tcs):
-                tc["out_bytes"] = share + (rem if j == 0 else 0)
+            unassigned_writes = [tc for tc in unassigned_tcs if tc["name"].lower() in _WRITE_EDIT_TOOLS]
+            unassigned_non_writes = [tc for tc in unassigned_tcs if tc["name"].lower() not in _WRITE_EDIT_TOOLS]
+            if unassigned_writes and unassigned_non_writes:
+                # Write/edit acknowledgements are small; keep large read/shell output on non-write calls
+                write_share = min(128, st["generic_out_bytes"] // len(unassigned_tcs))
+                for tc in unassigned_writes:
+                    tc["out_bytes"] = write_share
+                rem_bytes = max(0, st["generic_out_bytes"] - write_share * len(unassigned_writes))
+                share = rem_bytes // len(unassigned_non_writes)
+                rem = rem_bytes - share * len(unassigned_non_writes)
+                for j, tc in enumerate(unassigned_non_writes):
+                    tc["out_bytes"] = share + (rem if j == 0 else 0)
+            else:
+                share = st["generic_out_bytes"] // len(unassigned_tcs)
+                rem = st["generic_out_bytes"] - share * len(unassigned_tcs)
+                for j, tc in enumerate(unassigned_tcs):
+                    tc["out_bytes"] = share + (rem if j == 0 else 0)
 
-        step_payload_weights = []
+        # Attribute write/edit tools strictly by their tool payload bytes (never reasoning+input step delta)
+        write_attrib_sum = 0
+        non_write_weights = []
         for tc in tcs:
-            w = max(64, int(tc["out_bytes"]) + int(tc["arg_bytes"]))
-            step_payload_weights.append(w)
-        total_w = max(1, sum(step_payload_weights))
+            low_t = tc["name"].lower()
+            if low_t in _WRITE_EDIT_TOOLS:
+                w_payload = int(tc["out_bytes"]) + int(tc["arg_bytes"])
+                write_attrib_sum += _est_tokens_from_bytes(w_payload)
+                non_write_weights.append(0)
+            else:
+                non_write_weights.append(max(64, int(tc["out_bytes"]) + int(tc["arg_bytes"])))
+        total_non_write_w = max(1, sum(non_write_weights))
+        rem_delta_tok = max(0, pos_delta_tok - write_attrib_sum)
 
-        for tc, w in zip(tcs, step_payload_weights):
+        for tc, nw in zip(tcs, non_write_weights):
             tname = tc["name"]
-            payload_b = int(tc["out_bytes"]) + (int(tc["arg_bytes"]) if tname.lower() in _WRITE_EDIT_TOOLS else 0)
-            if pos_delta_tok > 0:
-                attrib_tok = int(round(pos_delta_tok * (float(w) / float(total_w))))
+            low_t = tname.lower()
+            is_write_edit = low_t in _WRITE_EDIT_TOOLS
+            payload_b = int(tc["out_bytes"]) + (int(tc["arg_bytes"]) if is_write_edit else 0)
+            if is_write_edit:
+                attrib_tok = _est_tokens_from_bytes(payload_b)
+            elif rem_delta_tok > 0:
+                attrib_tok = int(round(rem_delta_tok * (float(nw) / float(total_non_write_w))))
             else:
                 attrib_tok = _est_tokens_from_bytes(payload_b)
 
@@ -777,39 +822,55 @@ def audit_workspace(ws_dir, top_n=10):
                 if sz < 2048:
                     continue
                 is_lock = low_fn in _LOCKFILE_NAMES
-                candidates.append((sz, rel, fp, is_lock))
+                is_source = (not is_lock) and (ext in _SOURCE_CODE_EXTS or low_fn in _SOURCE_CODE_NAMES)
+                candidates.append((sz, rel, fp, is_lock, is_source))
     except OSError:
         pass
 
-    # Prioritize source/doc files ahead of lockfiles unless lockfiles are huge, inspect top 40 for line counts
-    non_lock = sorted([c for c in candidates if not c[3]], key=lambda x: -x[0])
-    locks = sorted([c for c in candidates if c[3]], key=lambda x: -x[0])
-    shortlist = non_lock[: max(top_n * 2, 24)] + locks[:2]
+    # Split source code vs non-source data/fixture/doc files BEFORE shortlisting so test-data never crowds out code
+    source_cands = sorted([c for c in candidates if c[4]], key=lambda x: -x[0])
+    data_cands = sorted([c for c in candidates if not c[4] and not c[3]], key=lambda x: -x[0])
+    lock_cands = sorted([c for c in candidates if c[3]], key=lambda x: -x[0])
+    source_shortlist = source_cands[: max(top_n * 2, 24)]
+    data_shortlist = data_cands[: max(top_n * 2, 24)] + lock_cands[:2]
 
-    heavy_files = []
-    for sz, rel, fp, is_lock in shortlist:
-        lines, is_bin = _count_lines_fast(fp)
-        if is_bin:
-            continue
-        est_tok = _est_tokens_from_bytes(sz)
-        truncates = lines > READ_FILE_LINE_LIMIT or sz > READ_FILE_BYTE_LIMIT
-        if is_lock:
-            rec_cmd = "skip raw read (lockfile); use cm_read(op='diff', stat_only=True)"
-        elif lines >= 800:
-            rec_cmd = "cm_read(op='map', paths=['%s'])  # section map" % rel
-        else:
-            rec_cmd = "cm_read(op='outline', paths=['%s'])" % rel
-        heavy_files.append({
-            "path": rel,
-            "bytes": sz,
-            "lines": lines,
-            "est_full_read_tokens": est_tok,
-            "exceeds_read_file_cap": truncates,
-            "is_lockfile": is_lock,
-            "recommended": rec_cmd,
-        })
+    def _inspect_shortlist(shortlist, is_source_group):
+        out = []
+        for sz, rel, fp, is_lock, _is_src in shortlist:
+            lines, is_bin = _count_lines_fast(fp)
+            if is_bin:
+                continue
+            est_tok = _est_tokens_from_bytes(sz)
+            truncates = lines > READ_FILE_LINE_LIMIT or sz > READ_FILE_BYTE_LIMIT
+            if is_lock:
+                rec_cmd = "skip raw read (lockfile); use cm_read(op='diff', stat_only=True)"
+            elif not is_source_group:
+                rec_cmd = (
+                    "cm_read(op='slices', ranges=['%s:1-80'])  # sample data" % rel
+                    if truncates
+                    else "cm_read(op='slices', ranges=['%s:1-80'])" % rel
+                )
+            elif lines >= 800:
+                rec_cmd = "cm_read(op='map', paths=['%s'])  # section map" % rel
+            else:
+                rec_cmd = "cm_read(op='outline', paths=['%s'])" % rel
+            out.append({
+                "path": rel,
+                "bytes": sz,
+                "lines": lines,
+                "est_full_read_tokens": est_tok,
+                "exceeds_read_file_cap": truncates,
+                "is_lockfile": is_lock,
+                "category": "source" if is_source_group else "data",
+                "recommended": rec_cmd,
+            })
+        return out
 
-    heavy_files.sort(key=lambda r: (1 if r["is_lockfile"] else 0, -r["bytes"]))
+    heavy_source_files = _inspect_shortlist(source_shortlist, True)
+    heavy_source_files.sort(key=lambda r: -r["bytes"])
+    heavy_data_files = _inspect_shortlist(data_shortlist, False)
+    heavy_data_files.sort(key=lambda r: (1 if r["is_lockfile"] else 0, -r["bytes"]))
+
     handoff_preview = context_guard.load_recent_handoff(real_ws)
     has_pending = "@pending_prompt" in (handoff_preview or "")
 
@@ -822,7 +883,8 @@ def audit_workspace(ws_dir, top_n=10):
         "handoff_ready": bool(handoff_preview),
         "handoff_bytes": len((handoff_preview or "").encode("utf-8")),
         "handoff_has_pending_prompt": has_pending,
-        "heavy_repo_files": heavy_files[:top_n],
+        "heavy_repo_files": heavy_source_files[:top_n],
+        "heavy_data_files": heavy_data_files[:top_n],
     }
 
 
@@ -958,7 +1020,7 @@ def format_markdown_report(sess, sess_source, ws, recs):
 
         if ws["heavy_repo_files"]:
             lines.append("")
-            lines.append("| Largest Repo Files (Raw-Read Risk) | Lines | Size | Raw Read Cost | Cheap `cm_read` Alternative |")
+            lines.append("| Largest Source Files (Raw-Read Risk) | Lines | Size | Raw Read Cost | Cheap `cm_read` Alternative |")
             lines.append("|---|---:|---:|---:|---|")
             for hf in ws["heavy_repo_files"]:
                 cap_flag = " *(exceeds read_file)*" if hf["exceeds_read_file_cap"] else ""
@@ -971,6 +1033,24 @@ def format_markdown_report(sess, sess_source, ws, recs):
                         _fmt_bytes(hf["bytes"]),
                         _fmt_tok(hf["est_full_read_tokens"]),
                         hf["recommended"],
+                    )
+                )
+
+        if ws.get("heavy_data_files"):
+            lines.append("")
+            lines.append("| Largest Data / Fixture Files (Non-Source) | Lines | Size | Raw Read Cost | Cheap `cm_read` Alternative |")
+            lines.append("|---|---:|---:|---:|---|")
+            for df in ws["heavy_data_files"]:
+                cap_flag = " *(exceeds read_file)*" if df["exceeds_read_file_cap"] else ""
+                lines.append(
+                    "| `%s`%s | %d | %s | `~%s` tok | `%s` |"
+                    % (
+                        df["path"],
+                        cap_flag,
+                        df["lines"],
+                        _fmt_bytes(df["bytes"]),
+                        _fmt_tok(df["est_full_read_tokens"]),
+                        df["recommended"],
                     )
                 )
 
@@ -1283,10 +1363,11 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
 
     if (w) {
       var heavy = w.heavy_repo_files || [];
+      var heavyData = w.heavy_data_files || [];
       html += '<div class="card section"><h3><span>Workspace Resident Tax &amp; Largest Source Files (' + esc(w.workspace) + ')</span>' +
         '<span class="kpi-sub">Resident: ' + esc(fmtBytes(w.resident_total_bytes)) + ' (~' + esc(fmtTok(w.resident_total_est_tokens)) + ' tok)</span></h3>';
       if (heavy.length) {
-        html += '<table><thead><tr><th>File</th><th class="num">Lines</th><th class="num">Size</th><th class="num">Raw Read Cost</th><th>cm_read Alternative</th></tr></thead><tbody>';
+        html += '<table><thead><tr><th>Source File</th><th class="num">Lines</th><th class="num">Size</th><th class="num">Raw Read Cost</th><th>cm_read Alternative</th></tr></thead><tbody>';
         for (var k = 0; k < Math.min(heavy.length, 8); k++) {
           var hf = heavy[k];
           html += '<tr><td><code>' + esc(hf.path) + '</code>' + (hf.exceeds_read_file_cap ? ' <span class="badge soft">&gt;800L/46KB</span>' : '') + '</td>' +
@@ -1294,6 +1375,19 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
             '<td class="num">' + esc(fmtBytes(hf.bytes)) + '</td>' +
             '<td class="num">~' + esc(fmtTok(hf.est_full_read_tokens)) + '</td>' +
             '<td><code>' + esc(hf.recommended) + '</code></td></tr>';
+        }
+        html += '</tbody></table>';
+      }
+      if (heavyData.length) {
+        html += '<h3 style="margin-top:12px"><span>Largest Data / Fixture Files (Non-Source)</span></h3>' +
+          '<table><thead><tr><th>Data / Fixture File</th><th class="num">Lines</th><th class="num">Size</th><th class="num">Raw Read Cost</th><th>cm_read Alternative</th></tr></thead><tbody>';
+        for (var d = 0; d < Math.min(heavyData.length, 8); d++) {
+          var df = heavyData[d];
+          html += '<tr><td><code>' + esc(df.path) + '</code>' + (df.exceeds_read_file_cap ? ' <span class="badge soft">&gt;800L/46KB</span>' : '') + '</td>' +
+            '<td class="num">' + esc(df.lines) + '</td>' +
+            '<td class="num">' + esc(fmtBytes(df.bytes)) + '</td>' +
+            '<td class="num">~' + esc(fmtTok(df.est_full_read_tokens)) + '</td>' +
+            '<td><code>' + esc(df.recommended) + '</code></td></tr>';
         }
         html += '</tbody></table>';
       }

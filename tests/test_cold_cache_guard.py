@@ -1396,6 +1396,181 @@ class TestColdCacheGuardV141(unittest.TestCase):
         self.assertIn("STAY_IN_CHAT_DEEP_MARKER_1300B", cc_cmp)
         self.assertLessEqual(len(cc_cmp.encode("utf-8")), 5500)
 
+    def test_12_large_file_reread_card_and_schema_drift_card(self):
+        t0 = 1767600000.0
+
+        # --- D12: 0-token card on 3rd raw read_file of same >800L file, once per file per session ---
+        giant_a = os.path.join(self.repo, "src", "giant_a.py")
+        giant_b = os.path.join(self.repo, "src", "giant_b.py")
+        exact_800 = os.path.join(self.repo, "src", "exact_800.py")
+        exact_801 = os.path.join(self.repo, "src", "exact_801.py")
+        small_f = os.path.join(self.repo, "src", "small_f.py")
+        secret_env = os.path.join(self.repo, ".env")
+        with open(giant_a, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("".join("def ga_%04d(x):\n    return x + %d\n" % (i, i) for i in range(450)))  # 900 lines
+        with open(giant_b, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("".join("def gb_%04d(x):\n    return x + %d\n" % (i, i) for i in range(425)))  # 850 lines
+        with open(exact_800, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("x = 1\n" * 800)
+        with open(exact_801, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("x = 1\n" * 801)
+        with open(small_f, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("y = 2\n" * 200)
+        with open(secret_env, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("KEY=val\n" * 850)
+
+        self.assertFalse(context_guard._file_exceeds_lines(exact_800, 800))
+        self.assertTrue(context_guard._file_exceeds_lines(exact_801, 800))
+        self.assertFalse(context_guard._file_exceeds_lines(small_f, 800))
+
+        tp_rr = os.path.join(self.tmp, "reread_large.jsonl")
+
+        def _call_pre(steps_list, ts):
+            _write_jsonl(tp_rr, steps_list)
+            return context_guard.handle_pre_invocation(
+                {
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 1,
+                    "transcriptPath": tp_rr,
+                    "workspacePaths": [self.repo],
+                },
+                now_ts=ts,
+            )
+
+        def _md_only(res):
+            if not res:
+                return ""
+            sm = res["injectSteps"][0]["systemMessage"]
+            self.assertEqual(sm["systemMessage"], "")  # strictly 0-token user_markdown only
+            return sm["metadata"]["user_markdown"]
+
+        # Read #1 and #2 of giant_a.py -> NO reread card yet
+        steps = [_make_step(1, t0, 2000, 30000, tool_calls=[{"name": "read_file", "args": {"Path": giant_a}}])]
+        self.assertNotIn("Repeated Large-File Read", _md_only(_call_pre(steps, t0 + 2)))
+        steps.append(_make_step(2, t0 + 4, 2000, 34000, tool_calls=[{"name": "read_file", "args": {"Path": giant_a}}]))
+        self.assertNotIn("Repeated Large-File Read", _md_only(_call_pre(steps, t0 + 6)))
+
+        # Read #3 of giant_a.py -> fires 0-token card suggesting cm_read(op="slices")!
+        steps.append(_make_step(3, t0 + 8, 2000, 38000, tool_calls=[{"name": "read_file", "args": {"Path": giant_a}}]))
+        md3 = _md_only(_call_pre(steps, t0 + 10))
+        self.assertIn("Repeated Large-File Read", md3)
+        self.assertIn("src/giant_a.py", md3)
+        self.assertIn('cm_read(op="slices"', md3)
+        self.assertIn("max_chars=9000", md3)
+
+        # Same step re-invoked -> silent
+        self.assertEqual(_call_pre(steps, t0 + 11), {})
+
+        # Read #4 of giant_a.py -> once per file per session, must NOT re-fire!
+        steps.append(_make_step(4, t0 + 14, 2000, 40000, tool_calls=[{"name": "read_file", "args": {"Path": giant_a}}]))
+        self.assertNotIn("Repeated Large-File Read", _md_only(_call_pre(steps, t0 + 16)))
+
+        # 3x raw read_file on <=800L files (exact_800 & small_f) -> NEVER triggers
+        for idx, target in enumerate([exact_800, exact_800, exact_800, small_f, small_f, small_f], start=5):
+            steps.append(_make_step(idx, t0 + idx * 2, 2000, 42000 + idx * 200, tool_calls=[{"name": "read_file", "args": {"Path": target}}]))
+            self.assertNotIn("Repeated Large-File Read", _md_only(_call_pre(steps, t0 + idx * 2 + 1)))
+
+        # 3x cm_read(op="slices") on giant_b.py -> does NOT count as raw read_file
+        for idx in range(11, 14):
+            steps.append(
+                _make_step(
+                    idx,
+                    t0 + idx * 2,
+                    2000,
+                    46000 + idx * 100,
+                    tool_calls=[{"name": "cm_read", "args": {"op": "slices", "ranges": ["src/giant_b.py:1-50"]}}],
+                )
+            )
+            self.assertNotIn("Repeated Large-File Read", _md_only(_call_pre(steps, t0 + idx * 2 + 1)))
+
+        # 3x raw read_file on .env (>800L) -> NEVER leaks or suggests cm_read on secret files
+        for idx in range(14, 17):
+            steps.append(_make_step(idx, t0 + idx * 2, 2000, 48000, tool_calls=[{"name": "read_file", "args": {"Path": secret_env}}]))
+            md_env = _md_only(_call_pre(steps, t0 + idx * 2 + 1))
+            self.assertNotIn("Repeated Large-File Read", md_env)
+            self.assertNotIn(".env", md_env)
+
+        # 3x raw read_file on giant_b.py (different >800L file) -> fires ONCE for giant_b.py
+        for idx in range(17, 19):
+            steps.append(_make_step(idx, t0 + idx * 2, 2000, 49000, tool_calls=[{"name": "read_file", "args": {"Path": giant_b}}]))
+            self.assertNotIn("Repeated Large-File Read", _md_only(_call_pre(steps, t0 + idx * 2 + 1)))
+        steps.append(_make_step(19, t0 + 38, 2000, 50000, tool_calls=[{"name": "read_file", "args": {"Path": giant_b}}]))
+        md_gb = _md_only(_call_pre(steps, t0 + 39))
+        self.assertIn("Repeated Large-File Read", md_gb)
+        self.assertIn("src/giant_b.py", md_gb)
+
+        # --- D13: Schema-drift card when tail parses to 0 model steps while file > 64 KB (once per transcript) ---
+        # 1) Small <= 64 KB drifted file -> stays silent ({})
+        tp_small_drift = os.path.join(self.tmp, "small_drift.jsonl")
+        with open(tp_small_drift, "w", encoding="utf-8", newline="\n") as fh:
+            for i in range(40):
+                fh.write(json.dumps({"event": "v9_turn", "seq": i, "payload": "x" * 200}) + "\n")
+        self.assertLessEqual(os.path.getsize(tp_small_drift), 64 * 1024)
+        self.assertEqual(
+            context_guard.handle_pre_invocation(
+                {"hookEventName": "PreInvocation", "transcriptPath": tp_small_drift, "workspacePaths": [self.repo]},
+                now_ts=t0 + 100,
+            ),
+            {},
+        )
+
+        # 2) > 64 KB drifted file with 0 parsed model steps -> emits 0-token card ONCE, then {}
+        tp_drift1 = os.path.join(self.tmp, "schema_drift_1.jsonl")
+        with open(tp_drift1, "w", encoding="utf-8", newline="\n") as fh:
+            for i in range(120):
+                fh.write(json.dumps({"event": "v9_turn", "seq": i, "meta_tokens": 50000, "blob": "Z" * 600}) + "\n")
+        self.assertGreater(os.path.getsize(tp_drift1), 64 * 1024)
+
+        r_d1 = context_guard.handle_pre_invocation(
+            {"hookEventName": "PreInvocation", "transcriptPath": tp_drift1, "workspacePaths": [self.repo]},
+            now_ts=t0 + 110,
+        )
+        sm_d1 = r_d1["injectSteps"][0]["systemMessage"]
+        self.assertEqual(sm_d1["systemMessage"], "")
+        self.assertIn("Transcript Schema Drift", sm_d1["metadata"]["user_markdown"])
+        self.assertIn("0` model steps", sm_d1["metadata"]["user_markdown"])
+
+        # Second invocation on same transcript -> debounced to {}
+        self.assertEqual(
+            context_guard.handle_pre_invocation(
+                {"hookEventName": "PreInvocation", "transcriptPath": tp_drift1, "workspacePaths": [self.repo]},
+                now_ts=t0 + 115,
+            ),
+            {},
+        )
+
+        # Separate drifted transcript (> 64 KB) gets its own 1-shot card
+        tp_drift2 = os.path.join(self.tmp, "schema_drift_2.jsonl")
+        with open(tp_drift2, "w", encoding="utf-8", newline="\n") as fh:
+            for i in range(120):
+                fh.write(json.dumps({"event": "v9_turn", "seq": i, "blob": "W" * 600}) + "\n")
+        r_d2 = context_guard.handle_pre_invocation(
+            {"hookEventName": "PreInvocation", "transcriptPath": tp_drift2, "workspacePaths": [self.repo]},
+            now_ts=t0 + 120,
+        )
+        self.assertEqual(r_d2["injectSteps"][0]["systemMessage"]["systemMessage"], "")
+        self.assertIn("Transcript Schema Drift", r_d2["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+
+        # 3) Normal transcript that ALREADY parsed steps and later gets a >256 KB GENERIC tail -> NO false drift alarm
+        tp_big_gen = os.path.join(self.tmp, "normal_then_big_generic.jsonl")
+        _write_jsonl(tp_big_gen, [_make_step(1, t0 + 130, 3000, 40000)])
+        self.assertEqual(
+            context_guard.handle_pre_invocation(
+                {"hookEventName": "PreInvocation", "transcriptPath": tp_big_gen, "workspacePaths": [self.repo]},
+                now_ts=t0 + 131,
+            ),
+            {},
+        )
+        with open(tp_big_gen, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"type": "GENERIC", "content": "G" * (300 * 1024)}) + "\n")
+        self.assertEqual(
+            context_guard.handle_pre_invocation(
+                {"hookEventName": "PreInvocation", "transcriptPath": tp_big_gen, "workspacePaths": [self.repo]},
+                now_ts=t0 + 135,
+            ),
+            {},
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

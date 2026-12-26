@@ -773,6 +773,151 @@ class TestContextAuditAndPluginSkills(unittest.TestCase):
             else:
                 os.environ["CODEMODE_TTL_TOAST"] = old_toast
 
+    def test_10_source_vs_data_split_write_edit_attribution_and_rule_slice_cap(self):
+        import install_agents
+
+        # --- D9: Split Source vs Data tables (test-data never crowds out or masquerades as source monoliths) ---
+        inp_dir = os.path.join(self.repo, "tests", "input")
+        tc_dir = os.path.join(self.repo, "data", "testcases")
+        os.makedirs(inp_dir, exist_ok=True)
+        os.makedirs(tc_dir, exist_ok=True)
+
+        # Create 26 huge .txt / .json data fixtures (>100 KB each) that exceed src/monolith_engine.py (~23 KB)
+        for i in range(26):
+            with open(os.path.join(inp_dir, "case_%02d.txt" % i), "w", encoding="utf-8") as fh:
+                fh.write(("input_row_%02d " % i + "1234567890 " * 8 + "\n") * 1200)
+        with open(os.path.join(tc_dir, "big_fixture.json"), "w", encoding="utf-8") as fh:
+            fh.write('{\n' + ',\n'.join('  "item_%04d": "%s"' % (i, "X" * 90) for i in range(1600)) + '\n}\n')
+        with open(os.path.join(self.repo, "src", "worker.ts"), "w", encoding="utf-8") as fh:
+            fh.write("".join("export function step_%03d(n: number): number { return n + %d; }\n" % (i, i) for i in range(250)))
+
+        ws = context_audit.audit_workspace(self.repo, top_n=10)
+        src_paths = [f["path"] for f in ws["heavy_repo_files"]]
+        data_paths = [f["path"] for f in ws["heavy_data_files"]]
+        self.assertIn("src/monolith_engine.py", src_paths)
+        self.assertIn("src/worker.ts", src_paths)
+        self.assertTrue(all(f["category"] == "source" for f in ws["heavy_repo_files"]))
+        self.assertFalse(any(p.endswith((".txt", ".json")) for p in src_paths), src_paths)
+        self.assertIn("data/testcases/big_fixture.json", data_paths)
+        self.assertTrue(any(p.startswith("tests/input/case_") and p.endswith(".txt") for p in data_paths))
+        self.assertTrue(all(f["category"] == "data" for f in ws["heavy_data_files"]))
+        self.assertTrue(all("cm_read(op='map'" not in f["recommended"] for f in ws["heavy_data_files"]))
+
+        recs = context_audit._build_recommendations(None, ws)
+        md = context_audit.format_markdown_report(None, "", ws, recs)
+        self.assertIn("Largest Source Files (Raw-Read Risk)", md)
+        self.assertIn("Largest Data / Fixture Files (Non-Source)", md)
+        src_sec, data_sec = md.split("Largest Data / Fixture Files (Non-Source)", 1)
+        self.assertIn("src/monolith_engine.py", src_sec)
+        self.assertNotIn("big_fixture.json", src_sec)
+        self.assertIn("big_fixture.json", data_sec)
+
+        html = context_audit.render_dashboard_html({"session": None, "workspace": ws, "recommendations": recs})
+        self.assertIn("Largest Data / Fixture Files (Non-Source)", html)
+        self.assertIn("data/testcases/big_fixture.json", html)
+
+        # --- D10: Write/edit tools attribute only tool payload bytes, NEVER full reasoning+input step delta ---
+        tp = os.path.join(self.tmp, "write_attrib.jsonl")
+        t0 = 1767500000.0
+        tiny_cfg = os.path.join(self.repo, "src", "tiny_cfg.py")
+        small_util = os.path.join(self.repo, "src", "small_util.py")
+        big_file = os.path.join(self.repo, "src", "monolith_engine.py")
+
+        entries = [
+            {"type": "USER_INPUT", "content": "Update tiny_cfg and edit small_util"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-medium",
+                "created_at": _iso(t0),
+                "input_tokens": 2000,
+                "cache_read_tokens": 50000,
+                "output_tokens": 600,
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": tiny_cfg, "Content": "DEBUG = True\n"}},
+                ],
+            },
+            {"type": "GENERIC", "content": "Wrote 13 bytes to tiny_cfg.py"},
+            # Huge +14.6K step delta (model reasoning/input) after an 85 B write_file!
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-medium",
+                "created_at": _iso(t0 + 10),
+                "input_tokens": 14600,
+                "cache_read_tokens": 52000,
+                "output_tokens": 500,
+                "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": small_util, "Target": "max(0, v)", "Replacement": "max(1, v)"}},
+                ],
+            },
+            {"type": "GENERIC", "content": "Applied 1 edit"},
+            # Huge +12K step delta after tiny edit_file, followed by parallel read_file + write_file
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-medium",
+                "created_at": _iso(t0 + 20),
+                "input_tokens": 12000,
+                "cache_read_tokens": 66600,
+                "output_tokens": 400,
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": big_file}},
+                    {"name": "write_file", "args": {"Path": tiny_cfg, "Content": "DEBUG = False\n"}},
+                ],
+            },
+            {"type": "GENERIC", "content": "R" * 24000},
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-medium",
+                "created_at": _iso(t0 + 30),
+                "input_tokens": 7000,
+                "cache_read_tokens": 78600,
+                "output_tokens": 200,
+                "tool_calls": [],
+            },
+        ]
+        with open(tp, "w", encoding="utf-8", newline="\n") as fh:
+            for e in entries:
+                fh.write(json.dumps(e) + "\n")
+
+        res = context_audit.audit_transcript(tp, ws_dir=self.repo, top_n=10, now_ts=t0 + 40)
+        by_file = {h["path"]: h for h in res["top_file_hogs"]}
+        by_tool = {t["tool"]: t for t in res["top_tool_hogs"]}
+        self.assertEqual(res["top_file_hogs"][0]["path"], "src/monolith_engine.py")
+        self.assertGreater(by_file["src/monolith_engine.py"]["attributed_tokens"], 5000)
+        self.assertLess(by_file["src/tiny_cfg.py"]["attributed_tokens"], 200)
+        self.assertLess(by_file["src/small_util.py"]["attributed_tokens"], 200)
+        self.assertLess(by_tool["write_file"]["attributed_tokens"], 200)
+        self.assertLess(by_tool["edit_file"]["attributed_tokens"], 200)
+
+        # Also verify context_guard's in-memory hog attribution matches D10
+        parsed_tail = context_audit.context_guard.read_transcript_tail(tp)
+        guard_hogs = {
+            h["path"]: h
+            for h in context_audit.context_guard.summarize_recent_file_hogs(
+                parsed_tail["steps"], ws_dir=self.repo, top_n=5
+            )["top_files"]
+        }
+        self.assertLess(guard_hogs["src/tiny_cfg.py"]["attributed_tokens"], 200)
+        self.assertLess(guard_hogs["src/small_util.py"]["attributed_tokens"], 200)
+        self.assertGreater(guard_hogs["src/monolith_engine.py"]["attributed_tokens"], 5000)
+
+        # --- D11: AGENTS.md (<= 6,400 B) and install_agents rule templates recommend slices max_chars=9000 ---
+        agents_path = os.path.join(BASE, "plugin", "rules", "AGENTS.md")
+        with open(agents_path, "r", encoding="utf-8") as fh:
+            agents_txt = fh.read()
+        self.assertLessEqual(len(agents_txt.encode("utf-8")), 6400)
+        self.assertIn("max_chars=9000", agents_txt)
+        self.assertNotIn("max_chars=16000", agents_txt)
+
+        for mode in ("split", "readonly"):
+            tpl = install_agents.build_rules_block("claude-code", mode=mode)
+            self.assertIn("max_chars=9000", tpl)
+            self.assertNotIn("max_chars=24000", tpl)
+            self.assertNotIn("max_chars=16000", tpl)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
