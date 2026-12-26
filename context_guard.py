@@ -53,6 +53,16 @@ SCATTERED_EDIT_STREAK = 3
 NUDGE_COOLDOWN_STEPS = 12
 SMALL_REPO_FILE_THRESHOLD = 15
 RESTORE_MAX_BYTES = 1500
+RESTORE_WITH_HANDOFF_MAX_BYTES = 5500
+CHECKPOINT_MAX_AGE_SEC = 6 * 3600
+GUARD_STATE_MAX_AGE_SEC = 48 * 3600
+GUARD_STATE_MAX_FILES = 16
+MAIN_HANDOFF_PROTECT_WINDOW_SEC = 2 * 3600
+HOG_AUDIT_MIN_CTX = 120_000
+HOG_AUDIT_MIN_FILE_TOKENS = 8_000
+HOG_SPIKE_MIN_CTX = 80_000
+HOG_SPIKE_DELTA_TOKENS = 18_000
+HOG_ATTACH_MIN_FILE_TOKENS = 1_500
 
 # v1.4.1 Cold-Cache Circuit Breaker, Local Handoff, Detached Watcher & GUI Gate defaults
 COLD_BREAKER_DEFAULT_TOKENS = 180_000
@@ -65,7 +75,16 @@ MODEL_SWITCH_WARN_MIN_CTX = 120_000
 DELEGATE_HINT_MIN_CTX = 120_000
 DELEGATE_HINT_MIN_TURN_STEPS = 8
 DELEGATE_HINT_BAND = 40_000
-_DELEGATE_TOOL_NAMES = {"invoke_subagent", "send_message", "swarm", "post_message", "run_workflow"}
+_DELEGATE_TOOL_NAMES = {
+    "invoke_subagent",
+    "send_message",
+    "swarm",
+    "post_message",
+    "run_workflow",
+    "browser_subagent",
+    "task",
+    "agent",
+}
 CONFIG_WRITE_WARN_MIN_CTX = 120_000
 COLD_BYPASS_WINDOW_SEC = 120.0
 HANDOFF_MIN_CTX_TOKENS = 100_000
@@ -81,10 +100,13 @@ WATCHER_MIN_CTX_TOKENS = 180_000
 WATCHER_COMPACT_EXIT_TOKENS = 150_000
 WATCHER_LEAD_DEFAULT_SEC = 90.0
 
+HUD_MID_TURN_DELTA_TOKENS = 10_000
+
 _CLI_OVERRIDES = {
     "cache_ttl": None,
     "no_cold_breaker": False,
     "no_toast": False,
+    "always_hud": None,
 }
 
 _META_TOOLS = {
@@ -259,6 +281,62 @@ def _slice_utf8(text, max_bytes):
         if cut:
             cut = cut[:-1]
     return cut.decode("utf-8", errors="ignore")
+
+
+def _slice_utf8_clean(text, max_bytes):
+    """Slice text to <= max_bytes UTF-8 without splitting mid-word or mid-line when possible."""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text
+    sliced = _slice_utf8(text, max_bytes)
+    if not sliced:
+        return sliced
+    nl_idx = sliced.rfind("\n")
+    if nl_idx >= int(len(sliced) * 0.65):
+        return sliced[:nl_idx].rstrip()
+    ws_idx = max(sliced.rfind(" "), sliced.rfind("\t"))
+    if ws_idx >= int(len(sliced) * 0.75):
+        return sliced[:ws_idx].rstrip()
+    return sliced.rstrip()
+
+
+_CKPT_ISO_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\b")
+
+
+def _checkpoint_max_age_sec():
+    raw = (os.environ.get("CODEMODE_CKPT_MAX_AGE_SEC") or "").strip()
+    if raw:
+        try:
+            return max(60.0, float(raw))
+        except ValueError:
+            pass
+    return float(CHECKPOINT_MAX_AGE_SEC)
+
+
+def _is_checkpoint_stale(ws_dir, ckpt_txt, now_ts=None):
+    """Return True when `.memir/checkpoint.ir` has not been updated within `CHECKPOINT_MAX_AGE_SEC` (default 6h)."""
+    if not ckpt_txt:
+        return True
+    now = float(now_ts) if now_ts is not None else time.time()
+    max_age = _checkpoint_max_age_sec()
+    if ws_dir:
+        ckpt_path = os.path.join(ws_dir, ".memir", "checkpoint.ir")
+        try:
+            if os.path.isfile(ckpt_path):
+                mtime = os.path.getmtime(ckpt_path)
+                return bool(now > mtime and (now - mtime) > max_age)
+        except OSError:
+            pass
+    for raw_ln in ckpt_txt.splitlines():
+        s = raw_ln.strip()
+        if s.startswith("@ckpt"):
+            m = _CKPT_ISO_RE.search(s)
+            if m:
+                ts = _parse_iso_ts(m.group(1).replace(" ", "T"))
+                if ts > 0:
+                    return (now - ts) > max_age
+            break
+    return False
 
 
 def _ascii_clean(text):
@@ -647,6 +725,206 @@ def _extract_raw_files_from_steps(steps):
     return seen
 
 
+_HOG_RAW_READ_TOOLS = {"read_file", "view_file", "read", "cat"}
+_HOG_SHELL_TOOLS = {"run_command", "run_shell_command", "execute_bash", "bash", "shell"}
+
+
+def _sanitize_hog_display_path(raw_path, ws_dir=None):
+    """Normalize a file path for 0-token UI cards (workspace-relative or `~/...`, secret-scrubbed)."""
+    if not raw_path:
+        return ""
+    p = str(raw_path).strip().strip("\"'`")
+    clean_p = re.sub(r":(?:\d+(?:[-:,]\d+)*|[A-Za-z_][A-Za-z0-9_.]*)$", "", p).strip()
+    if len(clean_p) == 1 and len(p) >= 3 and p[1] == ":":
+        clean_p = p
+    p = clean_p
+    if not p or "*" in p or "?" in p:
+        return ""
+
+    rel = p.replace("\\", "/")
+    if ws_dir and os.path.isdir(ws_dir):
+        try:
+            real_ws = os.path.realpath(ws_dir)
+            cand_abs = p if os.path.isabs(p) else os.path.join(real_ws, p)
+            real_p = os.path.realpath(cand_abs)
+            if os.path.commonpath([real_ws, real_p]) == real_ws:
+                if real_p == real_ws or os.path.isdir(real_p):
+                    return ""
+                rel = os.path.relpath(real_p, real_ws).replace("\\", "/")
+            elif os.path.isabs(p):
+                home = os.path.realpath(os.path.expanduser("~"))
+                if os.path.commonpath([home, real_p]) == home:
+                    rel = "~/" + os.path.relpath(real_p, home).replace("\\", "/")
+                else:
+                    rel = os.path.basename(real_p)
+        except (OSError, ValueError):
+            if os.path.isabs(p):
+                rel = os.path.basename(p)
+    elif os.path.isabs(p):
+        try:
+            home = os.path.realpath(os.path.expanduser("~"))
+            real_p = os.path.realpath(p)
+            if os.path.commonpath([home, real_p]) == home:
+                rel = "~/" + os.path.relpath(real_p, home).replace("\\", "/")
+            else:
+                rel = os.path.basename(real_p)
+        except (OSError, ValueError):
+            rel = os.path.basename(p)
+
+    if _is_sensitive_rel(rel) or _SECRET_LINE_RE.search(rel):
+        return "[REDACTED_SECRET_FILE]"
+    return redact_secrets(rel)
+
+
+def _extract_hog_files_from_tc(tname, args, ws_dir=None):
+    """Extract deduplicated, sanitized file targets from a parsed tool call."""
+    if not isinstance(args, dict):
+        return []
+    low = str(tname or "").strip().lower()
+    if not low or low in _HOG_SHELL_TOOLS or low in _META_TOOLS:
+        return []
+
+    raw_cands = []
+    for sk in ("Path", "TargetFile", "AbsolutePath", "file", "path", "file_path", "filePath", "notebook_path"):
+        v = args.get(sk)
+        if isinstance(v, str) and v.strip():
+            raw_cands.append(v.strip())
+    for lk in ("paths", "ranges", "slices", "files"):
+        lv = args.get(lk)
+        if isinstance(lv, list):
+            for item in lv[:16]:
+                if isinstance(item, str) and item.strip():
+                    raw_cands.append(item.strip())
+                elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                    raw_cands.append(item["path"].strip())
+    edits = args.get("edits")
+    if isinstance(edits, list):
+        for ed in edits[:16]:
+            if isinstance(ed, dict) and isinstance(ed.get("path"), str):
+                raw_cands.append(ed["path"].strip())
+    if low == "py_exec" and isinstance(args.get("code"), str):
+        code_txt = args["code"][:4096]
+        for m in re.finditer(r'["\']path["\']\s*:\s*["\']([^"\'\n]{1,180})["\']', code_txt):
+            raw_cands.append(m.group(1))
+
+    out = []
+    seen = set()
+    for rc in raw_cands:
+        disp = _sanitize_hog_display_path(rc, ws_dir=ws_dir)
+        if disp and disp not in seen:
+            seen.add(disp)
+            out.append(disp)
+    return out
+
+
+def summarize_recent_file_hogs(steps, ws_dir=None, top_n=3):
+    """O(1) in-memory context-hog attribution across parsed tail `steps` (0 disk reads, 0 writes)."""
+    if not steps:
+        return {"top_files": [], "latest_spike": None}
+
+    file_stats = {}
+    for idx, st_rec in enumerate(steps):
+        tcs = st_rec.get("tool_calls") or []
+        if not tcs:
+            continue
+        pos_delta = 0
+        if idx + 1 < len(steps):
+            nxt_eff = int(steps[idx + 1].get("effective_context") or 0)
+            cur_eff = int(st_rec.get("effective_context") or 0)
+            if nxt_eff > cur_eff:
+                pos_delta = nxt_eff - cur_eff
+
+        tc_records = []
+        for tc in tcs:
+            tname = str(tc.get("name") or "").strip()
+            low = tname.lower()
+            if not tname or low in _META_TOOLS:
+                continue
+            args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            files = _extract_hog_files_from_tc(tname, args, ws_dir=ws_dir)
+            try:
+                arg_b = len(json.dumps(args, ensure_ascii=False))
+            except (TypeError, ValueError):
+                arg_b = 64
+            if low in _HOG_RAW_READ_TOOLS:
+                base_w = 2400
+            elif low == "cm_read":
+                base_w = 800
+            elif low in _SINGLE_READ_TOOLS:
+                base_w = 1200
+            else:
+                base_w = 400
+            tc_records.append((tname, low, files, max(64, base_w + arg_b)))
+
+        if not tc_records:
+            continue
+        total_w = max(1, sum(r[3] for r in tc_records))
+        for tname, low, files, w in tc_records:
+            if not files:
+                continue
+            tc_tok = int(round(pos_delta * (float(w) / float(total_w)))) if pos_delta > 0 else 0
+            per_file_tok = max(1, tc_tok // len(files)) if tc_tok > 0 else 0
+            is_raw = low in _HOG_RAW_READ_TOOLS
+            is_cm = low == "cm_read"
+            is_ed = low in _WRITE_TOOL_NAMES or low in ("edit", "multiedit", "write", "py_exec")
+            for fp in files:
+                fs = file_stats.setdefault(
+                    fp,
+                    {
+                        "path": fp,
+                        "touches": 0,
+                        "raw_reads": 0,
+                        "cm_reads": 0,
+                        "edits": 0,
+                        "attributed_tokens": 0,
+                    },
+                )
+                fs["touches"] += 1
+                if is_raw:
+                    fs["raw_reads"] += 1
+                elif is_cm:
+                    fs["cm_reads"] += 1
+                elif is_ed:
+                    fs["edits"] += 1
+                fs["attributed_tokens"] += per_file_tok
+
+    latest_spike = None
+    if len(steps) >= 2:
+        prev_st = steps[-2]
+        last_st = steps[-1]
+        last_eff = int(last_st.get("effective_context") or 0)
+        spike_delta = last_eff - int(prev_st.get("effective_context") or 0)
+        if last_eff >= HOG_SPIKE_MIN_CTX and spike_delta >= HOG_SPIKE_DELTA_TOKENS:
+            spike_files = []
+            for tc in prev_st.get("tool_calls") or []:
+                for fp in _extract_hog_files_from_tc(tc.get("name"), tc.get("args"), ws_dir=ws_dir):
+                    if fp not in spike_files:
+                        spike_files.append(fp)
+            if spike_files:
+                latest_spike = {"delta_tokens": spike_delta, "files": spike_files[: max(1, int(top_n))]}
+
+    ranked = sorted(
+        file_stats.values(),
+        key=lambda r: (-r["attributed_tokens"], -r["raw_reads"], -r["touches"], r["path"]),
+    )
+    return {"top_files": ranked[: max(1, int(top_n))], "latest_spike": latest_spike}
+
+
+def _format_hog_badge(h):
+    tok = int(h.get("attributed_tokens") or 0)
+    raw_r = int(h.get("raw_reads") or 0)
+    path = h.get("path") or "?"
+    if tok >= 500 and raw_r >= 2:
+        return "`%s` (~%s tok, %dx `read_file`)" % (path, _fmt_k(tok), raw_r)
+    if tok >= 500 and raw_r == 1:
+        return "`%s` (~%s tok, `read_file`)" % (path, _fmt_k(tok))
+    if tok >= 500:
+        return "`%s` (~%s tok)" % (path, _fmt_k(tok))
+    if raw_r >= 2:
+        return "`%s` (%dx `read_file`)" % (path, raw_r)
+    return "`%s` (%dx)" % (path, max(1, int(h.get("touches") or 1)))
+
+
 def _extract_model(obj):
     """Model id of a PLANNER_RESPONSE (Antigravity top-level `model`) or Claude Code `message.model`."""
     val = obj.get("model")
@@ -662,6 +940,7 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
     """O(1) tail-read of `transcript.jsonl` (safe UTF-8 & CRLF, <20ms even on 10MB+ files)."""
     empty = {
         "steps": [],
+        "current_turn": 0,
         "compact_marker_after_last": False,
         "user_prompts": [],
         "prev_assistant_text": "",
@@ -790,6 +1069,7 @@ def read_transcript_tail(transcript_path, max_bytes=TAIL_READ_BYTES):
 
     return {
         "steps": steps,
+        "current_turn": user_turns,
         "compact_marker_after_last": compact_marker_after_last,
         "user_prompts": user_prompts[-5:],
         "prev_assistant_text": assistant_texts[-2] if len(assistant_texts) >= 2 else "",
@@ -958,9 +1238,23 @@ def _turn_tool_steps(steps):
     return count, delegating
 
 
-def evaluate_delegate_hint(st, eff, last_step_idx, steps, last_cache_read):
-    """0-token hint: warm cache, >=120K, long tool loop in this turn -> suggest a subagent (once per 40K band)."""
-    if eff < DELEGATE_HINT_MIN_CTX or last_cache_read <= 0:
+def evaluate_delegate_hint(
+    st,
+    eff,
+    last_step_idx,
+    steps,
+    last_cache_read,
+    is_turn_start=False,
+    current_turn=None,
+    cache_cold_or_cliff=False,
+    readonly=False,
+):
+    """0-token hint: active mid-turn warm tool loop (>=120K, >=8 steps) -> Warm /compact or warm subagent reuse."""
+    if is_turn_start or cache_cold_or_cliff or eff < DELEGATE_HINT_MIN_CTX or last_cache_read <= 0:
+        return ""
+    if not steps:
+        return ""
+    if current_turn is not None and steps[-1].get("turn") != current_turn:
         return ""
     n_steps, delegating = _turn_tool_steps(steps)
     if delegating or n_steps < DELEGATE_HINT_MIN_TURN_STEPS:
@@ -970,10 +1264,20 @@ def evaluate_delegate_hint(st, eff, last_step_idx, steps, last_cache_read):
         return ""
     st["delegate_hint_band"] = band
     st["delegate_hint_step"] = last_step_idx
+    warm_cmp_usd = max(0.02, (float(eff) / 1_000_000.0) * 0.35)
+    if readonly:
+        return (
+            "**Delegate Long Work** (`%s` context, `%d` tool steps this turn): every step here re-reads `%s` of cache. "
+            "To stay in this chat cheaply, run Warm `/compact` at the next stage boundary (~$%.2f) or reuse 1 "
+            "persistent read-only subagent via `send_message` while `<110K` (do not kill `invoke_subagent` threads)."
+            % (_fmt_k(eff), n_steps, _fmt_k(eff), warm_cmp_usd)
+        )
     return (
         "**Delegate Long Work** (`%s` context, `%d` tool steps this turn): every step here re-reads `%s` of cache. "
-        "For the remaining multi-step work, write the spec to `.memir/tasks/<task>.md` and hand it to a subagent "
-        "(fresh ~20-40K context, ~4x cheaper per step); kill it when done." % (_fmt_k(eff), n_steps, _fmt_k(eff))
+        "To stay in this chat cheaply, run Warm `/compact` at the next stage boundary (~$%.2f, 5.5KB state auto-restores) "
+        "or write `.memir/tasks/<task>.md` and reuse 1 persistent subagent via `send_message` while `<110K` "
+        "(do not kill `invoke_subagent`; only `py_reset` worker sessions / remove `/swarm` daemons at final completion)."
+        % (_fmt_k(eff), n_steps, _fmt_k(eff), warm_cmp_usd)
     )
 
 
@@ -1019,6 +1323,44 @@ def _is_ttl_toast_enabled():
         if prefs.get("ttlToast") is False:
             return False
     return True
+
+
+def _is_always_hud_enabled():
+    """True when persistent 0-token per-turn `[MemIR HUD]` bar is enabled (`--hud` / `CODEMODE_ALWAYS_HUD=1` / prefs)."""
+    if _CLI_OVERRIDES.get("always_hud") is not None:
+        return bool(_CLI_OVERRIDES["always_hud"])
+    raw = (os.environ.get("CODEMODE_ALWAYS_HUD") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    prefs = _load_plugin_prefs()
+    return bool(prefs.get("alwaysHud") is True)
+
+
+def _build_always_on_hud_line(steps, eff, idle_sec, ttl_sec, last_model, top_hogs):
+    """Build compact 1-line 0-token telemetry bar (`systemMessage: ''`) for Antigravity chat UI."""
+    sum_in = 0
+    sum_cr = 0
+    sum_cc = 0
+    for s in steps:
+        sum_in += int(s.get("input_tokens") or 0)
+        sum_cr += int(s.get("cache_read_tokens") or 0)
+        sum_cc += int(s.get("cache_creation_tokens") or 0)
+    denom = sum_in + sum_cr + sum_cc
+    hit_pct = int(round(100.0 * float(sum_cr) / float(denom))) if denom > 0 else 0
+    pct_160 = int(round(100.0 * float(eff) / 160_000.0))
+    fam = _model_family(last_model)
+    if idle_sec >= ttl_sec:
+        ttl_tag = "`COLD` (expired %s ago)" % _fmt_dur(idle_sec - ttl_sec)
+    elif fam != "claude" and idle_sec >= COLD_SOFT_WARN_SEC and ttl_sec > COLD_SOFT_WARN_SEC:
+        ttl_tag = "`SOFT-COLD` (%s left)" % _fmt_dur(ttl_sec - idle_sec)
+    else:
+        ttl_tag = "`WARM` (%d%% hit, %s TTL)" % (hit_pct, _fmt_dur(max(0.0, ttl_sec - idle_sec)))
+    hog_part = ""
+    if top_hogs:
+        hog_part = " · Top: " + ", ".join(_format_hog_badge(h) for h in top_hogs[:2])
+    return "**[MemIR HUD]** `%s` / 160K (`%d%%`) · Cache %s%s" % (_fmt_k(eff), pct_160, ttl_tag, hog_part)
 
 
 def _resolve_state_dir(payload):
@@ -1075,6 +1417,68 @@ def _save_state(path, state):
         _atomic_write_text(path, json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n")
     except OSError:
         pass
+
+
+def _transcript_sid(tp):
+    if not tp:
+        return ""
+    norm_tp = os.path.normcase(os.path.abspath(str(tp)))
+    return hashlib.sha1(norm_tp.encode("utf-8", errors="replace")).hexdigest()[:8]
+
+
+def prune_stale_guard_state(state_dir, now_ts=None, max_age_sec=GUARD_STATE_MAX_AGE_SEC, max_files=GUARD_STATE_MAX_FILES):
+    """Best-effort <1ms GC for `.guard_state/` and orphan Windows `.tmp.*` lock files."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    # 1. Sweep orphan `.last_workspace.tmp.*` inside plugin_dir (>120s old)
+    pdir = _plugin_dir()
+    if pdir and os.path.isdir(pdir):
+        try:
+            for ent in os.scandir(pdir):
+                if ent.name.startswith(".last_workspace.tmp.") and ent.is_file(follow_symlinks=False):
+                    if (now - ent.stat().st_mtime) > 120.0:
+                        try:
+                            os.unlink(ent.path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    if not state_dir or not os.path.isdir(state_dir):
+        return 0
+    removed = 0
+    json_states = []
+    try:
+        entries = list(os.scandir(state_dir))
+    except OSError:
+        return 0
+    for ent in entries:
+        try:
+            if not ent.is_file(follow_symlinks=False):
+                continue
+            nm = ent.name
+            mt = ent.stat().st_mtime
+            if ".tmp." in nm and (now - mt) > 120.0:
+                os.unlink(ent.path)
+                removed += 1
+                continue
+            if nm.startswith("cm_ctx_guard_"):
+                if (now - mt) > float(max_age_sec):
+                    os.unlink(ent.path)
+                    removed += 1
+                elif nm.endswith(".json"):
+                    json_states.append((mt, ent.path))
+        except OSError:
+            pass
+    if len(json_states) > int(max_files):
+        json_states.sort(key=lambda x: x[0])
+        for _mt, old_json in json_states[: len(json_states) - int(max_files)]:
+            for cand in (old_json, old_json + ".swarm_claim", old_json + ".gui_claim"):
+                try:
+                    if os.path.exists(cand):
+                        os.unlink(cand)
+                        removed += 1
+                except OSError:
+                    pass
+    return removed
 
 
 def _bump_compact_epoch(now_ts):
@@ -1242,25 +1646,49 @@ def _safe_read_ws_file(ws_dir, rel_path, cap=8192):
         return ""
 
 
-def _build_post_compact_restore(ws_dir, max_bytes=RESTORE_MAX_BYTES):
-    """Build compact <=1,500B pure-ASCII recovery bundle from `.memir/memory.ir`, `.memir/checkpoint.ir`, `.memir/tasks/`."""
+def _extract_handoff_conversation_lines(ho_txt):
+    """Extract `@active_files`, `@recent_prompts`, `@prev_outcome`, `@last_outcome` from `session_handoff.ir` (excluding `@state`)."""
+    if not ho_txt:
+        return []
+    cleaned = _strip_pending_section(redact_secrets(ho_txt))
+    out = []
+    in_state = False
+    for raw_ln in cleaned.splitlines():
+        s = raw_ln.strip()
+        if not s or s.startswith("@handoff"):
+            continue
+        if s == "@state":
+            in_state = True
+            continue
+        if in_state:
+            if s.startswith("@") and not s.startswith(("@ckpt", "@edited", "@verify", "@tasks")):
+                in_state = False
+            else:
+                continue
+        out.append(raw_ln)
+    return out
+
+
+def _build_post_compact_restore(ws_dir, max_bytes=None, parsed=None, now_ts=None):
+    """Build in-place post-`/compact` recovery bundle (up to 5.5 KB when session handoff history is available)."""
     lines = ["[code-mode post-/compact restore]"]
+    ho_conv_lines = []
     if ws_dir and os.path.isdir(ws_dir):
         real_ws = os.path.realpath(ws_dir)
         mem_txt = _safe_read_ws_file(ws_dir, os.path.join(".memir", "memory.ir"))
         if mem_txt:
             wanted = []
             for raw_ln in mem_txt.splitlines():
-                s = _sanitize_checkpoint_line(raw_ln)
+                s = _sanitize_checkpoint_line(redact_secrets(raw_ln))
                 if s.startswith(("!RULE", "!BUG", "!NEXT", "!DECISION")):
                     wanted.append(s)
             if wanted:
                 lines.extend(wanted[:10])
 
         ckpt_txt = _safe_read_ws_file(ws_dir, os.path.join(".memir", "checkpoint.ir"))
-        if ckpt_txt:
+        if ckpt_txt and not _is_checkpoint_stale(ws_dir, ckpt_txt, now_ts=now_ts):
             for raw_ln in ckpt_txt.splitlines():
-                s = _sanitize_checkpoint_line(raw_ln)
+                s = _sanitize_checkpoint_line(redact_secrets(raw_ln))
                 if s and not s.startswith("#"):
                     lines.append(s)
 
@@ -1282,12 +1710,28 @@ def _build_post_compact_restore(ws_dir, max_bytes=RESTORE_MAX_BYTES):
         except (OSError, ValueError):
             pass
 
-    lines.append("Continue directly from checkpoint; do not re-read unchanged files unless editing new line ranges.")
-    text = "\n".join(lines)
-    if len(text.encode("utf-8", errors="replace")) > max_bytes:
-        tail = "\nContinue directly from checkpoint; do not re-read unchanged files unless editing new line ranges."
-        budget = max(120, max_bytes - len(tail.encode("utf-8")))
-        text = _slice_utf8(text, budget).rstrip() + tail
+        ho_disk = load_recent_handoff(ws_dir, consume_pending=False)
+        ho_conv_lines = _extract_handoff_conversation_lines(ho_disk)
+        if not ho_conv_lines and isinstance(parsed, dict) and (
+            parsed.get("user_prompts") or parsed.get("last_assistant_text") or parsed.get("recent_files")
+        ):
+            ho_live = build_session_handoff(parsed, ws_dir=ws_dir, eff=0, now_ts=now_ts)
+            ho_conv_lines = _extract_handoff_conversation_lines(ho_live)
+        if ho_conv_lines:
+            lines.extend(ho_conv_lines)
+
+    if max_bytes is None:
+        eff_max = RESTORE_WITH_HANDOFF_MAX_BYTES if ho_conv_lines else RESTORE_MAX_BYTES
+    else:
+        eff_max = int(max_bytes)
+
+    tail = "Continue directly from checkpoint; do not re-read unchanged files unless editing new line ranges."
+    lines.append(tail)
+    text = redact_secrets("\n".join(lines))
+    if len(text.encode("utf-8", errors="replace")) > eff_max:
+        tail_nl = "\n" + tail
+        budget = max(120, eff_max - len(tail_nl.encode("utf-8")))
+        text = _slice_utf8_clean(text, budget).rstrip() + tail_nl
     return text
 
 
@@ -1491,7 +1935,15 @@ def _copy_to_clipboard_best_effort(text):
     return False
 
 
-def build_session_handoff(parsed, ws_dir=None, eff=0, now_ts=None, max_bytes=HANDOFF_MAX_BYTES, pending_prompt=""):
+def build_session_handoff(
+    parsed,
+    ws_dir=None,
+    eff=0,
+    now_ts=None,
+    max_bytes=HANDOFF_MAX_BYTES,
+    pending_prompt="",
+    session_id="",
+):
     """Build pure-stdlib, secret-scrubbed `session_handoff.ir` capped at `<= 4,200 B` UTF-8."""
     now = float(now_ts) if now_ts is not None else time.time()
     ts_iso = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1506,6 +1958,9 @@ def build_session_handoff(parsed, ws_dir=None, eff=0, now_ts=None, max_bytes=HAN
     hdr = "@handoff ts=%s ctx=%s" % (ts_iso, _fmt_k(eff))
     if branch:
         hdr += " branch=%s" % branch
+    clean_sid = re.sub(r"[^0-9a-fA-F]", "", str(session_id or ""))[:12]
+    if clean_sid:
+        hdr += " sid=%s" % clean_sid
 
     lines = [hdr]
 
@@ -1533,7 +1988,7 @@ def build_session_handoff(parsed, ws_dir=None, eff=0, now_ts=None, max_bytes=HAN
         cp = _strip_code_and_logs(rp)
         if not cp:
             continue
-        cp = _slice_utf8(cp, prompt_cap).strip()
+        cp = _slice_utf8_clean(cp, prompt_cap).strip()
         if cp:
             clean_prompts.append("- " + cp)
     if clean_prompts:
@@ -1545,12 +2000,12 @@ def build_session_handoff(parsed, ws_dir=None, eff=0, now_ts=None, max_bytes=HAN
     clean_prev_outcome = _strip_code_and_logs(raw_prev_outcome)
     clean_outcome = _strip_code_and_logs(raw_outcome)
     if clean_prev_outcome and clean_prev_outcome != clean_outcome:
-        clean_prev_outcome = _slice_utf8(clean_prev_outcome, prev_outcome_cap).strip()
+        clean_prev_outcome = _slice_utf8_clean(clean_prev_outcome, prev_outcome_cap).strip()
         if clean_prev_outcome:
             lines.append("@prev_outcome")
             lines.append(clean_prev_outcome)
     if clean_outcome:
-        clean_outcome = _slice_utf8(clean_outcome, outcome_cap).strip()
+        clean_outcome = _slice_utf8_clean(clean_outcome, outcome_cap).strip()
         if clean_outcome:
             lines.append("@last_outcome")
             lines.append(clean_outcome)
@@ -1559,10 +2014,12 @@ def build_session_handoff(parsed, ws_dir=None, eff=0, now_ts=None, max_bytes=HAN
     if ws_dir and os.path.isdir(ws_dir):
         ckpt_txt = _safe_read_ws_file(ws_dir, os.path.join(".memir", "checkpoint.ir"), cap=6144)
         if ckpt_txt:
+            ckpt_stale = _is_checkpoint_stale(ws_dir, ckpt_txt, now_ts=now)
+            allowed_prefixes = ("@tasks",) if ckpt_stale else ("@ckpt", "@edited", "@verify", "@tasks")
             for raw_ln in ckpt_txt.splitlines():
                 rs = redact_secrets(raw_ln)
                 s = _sanitize_checkpoint_line(rs)
-                if s and s.startswith(("@ckpt", "@edited", "@verify", "@tasks")):
+                if s and s.startswith(allowed_prefixes):
                     state_lines.append(s)
                     if len(state_lines) >= 6:
                         break
@@ -1583,8 +2040,77 @@ def build_session_handoff(parsed, ws_dir=None, eff=0, now_ts=None, max_bytes=HAN
 
     body = redact_secrets("\n".join(lines)).strip() + "\n"
     if len(body.encode("utf-8", errors="replace")) > max_bytes:
-        body = _slice_utf8(body, max_bytes - 1).rstrip() + "\n"
+        body = _slice_utf8_clean(body, max_bytes - 1).rstrip() + "\n"
     return body
+
+
+_BTW_PROMPT_RE = re.compile(r"^\s*(?:/btw\b|\[btw\])", re.IGNORECASE)
+_HANDOFF_CTX_RE = re.compile(r"\bctx=([0-9]+(?:\.[0-9]+)?)K\b")
+_HANDOFF_SID_RE = re.compile(r"\bsid=([0-9a-fA-F]{6,12})\b")
+
+
+def _is_side_or_btw_turn(payload, tp, parsed):
+    """Return True for `/btw` side queries or subagent transcripts that must not clobber main `session_handoff.ir`."""
+    if isinstance(payload, dict):
+        if payload.get("isSubagent") or payload.get("is_subagent"):
+            return True
+        if payload.get("parentConversationId") or payload.get("parent_conversation_id") or payload.get("parentTranscriptPath"):
+            return True
+        for k in ("channel", "threadType", "thread_type", "mode", "conversationType"):
+            val = str(payload.get(k) or "").strip().lower()
+            if val and ("btw" in val or "subagent" in val or "side" in val):
+                return True
+        last_in = str(payload.get("lastUserInput") or payload.get("prompt") or "").strip()
+        if last_in and _BTW_PROMPT_RE.match(last_in):
+            return True
+    if tp:
+        norm_parts = [seg.lower() for seg in str(tp).replace("\\", "/").split("/") if seg]
+        if any(seg in ("subagent", "subagents", "btw") for seg in norm_parts):
+            return True
+    u_prompts = (parsed or {}).get("user_prompts") or []
+    if u_prompts and _BTW_PROMPT_RE.match(str(u_prompts[-1] or "").strip()):
+        return True
+    return False
+
+
+def _should_preserve_main_handoff(ws_dir, tp, eff, steps, readonly=False, now_ts=None):
+    """Prevent a short side chat (`<60K`, `<=3` steps) from clobbering a recent `>=80K` main session or `@pending_prompt`."""
+    target = resolve_handoff_write_path(ws_dir, readonly=readonly)
+    if not target or not os.path.isfile(target):
+        return False
+    now = float(now_ts) if now_ts is not None else time.time()
+    try:
+        st_stat = os.stat(target)
+        with open(target, "r", encoding="utf-8", errors="replace") as fh:
+            existing_txt = fh.read(6144)
+    except OSError:
+        return False
+    if not existing_txt:
+        return False
+
+    first_ln = existing_txt.splitlines()[0] if existing_txt else ""
+    m_ts = _CKPT_ISO_RE.search(first_ln)
+    ho_ts = _parse_iso_ts(m_ts.group(1).replace(" ", "T")) if m_ts else 0.0
+    ref_ts = ho_ts if ho_ts > 0 else st_stat.st_mtime
+    age = now - ref_ts
+    if age < -60.0 or age > float(MAIN_HANDOFF_PROTECT_WINDOW_SEC):
+        return False
+    cur_sid = _transcript_sid(tp)
+    m_sid = _HANDOFF_SID_RE.search(first_ln)
+    existing_sid = m_sid.group(1).lower() if m_sid else ""
+    # Same conversation continuing (e.g. post-/compact in the same chat) -> always allow updating its own handoff!
+    if cur_sid and existing_sid and cur_sid.lower() == existing_sid:
+        return False
+
+    step_count = len(steps or [])
+    if "\n@pending_prompt\n" in existing_txt and (int(eff or 0) < 80_000 or step_count <= 3):
+        return True
+
+    m_ctx = _HANDOFF_CTX_RE.search(first_ln)
+    existing_ctx = int(float(m_ctx.group(1)) * 1000.0) if m_ctx else 0
+    if existing_ctx >= 80_000 and int(eff or 0) < max(60_000, int(existing_ctx * 0.4)) and step_count <= 3:
+        return True
+    return False
 
 
 def write_session_handoff(
@@ -1595,6 +2121,7 @@ def write_session_handoff(
     readonly=False,
     max_bytes=HANDOFF_MAX_BYTES,
     pending_prompt="",
+    session_id="",
 ):
     """Atomically write `session_handoff.ir` (returns path written or `None`)."""
     target = resolve_handoff_write_path(ws_dir, readonly=readonly)
@@ -1607,6 +2134,7 @@ def write_session_handoff(
         now_ts=now_ts,
         max_bytes=max_bytes,
         pending_prompt=pending_prompt,
+        session_id=session_id,
     )
     _atomic_write_text(target, content)
     return target
@@ -1770,7 +2298,7 @@ def evaluate_cold_breaker(st, eff, idle_sec, now, prompt_text="", is_turn_start=
         "[MemIR-MCP Cold-Cache Circuit Breaker] Paused before sending %s cold tokens (idle %s >= %ds cache TTL). "
         "Sending a turn or cold `/compact` here costs ~$%.2f+ in cache-miss input tokens. "
         "Your prompt & active context were saved locally to `session_handoff.ir` ($0.00, plus clipboard): %s, "
-        "or **re-submit within 120s** (or prefix `!`) to bypass and stay here."
+        "or **re-submit within 120s** (e.g. send `/compact` again to compact in-place with 5.5KB auto-restore, or prefix `!`) to stay in this chat."
         % (_fmt_k(eff), idle_fmt, int(ttl_sec), est_usd, resume_cta)
     )
     return True, msg, False
@@ -2105,8 +2633,10 @@ def handle_pre_invocation(payload, now_ts=None):
 
     if drop_detected or marker_detected:
         # Reset all debounces & bump runtime compact epoch (outside repo)
+        st["warned_120k_hogs"] = False
         st["warned_155k"] = False
         st["warned_220k"] = False
+        st["last_hog_spike_step"] = -1
         st["last_ttl_warn_key"] = ""
         st["last_serial_warn_step"] = -1
         st["last_edit_warn_step"] = -1
@@ -2133,10 +2663,10 @@ def handle_pre_invocation(payload, now_ts=None):
         _save_state(state_path, st)
         _bump_compact_epoch(now)
 
-        restore_msg = _build_post_compact_restore(ws_dir, max_bytes=RESTORE_MAX_BYTES)
+        restore_msg = _build_post_compact_restore(ws_dir, max_bytes=None, parsed=parsed, now_ts=now)
         ui_note = (
-            "**[CodeMode Context Guard]** Detected `/compact` — restored compact MemIR checkpoint "
-            "(`%d B`, 1-shot on fresh prefix) and reset budget alerts." % len(restore_msg.encode("utf-8"))
+            "**[CodeMode Context Guard]** Detected `/compact` — restored in-place MemIR state & session handoff "
+            "(`%d B`, 1-shot on fresh prefix) so you can continue directly in this chat." % len(restore_msg.encode("utf-8"))
         )
         return {
             "injectSteps": [
@@ -2175,6 +2705,7 @@ def handle_pre_invocation(payload, now_ts=None):
                 now_ts=now,
                 readonly=readonly,
                 pending_prompt=prompt_text,
+                session_id=_transcript_sid(tp),
             )
             st["last_handoff_ts"] = now
         if _clean_pending_prompt(prompt_text):
@@ -2195,7 +2726,9 @@ def handle_pre_invocation(payload, now_ts=None):
 
     # If user bypassed in the old tab (`!` or 2nd-submit), clear any @pending_prompt from session_handoff.ir
     if _bypassed and ws_dir:
-        write_session_handoff(parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly, pending_prompt="")
+        write_session_handoff(
+            parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly, pending_prompt="", session_id=_transcript_sid(tp)
+        )
         st["last_handoff_ts"] = now
 
     # --- Normal step path (including after `!` or 2nd-submit bypass): systemMessage MUST ALWAYS be "" ---
@@ -2239,15 +2772,25 @@ def handle_pre_invocation(payload, now_ts=None):
                 "(auto-resumes `session_handoff.ir`)." % _fmt_k(eff)
             )
 
-    # 0d. Long tool loop at warm high context -> suggest delegating to a subagent (never blocks)
-    delegate_msg = evaluate_delegate_hint(st, eff, last_step_idx, steps, last_cache_read)
-    if delegate_msg:
-        alerts.append(delegate_msg)
-
-    # 1. Cold-Cache / TTL Cliff alert (priority)
+    # 1. Cold-Cache / TTL Cliff detection (evaluated first so delegate hint stays quiet when cold)
     cliff_sec = max(COLD_CACHE_IDLE_SEC, ttl_sec * 0.9)
     cold_miss = eff >= COLD_CACHE_MIN_CTX and last_cache_read == 0
     ttl_cliff = eff >= COLD_CACHE_MIN_CTX and idle_sec >= cliff_sec and not soft_msg
+
+    # 0d. Long mid-turn tool loop at warm high context -> Warm /compact in-place or warm subagent reuse (never blocks)
+    delegate_msg = evaluate_delegate_hint(
+        st,
+        eff,
+        last_step_idx,
+        steps,
+        last_cache_read,
+        is_turn_start=is_turn_start,
+        current_turn=parsed.get("current_turn"),
+        cache_cold_or_cliff=bool(soft_msg or _bypassed or cold_miss or ttl_cliff),
+        readonly=readonly,
+    )
+    if delegate_msg:
+        alerts.append(delegate_msg)
     if cold_miss or ttl_cliff:
         ttl_bucket = "miss:%d" % last_step_idx if cold_miss else "idle:%d:%d" % (last_step_idx, int(idle_sec // 300))
         if st.get("last_ttl_warn_key") != ttl_bucket:
@@ -2303,12 +2846,64 @@ def handle_pre_invocation(payload, now_ts=None):
                     % edit_streak
                 )
 
-    # Throttled local handoff snapshot (>= 100K, max once per 25s)
-    if ws_dir and eff >= HANDOFF_MIN_CTX_TOKENS:
+    # 5. 0-token Top Context-Hog surfacing (spike card, >=120K milestone card, or attached to active cards)
+    hog_info = summarize_recent_file_hogs(steps, ws_dir=ws_dir, top_n=3)
+    top_hogs = hog_info["top_files"]
+    spike = hog_info["latest_spike"]
+    added_hog_alert = False
+    if spike and int(st.get("last_hog_spike_step", -1)) != last_step_idx:
+        st["last_hog_spike_step"] = last_step_idx
+        spike_list = ", ".join("`%s`" % fp for fp in spike["files"])
+        alerts.append(
+            "**Context Spike (`+%s` -> `%s`):** %s expanded context sharply in 1 step — prefer `cm_read(op=\"slices\", ranges=[...])` over full `read_file` (run `/codemode-audit` for full breakdown)."
+            % (_fmt_k(spike["delta_tokens"]), _fmt_k(eff), spike_list)
+        )
+        added_hog_alert = True
+
+    if (
+        not added_hog_alert
+        and eff >= HOG_AUDIT_MIN_CTX
+        and not st.get("warned_120k_hogs")
+        and top_hogs
+        and (
+            top_hogs[0]["attributed_tokens"] >= HOG_AUDIT_MIN_FILE_TOKENS
+            or any(h["raw_reads"] >= 2 and h["attributed_tokens"] >= HOG_ATTACH_MIN_FILE_TOKENS for h in top_hogs)
+        )
+    ):
+        st["warned_120k_hogs"] = True
+        if not alerts:
+            badges = ", ".join(_format_hog_badge(h) for h in top_hogs)
+            alerts.append(
+                "**Context Audit (`%s >= 120K`)** — top files in window: %s. Batch reads via `cm_read` or run `/codemode-audit` for quota & cache TTL details."
+                % (_fmt_k(eff), badges)
+            )
+            added_hog_alert = True
+
+    if alerts and not added_hog_alert and top_hogs:
+        qualifying = [
+            h for h in top_hogs if h["attributed_tokens"] >= HOG_ATTACH_MIN_FILE_TOKENS or h["raw_reads"] >= 2
+        ]
+        if qualifying:
+            badges = ", ".join(_format_hog_badge(h) for h in qualifying[:3])
+            alerts.append("**Top Context Hogs:** %s (run `/codemode-audit` for full breakdown)." % badges)
+
+    # Throttled local handoff snapshot (>= 100K, max once per 25s; skipped on `/btw` or subagents)
+    if ws_dir and eff >= HANDOFF_MIN_CTX_TOKENS and not _is_side_or_btw_turn(payload, tp, parsed):
         last_ho = float(st.get("last_handoff_ts") or 0.0)
         if (now - last_ho) >= HANDOFF_THROTTLE_SEC:
-            write_session_handoff(parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly)
+            write_session_handoff(
+                parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly, session_id=_transcript_sid(tp)
+            )
             st["last_handoff_ts"] = now
+
+    always_hud = _is_always_hud_enabled()
+    hud_line = ""
+    if always_hud:
+        prev_step_eff = int(steps[-2].get("effective_context") or 0) if len(steps) >= 2 else 0
+        mid_jump = len(steps) >= 2 and (eff - prev_step_eff) >= HUD_MID_TURN_DELTA_TOKENS
+        if alerts or is_turn_start or (mid_jump and int(st.get("last_hud_step", -1)) != last_step_idx):
+            st["last_hud_step"] = last_step_idx
+            hud_line = _build_always_on_hud_line(steps, eff, idle_sec, ttl_sec, last_model, top_hogs)
 
     st["last_seen_eff"] = eff
     st["last_seen_step"] = last_step_idx
@@ -2324,10 +2919,15 @@ def handle_pre_invocation(payload, now_ts=None):
     if eff >= WATCHER_MIN_CTX_TOKENS:
         _ensure_ttl_watcher(state_path, st, now, model=last_model)
 
-    if not alerts:
+    if not alerts and not hud_line:
         return {}
 
-    md = "**[CodeMode Context Guard]**\n" + "\n".join("- " + a for a in alerts)
+    if alerts and hud_line:
+        md = hud_line + "\n" + "\n".join("- " + a for a in alerts)
+    elif hud_line:
+        md = hud_line
+    else:
+        md = "**[CodeMode Context Guard]**\n" + "\n".join("- " + a for a in alerts)
     return {
         "injectSteps": [
             {
@@ -2362,8 +2962,15 @@ def handle_stop(payload, now_ts=None):
     if not ws_dir and st.get("workspace_dir"):
         ws_dir = st.get("workspace_dir")
 
-    if ws_dir and (steps or parsed.get("user_prompts") or parsed.get("last_assistant_text")):
-        write_session_handoff(parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly)
+    if (
+        ws_dir
+        and (steps or parsed.get("user_prompts") or parsed.get("last_assistant_text"))
+        and not _is_side_or_btw_turn(payload, tp, parsed)
+        and not _should_preserve_main_handoff(ws_dir, tp, eff, steps, readonly=readonly, now_ts=now)
+    ):
+        write_session_handoff(
+            parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly, session_id=_transcript_sid(tp)
+        )
         st["last_handoff_ts"] = now
 
     if steps:
@@ -2374,9 +2981,10 @@ def handle_stop(payload, now_ts=None):
         st["readonly"] = readonly
         st["cache_ttl_sec"] = float(_get_cache_ttl_sec(_last_model(steps)))
         _save_state(state_path, st)
-        if eff >= WATCHER_MIN_CTX_TOKENS:
+        if eff >= WATCHER_MIN_CTX_TOKENS and not _is_side_or_btw_turn(payload, tp, parsed):
             _ensure_ttl_watcher(state_path, st, now, model=_last_model(steps))
 
+    prune_stale_guard_state(os.path.dirname(state_path), now_ts=now)
     return {"decision": "allow"}
 
 
@@ -2596,6 +3204,12 @@ def _apply_cli_overrides(argv):
     _CLI_OVERRIDES["cache_ttl"] = None
     _CLI_OVERRIDES["no_cold_breaker"] = "--no-cold-breaker" in argv
     _CLI_OVERRIDES["no_toast"] = "--no-toast" in argv
+    if "--hud" in argv:
+        _CLI_OVERRIDES["always_hud"] = True
+    elif "--no-hud" in argv:
+        _CLI_OVERRIDES["always_hud"] = False
+    else:
+        _CLI_OVERRIDES["always_hud"] = None
     for i, a in enumerate(argv):
         if a == "--cache-ttl" and i + 1 < len(argv):
             try:

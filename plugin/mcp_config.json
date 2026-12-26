@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "audit": {
+      "command": "python",
+      "args": [
+        "-u",
+        "${PLUGIN_ROOT}/audit_app_server.py"
+      ],
+      "tools": {
+        "context_audit": {
+          "eager": false
+        }
+      }
+    }
+  }
+}

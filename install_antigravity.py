@@ -32,6 +32,8 @@ WORKER = os.path.join(BASE, "worker.py")
 HELPERS = os.path.join(BASE, "cm_helpers.py")
 SESSION_START = os.path.join(BASE, "session_start.py")
 CONTEXT_GUARD = os.path.join(BASE, "context_guard.py")
+CONTEXT_AUDIT = os.path.join(BASE, "context_audit.py")
+AUDIT_APP_SERVER = os.path.join(BASE, "audit_app_server.py")
 PLUGIN_SRC = os.path.join(BASE, "plugin")
 HOME = os.path.expanduser("~")
 
@@ -46,6 +48,9 @@ MCP_CANDIDATES = [
 ]
 
 PLUGIN_DIR = os.path.join(HOME, ".gemini", "config", "plugins", "code-mode")
+GLOBAL_SKILLS_DIR = os.path.join(HOME, ".gemini", "config", "skills")
+LEGACY_AGY_SKILLS_DIR = os.path.join(HOME, ".gemini", "antigravity", "skills")
+BUNDLED_SKILL_NAMES = ("codemode-audit", "codemode-setup", "codemode-handoff", "codemode-prompt")
 PREFS_PATH = os.path.join(PLUGIN_DIR, ".codemode_prefs.json")
 BACKUP_DIR = os.path.join(HOME, ".gemini", "config", "backups")
 VALID_TOOL_LOADING = ("auto", "eager", "lazy")
@@ -120,6 +125,8 @@ def assess_host_mcp_pressure():
                 continue
             if pname.lower() == "agy-fast":
                 agy_fast_enabled = True
+            if pname.lower() == "code-mode":
+                continue
             pmcp = _read_json_safe(os.path.join(pdir, "mcp_config.json"))
             if isinstance(pmcp, dict):
                 sc, ec = _count_servers_and_eager(pmcp.get("mcpServers") or {}, exclude_code_mode=True)
@@ -244,7 +251,7 @@ def parse_tool_loading_cli(argv):
 
 
 def parse_guard_cli(argv):
-    """Parse --cache-ttl <sec>, --no-cold-breaker, --no-toast from argv."""
+    """Parse --cache-ttl <sec>, --no-cold-breaker, --no-toast, --hud/--no-hud from argv."""
     opts = {"cache_ttl": None, "no_cold_breaker": False, "no_toast": False}
     i = 1
     while i < len(argv):
@@ -257,6 +264,10 @@ def parse_guard_cli(argv):
             opts["no_toast"] = True
         elif arg == "--toast":
             opts["no_toast"] = False
+        elif arg == "--hud":
+            opts["always_hud"] = True
+        elif arg == "--no-hud":
+            opts["always_hud"] = False
         elif arg == "--cache-ttl":
             if i + 1 >= len(argv):
                 return None, "Missing integer seconds after --cache-ttl"
@@ -303,18 +314,27 @@ CONFIG_WRITE_NOTE = (
 )
 
 
+def _resolve_effective_always_hud(guard_opts):
+    g = guard_opts if isinstance(guard_opts, dict) else {}
+    if g.get("always_hud") is not None:
+        return bool(g["always_hud"])
+    return bool(load_saved_prefs().get("alwaysHud") is True)
+
+
 def save_tool_loading(pref_mode, resolved_mode, server_mode="split", guard_opts=None):
     g = guard_opts if isinstance(guard_opts, dict) else {}
     # v1.4.2: only persist an explicit TTL; omitted -> model-aware default (Claude 3600s, Gemini/unknown 1800s)
     ttl_val = int(g["cache_ttl"]) if g.get("cache_ttl") is not None else None
     cold_breaker = not bool(g.get("no_cold_breaker"))
     ttl_toast = not bool(g.get("no_toast"))
+    always_hud = _resolve_effective_always_hud(g)
     payload = {
         "toolLoading": pref_mode,
         "resolvedMode": resolved_mode,
         "serverMode": server_mode,
         "coldBreaker": cold_breaker,
         "ttlToast": ttl_toast,
+        "alwaysHud": always_hud,
     }
     if ttl_val is not None:
         payload["cacheTtlSeconds"] = ttl_val
@@ -426,6 +446,8 @@ def _format_guard_cli_flags(guard_opts):
         parts.append("--no-cold-breaker")
     if guard_opts.get("no_toast"):
         parts.append("--no-toast")
+    if _resolve_effective_always_hud(guard_opts):
+        parts.append("--hud")
     return (" " + " ".join(parts)) if parts else ""
 
 
@@ -455,6 +477,8 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
     plugin_helpers = os.path.join(PLUGIN_DIR, "cm_helpers.py")
     plugin_hook_script = os.path.join(PLUGIN_DIR, "session_start.py")
     plugin_guard_script = os.path.join(PLUGIN_DIR, "context_guard.py")
+    plugin_audit_script = os.path.join(PLUGIN_DIR, "context_audit.py")
+    plugin_audit_app = os.path.join(PLUGIN_DIR, "audit_app_server.py")
     memir_src = os.path.join(BASE, "memir")
     plugin_memir = os.path.join(PLUGIN_DIR, "memir")
     if os.path.isfile(SERVER):
@@ -467,8 +491,30 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
         shutil.copy2(SESSION_START, plugin_hook_script)
     if os.path.isfile(CONTEXT_GUARD):
         shutil.copy2(CONTEXT_GUARD, plugin_guard_script)
+    if os.path.isfile(CONTEXT_AUDIT):
+        shutil.copy2(CONTEXT_AUDIT, plugin_audit_script)
+    if os.path.isfile(AUDIT_APP_SERVER):
+        shutil.copy2(AUDIT_APP_SERVER, plugin_audit_app)
     if os.path.isdir(memir_src):
         shutil.copytree(memir_src, plugin_memir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # Also sync the 3 skills directly to ~/.gemini/config/skills/ (and ~/.gemini/antigravity/skills/ when present)
+    # so top-level `/codemode-audit` (without `code-mode:` prefix) and `... -> Customizations -> Skills` show up on all IDE/App/CLI surfaces.
+    src_skills_root = os.path.join(PLUGIN_SRC, "skills")
+    if os.path.isdir(src_skills_root):
+        target_skill_roots = [GLOBAL_SKILLS_DIR]
+        if os.path.isdir(os.path.dirname(LEGACY_AGY_SKILLS_DIR)):
+            target_skill_roots.append(LEGACY_AGY_SKILLS_DIR)
+        for sroot in target_skill_roots:
+            os.makedirs(sroot, exist_ok=True)
+            for sk in BUNDLED_SKILL_NAMES:
+                sk_src = os.path.join(src_skills_root, sk)
+                if os.path.isdir(sk_src):
+                    shutil.copytree(
+                        sk_src,
+                        os.path.join(sroot, sk),
+                        dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                    )
     # Use bare `python` when available on PATH so hooks.json works identically in CMD, PowerShell, and Git Bash.
     if shutil.which("python"):
         py_cmd = "python"
@@ -476,6 +522,18 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
         py_cmd = PYTHON
     else:
         py_cmd = "python"
+    plugin_mcp_payload = {
+        "mcpServers": {
+            "audit": {
+                "command": PYTHON if os.path.isfile(PYTHON) else py_cmd,
+                "args": ["-u", "${PLUGIN_ROOT}/audit_app_server.py"],
+                "tools": {"context_audit": {"eager": False}},
+            }
+        }
+    }
+    with open(os.path.join(PLUGIN_DIR, "mcp_config.json"), "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(plugin_mcp_payload, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
     hook_target = plugin_hook_script if os.path.isfile(plugin_hook_script) else SESSION_START
     hook_cmd = '%s -u "%s"' % (py_cmd, hook_target.replace("\\", "/"))
     guard_target = plugin_guard_script if os.path.isfile(plugin_guard_script) else CONTEXT_GUARD
@@ -578,6 +636,13 @@ def do_uninstall(no_plugin=False):
         print("Backed up and removed plugin:", PLUGIN_DIR)
         print("Backup saved at:", backup)
         removed_any = True
+    if not no_plugin:
+        for sroot in (GLOBAL_SKILLS_DIR, LEGACY_AGY_SKILLS_DIR):
+            for sk in BUNDLED_SKILL_NAMES:
+                sk_dir = os.path.join(sroot, sk)
+                if os.path.isdir(sk_dir):
+                    shutil.rmtree(sk_dir, ignore_errors=True)
+                    removed_any = True
 
     if not removed_any:
         print("Nothing to uninstall (no 'code-mode' MCP entry or plugin found).")
@@ -680,6 +745,44 @@ def do_doctor():
         plugin_hooks if hooks_registered else "run --write to register SessionStart/PreInvocation/PreToolUse/Stop hooks",
     )
     check(os.path.isfile(plugin_guard), "Bundled context_guard.py hook", plugin_guard)
+    plugin_audit = os.path.join(PLUGIN_DIR, "context_audit.py")
+    plugin_skills_dir = os.path.join(PLUGIN_DIR, "skills")
+    installed_skills = [
+        sk for sk in BUNDLED_SKILL_NAMES if os.path.isfile(os.path.join(plugin_skills_dir, sk, "SKILL.md"))
+    ]
+    global_skills = [
+        sk for sk in BUNDLED_SKILL_NAMES if os.path.isfile(os.path.join(GLOBAL_SKILLS_DIR, sk, "SKILL.md"))
+    ]
+    check(
+        os.path.isfile(plugin_audit) and len(installed_skills) == len(BUNDLED_SKILL_NAMES) and len(global_skills) == len(BUNDLED_SKILL_NAMES),
+        "Bundled & global skills (/codemode-audit) + context_audit.py",
+        "%s (plugin + %s: /%s)" % (plugin_audit, GLOBAL_SKILLS_DIR, ", /".join(global_skills))
+        if (os.path.isfile(plugin_audit) and len(installed_skills) == len(BUNDLED_SKILL_NAMES) and len(global_skills) == len(BUNDLED_SKILL_NAMES))
+        else "missing — run --write to sync plugin & global ~/.gemini/config/skills/",
+    )
+    pjson_path = os.path.join(PLUGIN_DIR, "plugin.json")
+    pjson_data = _read_json_safe(pjson_path) if os.path.isfile(pjson_path) else None
+    p_prompts = pjson_data.get("suggestedPrompts") if isinstance(pjson_data, dict) else None
+    p_logo_rel = str(pjson_data.get("logo") or "") if isinstance(pjson_data, dict) else ""
+    p_logo_ok = bool(p_logo_rel) and os.path.isfile(os.path.join(PLUGIN_DIR, p_logo_rel))
+    p_readme_ok = os.path.isfile(os.path.join(PLUGIN_DIR, "README.md"))
+    p_mcp_app_ok = os.path.isfile(os.path.join(PLUGIN_DIR, "audit_app_server.py")) and os.path.isfile(os.path.join(PLUGIN_DIR, "mcp_config.json"))
+    p_ui_ok = (
+        isinstance(pjson_data, dict)
+        and bool(pjson_data.get("$schema"))
+        and isinstance(p_prompts, list)
+        and 1 <= len(p_prompts) <= 3
+        and p_logo_ok
+        and p_readme_ok
+        and p_mcp_app_ok
+    )
+    check(
+        p_ui_ok,
+        "Antigravity Plugin v1 UI & MCP App Dashboard (Plugins sidebar + aux_pane + Overview)",
+        "%s (%d starter chips, MCP App ui://code-mode/context-audit.html, %s)" % (pjson_data.get("displayName", "code-mode"), len(p_prompts or []), p_logo_rel)
+        if p_ui_ok
+        else "incomplete — run --write to sync plugin UI & MCP App dashboard",
+    )
     prefs_now = load_saved_prefs()
     raw_ttl = prefs_now.get("cacheTtlSeconds")
     env_ttl = (os.environ.get("CODEMODE_CACHE_TTL_SECONDS") or "").strip()
@@ -691,11 +794,12 @@ def do_doctor():
         ttl_desc = "TTL=model-aware (Claude 3600s, Gemini 1800s hard + 300s soft warn)"
     cb_on = prefs_now.get("coldBreaker", True) is not False and (os.environ.get("CODEMODE_COLD_BREAKER_TOKENS") or "").strip() != "0"
     toast_on = prefs_now.get("ttlToast", True) is not False and (os.environ.get("CODEMODE_TTL_TOAST") or "").strip() != "0"
+    hud_on = bool(prefs_now.get("alwaysHud") is True) or (os.environ.get("CODEMODE_ALWAYS_HUD") or "").strip().lower() in ("1", "true", "yes", "on")
     check(
         hooks_registered and os.path.isfile(plugin_guard),
         "Cache & GUI Guard status",
-        "ColdCacheBreaker=%s (>=180K, %s), SessionHandoff=enabled (<=4200B / <=5500B startup, 24h), GUIGate=enabled (>=120K, 300s debounce), TTLToast=%s"
-        % ("enabled" if cb_on else "disabled", ttl_desc, "enabled" if toast_on else "disabled"),
+        "ColdCacheBreaker=%s (>=180K, %s), SessionHandoff=enabled (<=4200B / <=5500B startup, 24h), GUIGate=enabled (>=120K, 300s debounce), TTLToast=%s, AlwaysHUD=%s"
+        % ("enabled" if cb_on else "disabled", ttl_desc, "enabled" if toast_on else "disabled", "enabled" if hud_on else "disabled (pass --hud to show on every turn)"),
     )
     srv_synced = False
     if os.path.isfile(plugin_srv) and os.path.isfile(SERVER):

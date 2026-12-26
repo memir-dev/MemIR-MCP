@@ -42,6 +42,22 @@ def main(a) -> int:
             mpath = paths.RESULTS / a.run_id / "trial_manifest.json"
         else:
             raise SystemExit("tier2 grade requires --manifest or --run-id")
+        if not mpath.exists():
+            plan_cand = paths.TRIALS / (a.run_id or "") / "plan.json"
+            msg = [f"[tier2 grade] Manifest not found: {mpath}"]
+            if a.run_id and plan_cand.exists():
+                msg.append(
+                    f"Plan IS prepared at `{plan_cand}`, but the AI agent trials have not executed yet "
+                    "(Step 1 `workflow.py` creates `trial_manifest.json` after running the agents)."
+                )
+                msg.append(
+                    "Once Antigravity IDE quota resets, run Step 1 inside Antigravity IDE chat first:\n"
+                    '  Run run_workflow with ScriptPath="<REPO>/benchmarks/memir_bench/tier2/workflow.py" '
+                    f'and Args={{"plan_path": "{plan_cand.as_posix()}"}}'
+                )
+            else:
+                msg.append("Run `tier2 prepare --run-id <id>` and execute `tier2/workflow.py` in Antigravity IDE first.")
+            raise SystemExit("\n".join(msg))
         app_data = Path(a.app_data) if getattr(a, "app_data", None) else None
         out_dir = Path(a.out) if getattr(a, "out", None) else None
         summary = grade.grade_manifest(mpath, app_data_dir=app_data, output_dir=out_dir)

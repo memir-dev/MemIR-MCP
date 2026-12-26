@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE not in sys.path:
@@ -74,14 +75,32 @@ class TestContextGuardAndCache(unittest.TestCase):
         self.big_file = _make_repo(self.repo, num_files=20)
         self._saved_env = {
             k: os.environ.get(k)
-            for k in ("CODEMODE_GUARD_STATE_DIR", "CODEMODE_COMPACT_EPOCH_FILE", "CODEMODE_MODE", "CODEMODE_READONLY")
+            for k in (
+                "CODEMODE_GUARD_STATE_DIR",
+                "CODEMODE_HANDOFF_DIR",
+                "CODEMODE_COMPACT_EPOCH_FILE",
+                "CODEMODE_MODE",
+                "CODEMODE_READONLY",
+                "CODEMODE_ALWAYS_HUD",
+                "CODEMODE_TTL_TOAST",
+                "CODEMODE_CACHE_TTL_SECONDS",
+                "CODEMODE_COLD_BREAKER_TOKENS",
+                "CODEMODE_GUI_GATE_TOKENS",
+            )
         }
+        for k in self._saved_env:
+            os.environ.pop(k, None)
         os.environ["CODEMODE_GUARD_STATE_DIR"] = self.state_dir
+        os.environ["CODEMODE_HANDOFF_DIR"] = os.path.join(self.tmp, "handoffs")
         os.environ["CODEMODE_COMPACT_EPOCH_FILE"] = self.epoch_file
-        os.environ.pop("CODEMODE_MODE", None)
-        os.environ.pop("CODEMODE_READONLY", None)
+        os.environ["CODEMODE_TTL_TOAST"] = "0"
+        self._plugin_dir_patch = mock.patch.object(
+            context_guard, "_plugin_dir", return_value=os.path.join(self.tmp, "isolated_plugin_dir")
+        )
+        self._plugin_dir_patch.start()
 
     def tearDown(self):
+        self._plugin_dir_patch.stop()
         for k, v in self._saved_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -620,6 +639,10 @@ class TestContextGuardAndCache(unittest.TestCase):
             }
         )
         env_race = os.environ.copy()
+        iso_home = os.path.join(self.tmp, "isolated_home")
+        os.makedirs(iso_home, exist_ok=True)
+        env_race["HOME"] = iso_home
+        env_race["USERPROFILE"] = iso_home
         env_race["CODEMODE_GUARD_STATE_DIR"] = self.state_dir
         procs = [
             subprocess.Popen(

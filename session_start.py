@@ -394,15 +394,31 @@ def _detect_swarm_worktree(ws_dir):
 
 
 def _record_last_workspace(ws_dir):
-    """Best-effort, fail-open record of active workspace for cm_read cwd auto-fallback."""
+    """Best-effort, fail-open record of active workspace for cm_read cwd auto-fallback (cleans Windows lock temp files)."""
+    plugin_dir = os.path.join(os.path.expanduser("~"), ".gemini", "config", "plugins", "code-mode")
+    if not os.path.isdir(plugin_dir):
+        return
+    dst = os.path.join(plugin_dir, ".last_workspace")
+    tmp = "%s.tmp.%d" % (dst, os.getpid())
     try:
-        plugin_dir = os.path.join(os.path.expanduser("~"), ".gemini", "config", "plugins", "code-mode")
-        if os.path.isdir(plugin_dir):
-            dst = os.path.join(plugin_dir, ".last_workspace")
-            tmp = dst + ".tmp.%d" % os.getpid()
-            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(os.path.abspath(ws_dir) + "\n")
-            os.replace(tmp, dst)
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(os.path.abspath(ws_dir) + "\n")
+        os.replace(tmp, dst)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+    # Sweep any stale `.last_workspace.tmp.*` left by earlier Windows sharing violations (>60s old)
+    try:
+        import time as _time
+
+        now = _time.time()
+        for entry in os.scandir(plugin_dir):
+            if entry.name.startswith(".last_workspace.tmp.") and entry.is_file(follow_symlinks=False):
+                if (now - entry.stat().st_mtime) > 60.0:
+                    os.unlink(entry.path)
     except OSError:
         pass
 

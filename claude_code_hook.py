@@ -166,11 +166,16 @@ def build_startup_snapshot(ws_dir, readonly=False, max_bytes=None, include_hando
     return text
 
 
-def build_compact_restore(ws_dir, readonly=False, max_bytes=MAX_OUTPUT_BYTES):
-    """Build compact <=1,500B post-/compact restore bundle reusing context_guard secret filters."""
+def build_compact_restore(ws_dir, readonly=False, max_bytes=None):
+    """Build in-place post-/compact restore bundle (<=5,500B with session handoff, <=1,500B minimal)."""
     if not ws_dir or not os.path.isdir(ws_dir) or session_start._is_home_or_system_root(ws_dir):
         return ""
     text = context_guard._build_post_compact_restore(ws_dir, max_bytes=max_bytes)
+    eff_cap = int(max_bytes) if max_bytes is not None else (
+        MAX_STARTUP_WITH_HANDOFF_BYTES
+        if any(k in text for k in ("@active_files", "@recent_prompts", "@prev_outcome", "@last_outcome"))
+        else MAX_OUTPUT_BYTES
+    )
     if readonly:
         # Strip any accidental py_exec mention from user checkpoint lines and state readonly mode
         filtered = []
@@ -182,9 +187,9 @@ def build_compact_restore(ws_dir, readonly=False, max_bytes=MAX_OUTPUT_BYTES):
         if note not in filtered:
             filtered.append(note)
         text = "\n".join(filtered)
-        if len(text.encode("utf-8", errors="replace")) > max_bytes:
+        if len(text.encode("utf-8", errors="replace")) > eff_cap:
             tail = "\n" + note
-            budget = max(120, max_bytes - len(tail.encode("utf-8")))
+            budget = max(120, eff_cap - len(tail.encode("utf-8")))
             text = session_start._slice_utf8(text, budget).rstrip() + tail
     return text
 

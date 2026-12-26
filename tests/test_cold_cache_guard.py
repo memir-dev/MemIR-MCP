@@ -1249,6 +1249,153 @@ class TestColdCacheGuardV141(unittest.TestCase):
         _write_jsonl(tp6, recs6)
         self.assertNotIn("Delegate Long Work", _pre(tp6, t0 + 32))
 
+    def test_11_stay_in_one_chat_5_5kb_compact_restore_and_warm_reuse_fixes(self):
+        t0 = 1767100000.0
+        rc = [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]
+
+        # 1) Turn-boundary bug fix: invocationNum=0 on a brand-new turn (before any model step runs in Turn 2)
+        # MUST NOT misfire Delegate Long Work from Turn 1's 9 steps and MUST NOT burn the 40K band!
+        tp_turn0 = os.path.join(self.tmp, "deleg_inv0.jsonl")
+        turn1_steps = [{"type": "USER_INPUT", "content": "turn 1 heavy refactor"}]
+        for i in range(9):
+            turn1_steps.append(_make_step(1 + i, t0 + i, 3000, 140000 + i * 500, tool_calls=rc))
+        turn1_steps.append({"type": "USER_INPUT", "content": "thanks, commit"})
+        _write_jsonl(tp_turn0, turn1_steps)
+
+        r_inv0 = context_guard.handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "lastUserInput": "thanks, commit",
+                "transcriptPath": tp_turn0,
+                "workspacePaths": [self.repo],
+            },
+            now_ts=t0 + 15,
+        )
+        md_inv0 = (
+            ((r_inv0.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("metadata", {}).get("user_markdown", "")
+            if r_inv0
+            else ""
+        )
+        self.assertNotIn("Delegate Long Work", md_inv0)
+        st_inv0 = context_guard._load_state(context_guard._state_file_path({}, tp_turn0))
+        self.assertFalse(st_inv0.get("delegate_hint_band"), "Band was burned prematurely on invocationNum=0!")
+
+        # 2) Warm reuse message (NO "kill it when done"!) & `--readonly` zero-repo-write message hygiene
+        tp_warm = os.path.join(self.tmp, "deleg_warm_reuse.jsonl")
+        _write_jsonl(
+            tp_warm,
+            [{"type": "USER_INPUT", "content": "long loop"}]
+            + [_make_step(1 + i, t0 + i, 3000, 138000 + i * 400, tool_calls=rc) for i in range(9)],
+        )
+        r_warm = context_guard.handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 1,
+                "transcriptPath": tp_warm,
+                "workspacePaths": [self.repo],
+            },
+            now_ts=t0 + 12,
+        )
+        md_warm = r_warm["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("Delegate Long Work", md_warm)
+        self.assertIn("send_message", md_warm)
+        self.assertIn("Warm `/compact`", md_warm)
+        self.assertNotIn("kill it when done", md_warm)
+
+        # In --readonly mode, card must NEVER advise writing `.memir/tasks/<task>.md` inside the repo
+        tp_ro = os.path.join(self.tmp, "deleg_ro.jsonl")
+        _write_jsonl(
+            tp_ro,
+            [{"type": "USER_INPUT", "content": "ro loop"}]
+            + [_make_step(1 + i, t0 + i, 3000, 138000 + i * 400, tool_calls=rc) for i in range(9)],
+        )
+        os.environ["CODEMODE_MODE"] = "readonly"
+        try:
+            r_ro = context_guard.handle_pre_invocation(
+                {
+                    "hookEventName": "PreInvocation",
+                    "invocationNum": 1,
+                    "transcriptPath": tp_ro,
+                    "workspacePaths": [self.repo],
+                },
+                now_ts=t0 + 12,
+            )
+        finally:
+            os.environ.pop("CODEMODE_MODE", None)
+        md_ro = r_ro["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("Delegate Long Work", md_ro)
+        self.assertNotIn(".memir/tasks/", md_ro)
+
+        # 3) browser_subagent / task / agent tool names suppress Delegate Long Work
+        tp_bsub = os.path.join(self.tmp, "deleg_bsub.jsonl")
+        _write_jsonl(
+            tp_bsub,
+            [{"type": "USER_INPUT", "content": "ui check"}]
+            + [_make_step(1 + i, t0 + i, 3000, 138000 + i * 400, tool_calls=rc) for i in range(8)]
+            + [_make_step(9, t0 + 9, 3000, 142000, tool_calls=[{"name": "browser_subagent", "args": {}}])],
+        )
+        r_bsub = context_guard.handle_pre_invocation(
+            {"hookEventName": "PreInvocation", "invocationNum": 1, "transcriptPath": tp_bsub, "workspacePaths": [self.repo]},
+            now_ts=t0 + 12,
+        )
+        md_bsub = (
+            ((r_bsub.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("metadata", {}).get("user_markdown", "")
+            if r_bsub
+            else ""
+        )
+        self.assertNotIn("Delegate Long Work", md_bsub)
+
+        # 4) Stay-In-One-Chat 5.5 KB post-/compact restore (works even on a CLEAN repo without `.memir/`!)
+        clean_repo = os.path.join(self.tmp, "stay_in_chat_clean_repo")
+        os.makedirs(os.path.join(clean_repo, "src"), exist_ok=True)
+        svc_file = os.path.join(clean_repo, "src", "billing_engine.py")
+        with open(svc_file, "w", encoding="utf-8") as fh:
+            fh.write("def compute_fee(amount):\n    return amount * 0.02\n")
+
+        tp_stay = os.path.join(self.tmp, "stay_in_chat.jsonl")
+        deep_conclusion = (
+            "Verified Stay-In-One-Chat compaction flow across modules; " * 22
+        ) + "STAY_IN_CHAT_DEEP_MARKER_1300B"
+        pre_compact_entries = [
+            {"type": "USER_INPUT", "content": "Audit fee rounding in billing_engine.py without opening New Chat"},
+            _make_step(
+                5,
+                t0,
+                in_tok=5000,
+                cache_read=165000,
+                text=deep_conclusion,
+                tool_calls=[{"name": "read_file", "args": {"Path": svc_file}}],
+            ),
+        ]
+        _write_jsonl(tp_stay, pre_compact_entries)
+        # Step before /compact writes fallback session_handoff.ir (0 files inside clean_repo!)
+        context_guard.handle_pre_invocation(
+            {"hookEventName": "PreInvocation", "invocationNum": 1, "transcriptPath": tp_stay, "workspacePaths": [clean_repo]},
+            now_ts=t0 + 5,
+        )
+        self.assertFalse(os.path.exists(os.path.join(clean_repo, ".memir")))
+
+        # User runs Warm `/compact` right inside the SAME chat (170K -> 24K drop)
+        _write_jsonl(tp_stay, pre_compact_entries + [_make_step(6, t0 + 20, in_tok=24000, cache_read=0, text="Compacted.")])
+        r_cmp = context_guard.handle_pre_invocation(
+            {"hookEventName": "PreInvocation", "invocationNum": 0, "transcriptPath": tp_stay, "workspacePaths": [clean_repo]},
+            now_ts=t0 + 22,
+        )
+        restore_txt = r_cmp["injectSteps"][0]["systemMessage"]["systemMessage"]
+        restore_bytes = len(restore_txt.encode("utf-8"))
+        self.assertGreater(restore_bytes, 1400)
+        self.assertLessEqual(restore_bytes, 5500)
+        self.assertIn("[code-mode post-/compact restore]", restore_txt)
+        self.assertIn("@active_files src/billing_engine.py", restore_txt)
+        self.assertIn("Audit fee rounding in billing_engine.py", restore_txt)
+        self.assertIn("STAY_IN_CHAT_DEEP_MARKER_1300B", restore_txt)
+
+        # Claude Code `source == "compact"` also restores the rich 5.5 KB bundle in-place!
+        cc_cmp = claude_code_hook.handle_session_start({"cwd": clean_repo, "source": "compact"}, now_ts=t0 + 25)
+        self.assertIn("STAY_IN_CHAT_DEEP_MARKER_1300B", cc_cmp)
+        self.assertLessEqual(len(cc_cmp.encode("utf-8")), 5500)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

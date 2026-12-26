@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="cmBg" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="cmAccent" x1="56" y1="64" x2="200" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <!-- ~10% transparent outer padding (24px inset on 256x256 canvas) for Light & Dark theme legibility -->
+  <rect x="24" y="24" width="208" height="208" rx="46" fill="url(#cmBg)" stroke="#38BDF8" stroke-width="6" stroke-opacity="0.45"/>
+  <!-- Code-Mode prompt chevron `>_` -->
+  <path d="M68 96L104 128L68 160" stroke="url(#cmAccent)" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="114" y1="160" x2="152" y2="160" stroke="#34D399" stroke-width="16" stroke-linecap="round"/>
+  <!-- MemIR RepoMap & Cache Guard graph nodes -->
+  <circle cx="176" cy="92" r="13" fill="#38BDF8"/>
+  <circle cx="192" cy="136" r="11" fill="#34D399"/>
+  <path d="M176 105L188 126" stroke="#94A3B8" stroke-width="6" stroke-linecap="round"/>
+</svg>
