@@ -5,6 +5,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
 
+## [1.4.4] - 2026-12-26
+
+Core extraction, caller ranking/latency, UX audit accuracy, and reproducible multi-repo benchmark release. `tools/list` schema stays exact at `2,866 B` (`749` `o200k_base` tokens) in `--split` and `1,238 B` (`348` tokens) in `--readonly`, with all 27 preloaded helpers unchanged.
+
+### Core & Extraction (`cm_helpers.py`, `memir/`, `server.py`)
+- **Control-flow block walking (D1):** `_outline_python` and `_extract_python` now descend into `if`/`try`/`with`/`for`/`while`/`match` blocks (catching `if TYPE_CHECKING:` and conditional defs/classes).
+- **Explicit slice truncation (D2):** `slice_symbol` and `memir` symbol slices never truncate silently; line-cap and byte-cap cuts always emit an explicit `[truncated at Lx; N more lines ...]` notice. Default `max_lines` raised to `200`, and `server.py` scales `sym_max_lines = max(120, min(400, cap // 45))` with zero schema changes.
+- **Nested Python defs & innermost enclosing symbol (D3):** `memir/extractor.py` indexes nested classes/functions (`depth < 4`) and `find_caller_sites` attributes call sites to the innermost enclosing symbol.
+- **Caller ranking & full budget fill (D4):** `find_caller_sites` lifts the fixed 3-sites/file and 40-site caps to use the caller byte budget, collapses duplicate `(file, enclosing_sym)` lines, and ranks bare calls above module-qualified attribute calls and general attribute calls.
+- **Per-file AST `call_sites` index (D5):** Eliminates repeated full-corpus re-reads/tokenization during warm `callers:` queries (`django callers` warm median `1,952.2 ms -> 48.2 ms`, `40.5x` faster; persisted cleanly in `.memir/index.json` with automatic fallback for older caches).
+- **JS/TS crash guard, TS outline & impact graph (Round 2):** Fixed pre-existing `IndexError` in `_extract_js_ts` on indented class lines starting with `(`, upgraded `_outline_js_ts` for generics, typed/multi-line arrows, JSDoc braces, exported `const`/`enum`/`namespace`, and multi-line/JSDoc-separated top-level overloads, and strengthened `build_callgraph` / `find_impact_radius` for multi-level inheritance, subclass overrides, ancestor template callers, 2-hop barrels, and pytest fixtures.
+- **Handle leak fix (D7):** Closed file handles via `with open(...)` in `cm_helpers.py` (`0` `ResourceWarning`s).
+
+### Hooks, Audit & Rules (`context_audit.py`, `context_guard.py`, `plugin/rules/AGENTS.md`, `install_agents.py`)
+- **Source vs Data split (D9):** `context_audit.py` separates code monoliths from test/data files in both Markdown and HTML reports.
+- **Write/edit payload attribution (D10):** Write/edit tool token attribution in `context_audit.py` and `context_guard.py` uses payload bytes instead of full step deltas.
+- **Inline slices cap alignment (D11):** Lowered recommended `cm_read(op="slices")` `max_chars` from `16000` to `9000` in `AGENTS.md` (`6,357 B <= 6,400 B`) and `install_agents.py`.
+- **0-token adoption & schema-drift cards (D12, D13):** Added `systemMessage: ""` cards on the 3rd+ raw `read_file` of the same `>800`-line non-secret file (once/file/session) and when a `>64 KB` transcript tail parses to 0 model steps (once/transcript).
+- **Test prefs isolation (D8):** Isolated `tests/test_context_guard.py` from live user plugin prefs.
+
+### Benchmarks (`benchmarks/memir_bench/`, `BENCHMARKS.md`)
+- Added anti-overfitting held-out Tier 1 sets (`held-out-1` `seed=20261226`, `held-out-2` `seed=20261227` post-fix), symmetric D6 grouped-diff checker expansion, TypeScript Tier 1 (`hono v5.0.6` via TS Compiler API), read-only anonymized 5-repo private aggregates (`0` writes verified), and initial Tier 2 agent A/B pilot (`2x2x1`).
+- Tier 1 Original completeness improved `95/120` raw (`97/120` D6) -> **`117/120` (`97.5%`)**, Held-out-1 **`111/118` (`94.1%`)**, Held-out-2 **`114/120` (`95.0%`)**, TS `hono` **`23/24` (`95.8%`)**, with `0` bit-level repro diffs across 327 rows and all losses preserved.
+
 ## [1.4.3] - 2026-12-19
 
 Optional hook layer and rules only. Core MCP is unchanged apart from version strings; `tools/list` stays `2,866 B` (split) / `1,238 B` (readonly) and the 27 helpers are unchanged.

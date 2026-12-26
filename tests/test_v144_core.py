@@ -564,5 +564,69 @@ class TestV144CoreFixes(unittest.TestCase):
                 proc.wait(timeout=5)
 
 
+    def test_11_ts_multiline_jsdoc_overload_dedup(self):
+        """Auditor #1: multi-line and JSDoc-separated top-level TS overloads deduplicate."""
+        ts_src = (
+            "export function parse(\n"
+            "  input: string,\n"
+            "  strict: boolean,\n"
+            "): number;\n"
+            "\n"
+            "/**\n"
+            " * Implementation docblock\n"
+            " */\n"
+            "export function parse(input: string | number, strict = false): number {\n"
+            "  return Number(input);\n"
+            "}\n"
+        )
+        p = self.repo / "overloads.ts"
+        p.write_text(ts_src, encoding="utf-8")
+        out = cm_helpers.outline([str(p)])
+        self.assertEqual(out.count("fn parse"), 1, out)
+        self.assertIn("L9-11", out, out)
+
+    def test_12_disk_cache_call_sites_roundtrip_and_legacy_fallback(self):
+        """Auditor #2: disk cache persists call_sites and falls back when 'cl' is absent."""
+        import json as _json
+        from memir import cache as _mcache
+
+        pkg = self.repo / "cachepkg"
+        pkg.mkdir()
+        (pkg / "mod_a.py").write_text("def target_fn(x):\n    return x + 1\n", encoding="utf-8")
+        (pkg / "mod_b.py").write_text(
+            "from cachepkg.mod_a import target_fn\n\ndef caller_fn():\n    return target_fn(42)\n",
+            encoding="utf-8",
+        )
+        memir.clear_parse_cache()
+        doc, _ = memir.extract_project(str(self.repo))
+        st_entries = {}
+        for f in doc.files:
+            ap = os.path.join(str(self.repo), f.rel_path)
+            st = os.stat(ap)
+            st_entries[f.rel_path] = (st.st_mtime_ns, st.st_size, f)
+        self.assertTrue(_mcache.save_disk_index(str(self.repo), st_entries))
+        self.assertTrue(os.path.isfile(_mcache.index_path(str(self.repo))))
+
+        loaded = _mcache.load_disk_index(str(self.repo))
+        f_b = loaded["cachepkg/mod_b.py"][2]
+        self.assertIsNotNone(f_b.call_sites)
+        self.assertIn("target_fn", f_b.call_sites)
+
+        # Simulate legacy v2 index without 'cl' key -> call_sites=None fallback must still work
+        idx_path = _mcache.index_path(str(self.repo))
+        with open(idx_path, "r", encoding="utf-8") as fh:
+            raw = _json.load(fh)
+        for entry in raw.get("files", {}).values():
+            entry.pop("cl", None)
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            _json.dump(raw, fh)
+        legacy_loaded = _mcache.load_disk_index(str(self.repo))
+        f_b_leg = legacy_loaded["cachepkg/mod_b.py"][2]
+        self.assertIsNone(f_b_leg.call_sites)
+
+        memir.clear_parse_cache()
+        sites = memir.find_callers(str(self.repo), "target_fn")
+        self.assertIn("cachepkg/mod_b.py", sites, sites)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

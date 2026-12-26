@@ -6,7 +6,7 @@ MCP server chạy cục bộ 0 dependency, kết hợp bản đồ mã nguồn t
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#cài-đặt)
-[![Version 1.4.3](https://img.shields.io/badge/version-1.4.3-2ea44f)](#các-tool-và-helper)
+[![Version 1.4.4](https://img.shields.io/badge/version-1.4.4-2ea44f)](#các-tool-và-helper)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#bảo-mật-và-giới-hạn)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)

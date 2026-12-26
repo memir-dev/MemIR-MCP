@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Zero-dependency helper library for MemIR-MCP v1.4.3.
+"""Zero-dependency helper library for MemIR-MCP v1.4.4.
 
 Preloaded into persistent `py_exec` sessions by `worker.py` (and runnable via CLI):
   - Search & navigation : find_files, grep, fuzzy_files, git, batch_search, tree (.gitignore-aware)
@@ -3242,9 +3242,30 @@ def _outline_js_ts(lines):
             dk = "type" if matched_kind == "type" else "block"
             end, has_body = _find_js_decl_end(lines, i, decl_kind=dk)
             # Skip overload declarations for top-level `function` when followed by implementation
-            if matched_kind == "fn" and not has_body and not s.startswith("declare ") and i + 1 < n_lines:
-                nxt_m = rx_fn.match(lines[i + 1])
-                if nxt_m and nxt_m.group(1) == matched_name:
+            if matched_kind == "fn" and not has_body and not s.startswith("declare "):
+                nxt_j = end
+                in_bc = False
+                is_overload = False
+                while nxt_j < n_lines and nxt_j < end + 24:
+                    ns = lines[nxt_j].strip()
+                    if in_bc:
+                        if "*/" in ns:
+                            in_bc = False
+                        nxt_j += 1
+                        continue
+                    if not ns or ns.startswith("//"):
+                        nxt_j += 1
+                        continue
+                    if ns.startswith("/*"):
+                        if "*/" not in ns[2:]:
+                            in_bc = True
+                        nxt_j += 1
+                        continue
+                    nxt_m = rx_fn.match(lines[nxt_j])
+                    if nxt_m and nxt_m.group(1) == matched_name:
+                        is_overload = True
+                    break
+                if is_overload:
                     continue
             symbols.append((lineno, end, "%s %s" % (matched_kind, matched_name)))
             if matched_kind == "class" and has_body:
@@ -5280,7 +5301,7 @@ def _main_cli(argv):
 
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "MemIR-MCP CLI v1.4.3 (Swarm / subagent / Terminal Sandbox fallback):\n"
+            "MemIR-MCP CLI v1.4.4 (Swarm / subagent / Terminal Sandbox fallback):\n"
             "  python cm_helpers.py [--cwd DIR] outline <file1> [file2 ...]\n"
             "  python cm_helpers.py [--cwd DIR] search  '<q1>' ['<q2>' ...] | --stdin  (prefixes: files:|count:|text:|glob:|fuzzy:|git:|regex:)\n"
             "  python cm_helpers.py [--cwd DIR] slices  '<json_specs>' | path:1-40 ... | --stdin\n"

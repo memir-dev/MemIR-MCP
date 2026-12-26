@@ -6,7 +6,7 @@ Local zero-dependency MCP server combining a read-only ASCII RepoMap (`cm_read`)
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#install)
-[![Version 1.4.3](https://img.shields.io/badge/version-1.4.3-2ea44f)](#tools-and-helpers)
+[![Version 1.4.4](https://img.shields.io/badge/version-1.4.4-2ea44f)](#tools-and-helpers)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#security-and-limits)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)

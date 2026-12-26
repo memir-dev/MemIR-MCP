@@ -2,7 +2,7 @@
 
 [Back to README](README.md) | [Tiếng Việt](README.vi.md)
 
-MemIR-Bench (`benchmarks/memir_bench/`) evaluates **MemIR-MCP `v1.4.4` candidate (`cb50e09abb24`)** against **`v1.4.3` (`253a5f0a34af`)** across three pinned public Python repositories (`psf/requests` `v2.34.2`, `pallets/flask` `3.1.3`, `django/django` `5.2.20`), one pinned public TypeScript repository (`honojs/hono` `v5.0.6`), and five anonymized local private repositories (read-only aggregates only) over the real stdio MCP server (`server.py`, default `split` mode; `readonly` mode for private repos). All losses, completeness failures, regressions, and caveats are reported alongside wins.
+MemIR-Bench (`benchmarks/memir_bench/`) evaluates **MemIR-MCP `v1.4.4` (`cb50e09abb24` core freeze)** against **`v1.4.3` (`253a5f0a34af`)** across three pinned public Python repositories (`psf/requests` `v2.34.2`, `pallets/flask` `3.1.3`, `django/django` `5.2.20`), one pinned public TypeScript repository (`honojs/hono` `v5.0.6`), and five anonymized local private repositories (read-only aggregates only) over the real stdio MCP server (`server.py`, default `split` mode; `readonly` mode for private repos). All losses, completeness failures, regressions, and caveats are reported alongside wins.
 
 - **v1.4.4 (`cb50e09`) Reports & Raw JSONL:**
   - Python Tier 1 Original & Repro: [`2026-12-26-v144-run-a`](benchmarks/results/2026-12-26-v144-run-a/report.md) · [`2026-12-26-v144-run-b`](benchmarks/results/2026-12-26-v144-run-b/report.md) · [`2026-12-26-v144-repro-diff.json`](benchmarks/results/2026-12-26-v144-repro-diff.json) (**0 non-latency differences** across 327 compared rows)
@@ -16,7 +16,7 @@ MemIR-Bench (`benchmarks/memir_bench/`) evaluates **MemIR-MCP `v1.4.4` candidate
 > **Disclosed Methodology Changes (`v1.4.4`):**
 > 1. **D6 (`check_diff` grouped-stat expansion):** Applied symmetrically to both arms (`dir/ (n): file(+a/-d|bin)` expands to `dir/file`). On `v1.4.3` (`2026-12-19-run-a`), this moves completeness from `95/120` (original checker) to `97/120` (`requests-diff-02` and `django-diff-02` pass; `flask-diff-02` still fails 2 rename entries). Both `v1.4.3` figures are shown below.
 > 2. **Held-out-1 vs Held-out-2:** Held-out-1 (`seed=20261226`, committed at `56832c8` before core fixes) was used for one Round 2 decision round using category-level pass counts only (core authors never opened held-out files). Held-out-2 (`seed=20261227`) was generated strictly **after** `cb50e09` code freeze so nobody saw it before evaluation.
-> 3. **Version string:** `plugin/plugin.json` remains `1.4.3` pre-tag; `environment.json` pins exact commit `cb50e09abb24` and LF-normalized SHA-256 hashes of every runtime `.py` file.
+> 3. **Version string & release cut:** Tier 1 runs were measured on the frozen core commit `cb50e09abb24` (when `plugin/plugin.json` was `1.4.3`); the release cut bumped version strings to `1.4.4` and applied two minor post-audit cleanups (multi-line/JSDoc TS overload dedup and disk-cache `call_sites` persistence). `environment.json` pins exact commit `cb50e09abb24` and LF-normalized SHA-256 hashes.
 
 ---
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Unified zero-dependency multi-agent installer & doctor for MemIR-MCP v1.4.3 (Python 3.8+ stdlib).
+"""Unified zero-dependency multi-agent installer & doctor for MemIR-MCP v1.4.4 (Python 3.8+ stdlib).
 
 Supports 10 AI coding agents with dry-run default, atomic backups, clean uninstall, and host-tailored rules:
   - antigravity    : Delegates to install_antigravity.py (full plugin + SessionStart + ContextGuard + Stop hooks)
@@ -43,7 +43,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 SERVER_PY = os.path.join(BASE, "server.py")
 CLAUDE_HOOK_PY = os.path.join(BASE, "claude_code_hook.py")
 ANTIGRAVITY_INSTALLER = os.path.join(BASE, "install_antigravity.py")
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 
 ALL_AGENTS = (
     "antigravity",

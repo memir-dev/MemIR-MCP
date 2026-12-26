@@ -1513,7 +1513,7 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
   if (window.parent && window.parent !== window) {
     rpcSend("ui/initialize", {
       protocolVersion: "2026-01-26",
-      appInfo: { name: "MemIR Context Audit", version: "1.4.3" },
+      appInfo: { name: "MemIR Context Audit", version: "1.4.4" },
       appCapabilities: {}
     }, function(res, err) {
       if (!err && res) {

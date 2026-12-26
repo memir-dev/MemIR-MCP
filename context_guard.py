@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Optional Antigravity Context & Cache Guard Hook for MemIR-MCP v1.4.3 (0 external deps, Python 3.8+ stdlib).
+"""Optional Antigravity Context & Cache Guard Hook for MemIR-MCP v1.4.4 (0 external deps, Python 3.8+ stdlib).
 
 Handles three Antigravity lifecycle events (and shared helpers for `claude_code_hook.py`):
   - PreInvocation : O(1) tail-read (256 KB) of `transcriptPath` -> computes real `effective_context`

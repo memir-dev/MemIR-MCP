@@ -9,7 +9,7 @@ Surfaces a live interactive HTML Context & Prompt-Cache Quota Dashboard in:
   - `Customizations > Installed > MemIR Code Mode > MCP` tab (`code-mode_audit`)
 
 Strict invariants:
-  - Completely separate from Core MCP (`server.py` stays bit-identical to `v1.4.3` at `2,866 B`).
+  - Completely separate from Core MCP (`server.py` stays bit-identical to `v1.4.4` at `2,866 B`).
   - Configured with `"eager": false` in `plugin/mcp_config.json` (`0` eager prompt tokens).
   - Strictly read-only (`0` repository writes) and 100% secret-scrubbed via `context_audit`.
 """
@@ -30,7 +30,7 @@ if BASE_DIR not in sys.path:
 import context_audit  # noqa: E402
 
 SERVER_NAME = "memir-context-audit"
-SERVER_VERSION = "1.4.3"
+SERVER_VERSION = "1.4.4"
 DEFAULT_PROTOCOL = "2025-06-18"
 UI_RESOURCE_URI = "ui://code-mode/context-audit.html"
 UI_MIME_TYPE = "text/html;profile=mcp-app"

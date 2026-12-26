@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Persistent Python worker for MemIR-MCP v1.4.3.
+"""Persistent Python worker for MemIR-MCP v1.4.4.
 
 Features:
   - Preserves variables, imports, and functions across calls

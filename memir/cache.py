@@ -457,7 +457,7 @@ def index_path(root: str) -> str:
 
 
 def _serialize_ir_file(f: IRFile, mtime_ns: int, size: int) -> Dict:
-    return {
+    out = {
         "m": int(mtime_ns),
         "z": int(size),
         "l": f.lang,
@@ -483,6 +483,9 @@ def _serialize_ir_file(f: IRFile, mtime_ns: int, size: int) -> Dict:
         "cb": {k: list(v) for k, v in (f.class_bases or {}).items()},
         "cs": {k: [int(v[0]), int(v[1])] for k, v in (f.class_spans or {}).items()},
     }
+    if f.call_sites is not None:
+        out["cl"] = {k: [[int(ln), rv] for ln, rv in v] for k, v in f.call_sites.items()}
+    return out
 
 
 def _deserialize_ir_file(rel_path: str, d: Dict) -> Optional[Tuple[int, int, IRFile]]:
@@ -554,6 +557,18 @@ def _deserialize_ir_file(rel_path: str, d: Dict) -> Optional[Tuple[int, int, IRF
                 for k, v in (d.get("cs") or {}).items()
                 if isinstance(v, list) and len(v) == 2
             },
+            call_sites=(
+                {
+                    str(k): [
+                        (int(item[0]), str(item[1]))
+                        for item in (v or [])
+                        if isinstance(item, list) and len(item) == 2
+                    ]
+                    for k, v in d["cl"].items()
+                }
+                if isinstance(d.get("cl"), dict)
+                else None
+            ),
         )
         return mtime_ns, size, irf
     except Exception:
