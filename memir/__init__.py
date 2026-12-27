@@ -4,6 +4,7 @@ Zero external dependencies (Python 3.8+ stdlib).
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -16,19 +17,23 @@ from .cache import (
     load_cache,
     load_disk_index,
     load_snapshot,
+    load_user_disk_index,
     save_disk_index,
     save_snapshot,
+    save_user_disk_index,
     update_cache,
 )
 from .callgraph import (
     allocate_waterfill_budgets,
     build_callgraph,
     cap_slice_to_bytes,
+    explain_symbol as _explain_symbol_core,
     find_caller_sites,
     find_impact_radius,
     read_slice_text,
     read_slices_batch,
     resolve_slice_target,
+    trace_flow as _trace_flow_core,
     try_fast_single_file_slice,
 )
 from .extractor import (
@@ -150,13 +155,37 @@ def extract_project(root: str = ".") -> Tuple[IRDocument, Dict[str, IRSymbol]]:
         if live_fp is not None and live_fp == (c_ffp, c_dfp, c_mfp):
             return c_doc, c_by_id
 
-    disk_idx = load_disk_index(root_abs)
+    repo_disk_idx = load_disk_index(root_abs)
+    disk_idx = repo_disk_idx or load_user_disk_index(root_abs)
     rel_files, extra_docs = discover_files(root_abs)
     ir_files = []
-    for rel in rel_files:
-        parsed = extract_file(root_abs, rel, disk_index=disk_idx or None)
-        if parsed is not None:
-            ir_files.append(parsed)
+    if len(rel_files) >= 16:
+        max_w = min(8, max(2, (os.cpu_count() or 4)))
+        with ThreadPoolExecutor(max_workers=max_w) as pool:
+            for parsed in pool.map(lambda r: extract_file(root_abs, r, disk_index=disk_idx or None), rel_files):
+                if parsed is not None:
+                    ir_files.append(parsed)
+    else:
+        for rel in rel_files:
+            parsed = extract_file(root_abs, rel, disk_index=disk_idx or None)
+            if parsed is not None:
+                ir_files.append(parsed)
+
+    # Persist out-of-tree user cache for medium/large repos without writing anything inside the repo
+    if not repo_disk_idx and len(ir_files) >= 32 and os.environ.get("MEMIR_NO_USER_CACHE") != "1":
+        need_save = len(disk_idx) != len(ir_files)
+        cache_entries = {}
+        for f in ir_files:
+            try:
+                st = os.stat(os.path.join(root_abs, f.rel_path))
+            except OSError:
+                continue
+            dh = disk_idx.get(f.rel_path)
+            if dh is None or dh[0] != st.st_mtime_ns or dh[1] != st.st_size:
+                need_save = True
+            cache_entries[f.rel_path] = (st.st_mtime_ns, st.st_size, f)
+        if need_save and cache_entries:
+            save_user_disk_index(root_abs, cache_entries)
 
     by_id = build_callgraph(ir_files)
     stack, profile = detect_stack_and_profile(ir_files)
@@ -330,6 +359,24 @@ def find_impact(root: str, target: str, max_chars: int = DEFAULT_MAX_CHARS) -> s
     """Compute 2-hop blast radius (Hop 1, Hop 2, affected routes & test files) for target."""
     doc, by_id = extract_project(root)
     return find_impact_radius(doc, by_id, target=target, max_chars=max_chars)
+
+
+def explain_symbol(root: str, target: str, max_chars: int = DEFAULT_MAX_CHARS) -> str:
+    """Explain a symbol or route node: location, signature, callers, callees, API calls, and SQL tables."""
+    doc, by_id = extract_project(root)
+    return _explain_symbol_core(doc, by_id, target=target, max_chars=max_chars)
+
+
+def trace_flow(
+    root: str,
+    start_q: str,
+    end_q: Optional[str] = None,
+    max_depth: int = 6,
+    max_chars: int = DEFAULT_MAX_CHARS,
+) -> str:
+    """Trace cross-layer call flow (FE -> Express Route -> Adapter -> Repo -> SQL) or shortest path between two targets."""
+    doc, by_id = extract_project(root)
+    return _trace_flow_core(doc, by_id, start_q=start_q, end_q=end_q, max_depth=max_depth, max_chars=max_chars)
 
 
 def render_delta(root: str = ".", max_chars: int = DEFAULT_MAX_CHARS) -> str:

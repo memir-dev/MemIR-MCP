@@ -513,6 +513,9 @@ _CALL_TOKEN_RE = re.compile(r"\b([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)?)\s*\(")
 _JS_IMPORT_RE = re.compile(r"""(?:import\s+.*?from\s+["']([^"']+)["']|require\(\s*["']([^"']+)["']\s*\))""")
 _JS_IMPORT_CLAUSE_RE = re.compile(r"""^\s*import\s+(.+?)\s+from\s+["']([^"']+)["']""")
 _JS_REQUIRE_ALIAS_RE = re.compile(r"""^\s*(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*require\(\s*["']([^"']+)["']\s*\)""")
+_JS_REQUIRE_DESTRUCT_RE = re.compile(r"""^\s*(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\(\s*["']([^"']+)["']\s*\)""")
+_JS_CJS_REEXPORT_RE = re.compile(r"""^\s*module\.exports\s*=\s*require\(\s*["']([^"']+)["']\s*\)""")
+_JS_TEST_BLOCK_RE = re.compile(r"""^\s*(?:test|it)\s*\(\s*["'`]([^"'`]+)["'`]\s*,""")
 _JS_REEXPORT_RE = re.compile(r"""^\s*export\s+(?:\*|\{[^}]*\})\s+from\s+["']([^"']+)["']""")
 _JS_ENV_RE = re.compile(r"\bprocess\.env\.([A-Z][A-Z0-9_]+)\b")
 _JS_CLASS_RE = re.compile(r"^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)(?:<[^>]*>)?(?:\s+extends\s+([A-Za-z_$][\w$]*))?")
@@ -1125,18 +1128,17 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
         im_c = _JS_IMPORT_CLAUSE_RE.match(ln)
         if im_c:
             clause, src = im_c.group(1).strip(), im_c.group(2).strip()
-            src_mod = src.rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
             if clause.startswith("* as "):
                 al_parts = clause[5:].strip().split()
                 al = al_parts[0] if al_parts else ""
                 if al:
-                    irf.import_aliases[al] = src_mod
+                    irf.import_aliases[al] = src
             else:
                 if "{" in clause:
                     before, rest = clause.split("{", 1)
                     default_al = before.strip().rstrip(",").strip()
                     if default_al and default_al.isidentifier():
-                        irf.import_aliases[default_al] = src_mod
+                        irf.import_aliases[default_al] = src
                     named = rest.split("}", 1)[0]
                     for part in named.split(","):
                         p = part.strip()
@@ -1145,19 +1147,36 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
                         if " as " in p:
                             orig, al = [x.strip() for x in p.split(" as ", 1)]
                             if al.isidentifier():
-                                irf.import_aliases[al] = "%s.%s" % (src_mod, orig)
+                                irf.import_aliases[al] = "%s::%s" % (src, orig)
                         elif p.isidentifier():
-                            irf.import_aliases[p] = "%s.%s" % (src_mod, p)
+                            irf.import_aliases[p] = "%s::%s" % (src, p)
                 elif clause.isidentifier():
-                    irf.import_aliases[clause] = src_mod
+                    irf.import_aliases[clause] = src
         else:
             req_m = _JS_REQUIRE_ALIAS_RE.match(ln)
             if req_m:
-                src_mod = req_m.group(2).rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
-                irf.import_aliases[req_m.group(1)] = src_mod
+                irf.import_aliases[req_m.group(1)] = req_m.group(2).strip()
+            else:
+                req_d = _JS_REQUIRE_DESTRUCT_RE.match(ln)
+                if req_d:
+                    src = req_d.group(2).strip()
+                    for part in req_d.group(1).split(","):
+                        p = part.strip()
+                        if not p:
+                            continue
+                        if ":" in p:
+                            orig, al = [x.strip() for x in p.split(":", 1)]
+                            if al.isidentifier():
+                                irf.import_aliases[al] = "%s::%s" % (src, orig)
+                        elif p.isidentifier():
+                            irf.import_aliases[p] = "%s::%s" % (src, p)
         rx = _JS_REEXPORT_RE.match(ln)
         if rx:
             irf.reexports.append(rx.group(1).strip())
+        else:
+            crx = _JS_CJS_REEXPORT_RE.match(ln)
+            if crx:
+                irf.reexports.append(crx.group(1).strip())
     irf.sections = _extract_section_banners(lines, lang)
     seen_env = set()
     for m in _JS_ENV_RE.finditer(text):
@@ -1207,7 +1226,47 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
         if rm:
             meth = (rm.group(1) or rm.group(3) or "GET").upper()
             rpath = rm.group(2) or rm.group(4) or "/"
-            irf.routes.append(IRRoute(method=meth, path=rpath, rel_path=rel_path, start_line=lineno, end_line=lineno))
+            rend, _ = _find_js_end(lines, idx, is_arrow=False)
+            handler_label = "%s %s" % (meth, rpath)
+            irf.routes.append(IRRoute(method=meth, path=rpath, rel_path=rel_path, start_line=lineno, end_line=rend, handler=handler_label))
+            rcalls = _extract_calls_from_lines(lines[idx:rend])
+            safe_path = rpath.replace(":", "$")
+            irf.symbols.append(IRSymbol(
+                sym_id="",
+                local_key="route_%s_%s" % (meth, safe_path),
+                kind="fn",
+                name=handler_label,
+                cls_name=None,
+                rel_path=rel_path,
+                start_line=lineno,
+                end_line=rend,
+                args=rpath[:48],
+                body_sha1=_sha1_lines(lines[idx:rend]),
+                raw_calls=rcalls,
+            ))
+
+        # Test blocks in JS/TS test files (`test('...', () => { ... })`)
+        if not cur_class:
+            tm = _JS_TEST_BLOCK_RE.match(ln)
+            if tm:
+                label = tm.group(1).strip()
+                tend, _ = _find_js_end(lines, idx, is_arrow=False)
+                slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_").lower()[:36] or "case"
+                tname = "test_%s" % slug
+                irf.symbols.append(IRSymbol(
+                    sym_id="",
+                    local_key="%s_L%d" % (tname, lineno),
+                    kind="fn",
+                    name=tname,
+                    cls_name=None,
+                    rel_path=rel_path,
+                    start_line=lineno,
+                    end_line=tend,
+                    args=label[:48],
+                    body_sha1=_sha1_lines(lines[idx:tend]),
+                    raw_calls=_extract_calls_from_lines(lines[idx:tend]),
+                ))
+                continue
 
         # TypeScript interface / object type -> T
         if not cur_class:
@@ -1412,7 +1471,17 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
                 cur_member_end = mend
                 body = lines[idx:mend]
                 doc = _leading_doc_comment(lines, idx, lang=lang)
-                calls = _extract_calls_from_lines(lines[msig_end + 1:mend])
+                call_lines = list(lines[msig_end + 1:mend])
+                sig_ln = lines[msig_end] if msig_end < len(lines) else ""
+                if "{" in sig_ln:
+                    tail = sig_ln.split("{", 1)[1].strip()
+                    if tail:
+                        call_lines.insert(0, tail)
+                elif "=>" in sig_ln:
+                    tail = sig_ln.split("=>", 1)[1].strip()
+                    if tail:
+                        call_lines.insert(0, tail)
+                calls = _extract_calls_from_lines(call_lines)
                 irf.symbols.append(IRSymbol(
                     sym_id="",
                     local_key="%s.%s" % (cur_class, mname),
@@ -1991,7 +2060,11 @@ def extract_file(
         if lang == "python":
             parsed = _extract_python(rel_path, text)
         elif lang in ("js", "jsx", "ts", "tsx"):
-            parsed = _extract_js_ts(rel_path, text, lang)
+            from .ts_extractor import extract_js_ts_treesitter
+
+            parsed = extract_js_ts_treesitter(rel_path, text, lang)
+            if parsed is None:
+                parsed = _extract_js_ts(rel_path, text, lang)
         elif lang in ("luau", "lua"):
             parsed = _extract_lua(rel_path, text, lang)
         elif lang == "go":

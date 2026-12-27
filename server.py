@@ -1392,6 +1392,15 @@ def do_cm_read(args, default_session=None):
                 out = cm_helpers.find_symbol_callers(target=pat[8:].strip(), root=work_dir, max_chars=cap)
             elif low_pat.startswith("impact:"):
                 out = cm_helpers.find_symbol_impact(target=pat[7:].strip(), root=work_dir, max_chars=cap)
+            elif low_pat.startswith("explain:"):
+                out = cm_helpers.explain_symbol(target=pat[8:].strip(), root=work_dir, max_chars=cap)
+            elif low_pat.startswith("trace:") or low_pat.startswith("path:"):
+                spec_t = pat.split(":", 1)[1].strip()
+                if "->" in spec_t:
+                    sa, sb = spec_t.split("->", 1)
+                    out = cm_helpers.trace_flow(start_q=sa.strip(), end_q=sb.strip(), root=work_dir, max_chars=cap)
+                else:
+                    out = cm_helpers.trace_flow(start_q=spec_t, root=work_dir, max_chars=cap)
             else:
                 out = cm_helpers.repo_map(
                     root=work_dir,

@@ -1166,6 +1166,7 @@ def _grep_with_rg(
 
     hits = SearchList()
     timed_out = [False]
+    scan_cap = max(limit * 6, 240) if limit else 0
 
     def _killer():
         timed_out[0] = True
@@ -1212,11 +1213,8 @@ def _grep_with_rg(
                 if _should_skip_sensitive(abs_p):
                     continue
                 item = (_format_output_path(abs_p, cwd_abs), int(lno), body.strip()[:220])
-            if limit and len(hits) >= limit:
+            if scan_cap and len(hits) >= scan_cap:
                 hits.truncated = True
-                sys.stderr.write(
-                    "[code-mode] grep truncated at limit=%d (pass limit=0 or higher for all)\n" % limit
-                )
                 try:
                     proc.terminate()
                 except OSError:
@@ -1242,14 +1240,20 @@ def _grep_with_rg(
         return None
     if not hits.truncated and proc.returncode not in (0, 1):
         return None
-    # Deterministic path/line ordering in Python keeps full `-j 4` multi-threaded speed
-    # (unlike `rg --sort path` which forces single-threaded `-j 1`) and stabilizes cm_read dedup sha1.
+    # Deterministic code-first ordering (prod -> tests -> config -> docs) keeps full `-j 4` speed
+    # while preventing docs/archive/*.md from crowding out real source code at limit=40.
     if output_mode == "files_with_matches":
-        hits.sort()
+        hits.sort(key=lambda p: _search_file_priority(p))
     elif output_mode == "count":
-        hits.sort(key=lambda it: it[0])
+        hits.sort(key=lambda it: _search_file_priority(it[0]))
     else:
-        hits.sort(key=lambda it: (it[0], it[1]))
+        hits.sort(key=lambda it: (_search_file_priority(it[0]), it[1]))
+    if limit and len(hits) > limit:
+        hits = SearchList(hits[:limit], truncated=True)
+    if hits.truncated and limit:
+        sys.stderr.write(
+            "[code-mode] grep truncated at limit=%d (pass limit=0 or higher for all)\n" % limit
+        )
     return hits
 
 
@@ -2372,10 +2376,26 @@ def _format_grep_batch_result(label, res, mode, limit):
     return (label, body)
 
 
+def _search_file_priority(rel_path):
+    """Rank production source code before tests, configs, and docs/markdown so docs never flood grep limit=40."""
+    low = rel_path.replace("\\", "/").lower()
+    ext = os.path.splitext(low)[1]
+    if low.startswith(("docs/", "doc/", "archive/", ".agents/", "changelogs/")) or "/docs/" in low or "/archive/" in low:
+        return (3, low)
+    if ext in (".md", ".txt", ".rst", ".adoc", ".log"):
+        return (3, low)
+    if ext in (".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml", ".lock"):
+        return (2, low)
+    if low.startswith(("tests/", "test/", "__tests__/", "spec/")) or "/tests/" in low or ".test." in low or ".spec." in low:
+        return (1, low)
+    return (0, low)
+
+
 def _run_python_single_walk_group(group_entries, root_abs, default_cwd, respect_gitignore):
     """Execute a group of glob/text/regex queries over `root_abs` with 1 directory walk & <=1 read per file."""
     out_map = {}
     candidates = _walk_candidate_files(root_abs, default_cwd, respect_gitignore=respect_gitignore)
+    candidates.sort(key=lambda item: _search_file_priority(item[1]))
 
     # 1. Resolve all glob queries in-memory from the single walked file list
     grep_tasks = []
@@ -2577,7 +2597,8 @@ def batch_search(queries, cwd=None, concurrency=6, max_chars=8000):
     single_walk_groups = {}  # (root_abs, respect_gitignore) -> [(idx, spec), ...]
     parallel_items = []
 
-    for idx, spec in enumerate(items):
+    for idx, raw_spec in enumerate(items):
+        spec = parse_search_shorthand(raw_spec) if isinstance(raw_spec, str) else raw_spec
         if not isinstance(spec, dict):
             parallel_items.append((idx, spec))
             continue
@@ -5115,6 +5136,18 @@ def find_symbol_impact(target, root=".", max_chars=7800):
     return _load_memir_module().find_impact(root=root, target=str(target), max_chars=max_chars)
 
 
+def explain_symbol(target, root=".", max_chars=7800):
+    """Explain a symbol or route node: file/line, signature, callers, callees, routes, and SQL tables."""
+    return _load_memir_module().explain_symbol(root=root, target=str(target), max_chars=max_chars)
+
+
+def trace_flow(start_q, end_q=None, root=".", max_depth=6, max_chars=7800):
+    """Trace cross-layer call flow (FE -> API -> Adapter -> Repo -> SQL) or shortest path between two targets."""
+    return _load_memir_module().trace_flow(
+        root=root, start_q=str(start_q), end_q=(str(end_q) if end_q else None), max_depth=max_depth, max_chars=max_chars
+    )
+
+
 def update_map_summaries(summaries=None, file_summaries=None, root=".", prune=True, dry_run=False):
     """Update Tier-2 .memir/cache.json summaries atomically keyed by live body_sha1."""
     return _load_memir_module().update_map_summaries(
@@ -5301,14 +5334,14 @@ def _main_cli(argv):
 
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "MemIR-MCP CLI v1.4.4 (Swarm / subagent / Terminal Sandbox fallback):\n"
-            "  python cm_helpers.py [--cwd DIR] outline <file1> [file2 ...]\n"
-            "  python cm_helpers.py [--cwd DIR] search  '<q1>' ['<q2>' ...] | --stdin  (prefixes: files:|count:|text:|glob:|fuzzy:|git:|regex:)\n"
-            "  python cm_helpers.py [--cwd DIR] slices  '<json_specs>' | path:1-40 ... | --stdin\n"
+            "MemIR-MCP CLI v1.5.0 (Swarm / subagent / Terminal Sandbox fallback):\n"
+            "  python cm_helpers.py [--cwd DIR] outline <file1> [file2 ...] [--max-chars N]\n"
+            "  python cm_helpers.py [--cwd DIR] search  '<q1>' ['<q2>' ...] [--limit N] [--max-chars N] | --stdin\n"
+            "  python cm_helpers.py [--cwd DIR] slices  [--max-chars N] '<json_specs>' | path:1-40 ... | --stdin\n"
             "  python cm_helpers.py [--cwd DIR] edits   '<json_edits>' | --stdin [--dry-run] [--best-effort] [--verify '<cmd>']\n"
             "  python cm_helpers.py [--cwd DIR] checks  '<cmd1>' ['<cmd2>' ...] [--no-venv] [--full]\n"
             "  python cm_helpers.py [--cwd DIR] diff    [rev] [--staged] [--stat-only] [--max-bytes N] [-- <paths...>]\n"
-            "  python cm_helpers.py [--cwd DIR] map     [--files-only] [--query Q] [--callers SYM] [--stale] [--lint] [--handoff TASK] [paths...]"
+            "  python cm_helpers.py [--cwd DIR] map     [--files-only] [--query Q] [--callers SYM] [--impact SYM] [--explain SYM] [--trace START] [--path A B] [--max-chars N] [paths...]"
         )
         return 0
 
@@ -5318,6 +5351,23 @@ def _main_cli(argv):
     cmd = args[0].lower()
     rest = args[1:]
 
+    def _extract_int_flag(argv_list, flag_name, default_val):
+        cleaned = []
+        val = default_val
+        k = 0
+        while k < len(argv_list):
+            tok = argv_list[k]
+            if tok == flag_name and k + 1 < len(argv_list):
+                val = int(argv_list[k + 1])
+                k += 2
+            elif tok.startswith(flag_name + "="):
+                val = int(tok.split("=", 1)[1])
+                k += 1
+            else:
+                cleaned.append(tok)
+                k += 1
+        return cleaned, val
+
     def _read_payload(pos_args, usage):
         if use_stdin or (pos_args and pos_args[0] == "-"):
             return sys.stdin.read()
@@ -5326,12 +5376,15 @@ def _main_cli(argv):
         return pos_args[0]
 
     if cmd == "outline":
+        rest, cli_max_c = _extract_int_flag(rest, "--max-chars", 8800)
         if not rest:
             raise SystemExit("Usage: python cm_helpers.py outline <file1> [file2 ...]")
-        print(outline(rest))
+        print(outline(rest, max_chars=cli_max_c))
         return 0
 
     if cmd == "search":
+        rest, cli_max_c = _extract_int_flag(rest, "--max-chars", 8800)
+        rest, cli_lim = _extract_int_flag(rest, "--limit", 0)
         queries = []
         if use_stdin or (rest and rest[0] == "-"):
             raw = sys.stdin.read().strip()
@@ -5385,17 +5438,23 @@ def _main_cli(argv):
                         queries.append(q)
         if not queries:
             raise SystemExit("Usage: python cm_helpers.py search '<q1>' ['<q2>' ...] | --stdin")
-        print(batch_search(queries))
+        if cli_lim > 0:
+            for q in queries:
+                if isinstance(q, dict) and "limit" not in q:
+                    q["limit"] = cli_lim
+        print(batch_search(queries, max_chars=cli_max_c))
         return 0
 
     if cmd in ("slices", "slice"):
+        rest, cli_max_c = _extract_int_flag(rest, "--max-chars", 16000)
+        cli_max_c = max(500, min(cli_max_c, 24000))
         if not use_stdin and rest and _parse_slice_cli_arg(rest[0]) is not None:
             specs = [s for s in (_parse_slice_cli_arg(r) for r in rest) if s is not None]
         else:
-            raw = _read_payload(rest, "Usage: python cm_helpers.py slices '<json_specs>' | path:1-40 ... | --stdin")
+            raw = _read_payload(rest, "Usage: python cm_helpers.py slices [--max-chars N] '<json_specs>' | path:1-40 ... | --stdin")
             parsed = json.loads(raw)
             specs = parsed if isinstance(parsed, list) else [parsed]
-        print(read_slices(specs))
+        print(read_slices(specs, max_chars=cli_max_c))
         return 0
 
     if cmd in ("edits", "edit"):
@@ -5461,18 +5520,23 @@ def _main_cli(argv):
         return 0
 
     if cmd == "map":
+        rest, cli_max_c = _extract_int_flag(rest, "--max-chars", 8800)
         files_only = "--files-only" in rest or "--stat-only" in rest
         want_stale = "--stale" in rest
         want_lint = "--lint" in rest
+        want_refresh = "--refresh-index" in rest
         query = None
         handoff_task = None
         callers_sym = None
         impact_sym = None
+        explain_sym = None
+        trace_spec = None
+        path_pair = None
         paths = []
         j = 0
         while j < len(rest):
             tok = rest[j]
-            if tok in ("--files-only", "--stat-only", "--stale", "--lint"):
+            if tok in ("--files-only", "--stat-only", "--stale", "--lint", "--refresh-index"):
                 j += 1
             elif tok == "--query" and j + 1 < len(rest):
                 query = rest[j + 1]
@@ -5483,24 +5547,45 @@ def _main_cli(argv):
             elif tok == "--impact" and j + 1 < len(rest):
                 impact_sym = rest[j + 1]
                 j += 2
+            elif tok == "--explain" and j + 1 < len(rest):
+                explain_sym = rest[j + 1]
+                j += 2
+            elif tok == "--trace" and j + 1 < len(rest):
+                trace_spec = rest[j + 1]
+                j += 2
+            elif tok == "--path" and j + 2 < len(rest):
+                path_pair = (rest[j + 1], rest[j + 2])
+                j += 3
             elif tok == "--handoff" and j + 1 < len(rest):
                 handoff_task = rest[j + 1]
                 j += 2
             else:
                 paths.append(tok)
                 j += 1
-        if want_stale:
-            print(check_stale_symbols(paths=paths or None))
+        if want_refresh:
+            print(json.dumps(_load_memir_module().refresh_index("."), ensure_ascii=False))
+        elif want_stale:
+            print(check_stale_symbols(paths=paths or None, max_chars=cli_max_c))
         elif want_lint:
-            print(lint_symbol_names(paths=paths or None))
+            print(lint_symbol_names(paths=paths or None, max_chars=cli_max_c))
         elif callers_sym is not None:
-            print(find_symbol_callers(target=callers_sym))
+            print(find_symbol_callers(target=callers_sym, max_chars=cli_max_c))
         elif impact_sym is not None:
-            print(find_symbol_impact(target=impact_sym))
+            print(find_symbol_impact(target=impact_sym, max_chars=cli_max_c))
+        elif explain_sym is not None:
+            print(explain_symbol(target=explain_sym, max_chars=cli_max_c))
+        elif path_pair is not None:
+            print(trace_flow(start_q=path_pair[0], end_q=path_pair[1], max_chars=cli_max_c))
+        elif trace_spec is not None:
+            if "->" in trace_spec:
+                sp_a, sp_b = trace_spec.split("->", 1)
+                print(trace_flow(start_q=sp_a.strip(), end_q=sp_b.strip(), max_chars=cli_max_c))
+            else:
+                print(trace_flow(start_q=trace_spec, max_chars=cli_max_c))
         elif handoff_task is not None:
-            print(pack_handoff(task=handoff_task))
+            print(pack_handoff(task=handoff_task, max_chars=min(cli_max_c, 6000)))
         else:
-            print(repo_map(paths=paths or None, query=query, files_only=files_only))
+            print(repo_map(paths=paths or None, query=query, files_only=files_only, max_chars=cli_max_c))
         return 0
 
     raise SystemExit("Unknown CLI command '%s'. Run with --help." % cmd)

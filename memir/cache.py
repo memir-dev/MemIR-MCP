@@ -575,13 +575,16 @@ def _deserialize_ir_file(rel_path: str, d: Dict) -> Optional[Tuple[int, int, IRF
         return None
 
 
-def load_disk_index(root: str) -> Dict[str, Tuple[int, int, IRFile]]:
-    """Strictly READ-ONLY load of .memir/index.json (fails closed to {} on missing/corrupt/unsafe entries)."""
-    p = index_path(root)
-    try:
-        ensure_within_root(root, p, block_git=True)
-    except ValueError:
-        return {}
+def _user_index_path(root: str) -> str:
+    """Out-of-tree user cache path (~/.cache/memir-index/<sha1>.json) — 0 writes inside repo."""
+    import hashlib
+    real = os.path.normcase(os.path.realpath(os.path.abspath(root)))
+    h = hashlib.sha1(real.encode("utf-8", errors="replace")).hexdigest()[:16]
+    base = os.environ.get("MEMIR_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "memir-index")
+    return os.path.join(base, "idx_%s.json" % h)
+
+
+def _load_index_file(p: str) -> Dict[str, Tuple[int, int, IRFile]]:
     if not os.path.isfile(p):
         return {}
     try:
@@ -609,6 +612,53 @@ def load_disk_index(root: str) -> Dict[str, Tuple[int, int, IRFile]]:
         if parsed is not None:
             out[rel] = parsed
     return out
+
+
+def load_disk_index(root: str) -> Dict[str, Tuple[int, int, IRFile]]:
+    """Strictly READ-ONLY load of .memir/index.json (fails closed to {} on missing/corrupt/unsafe entries)."""
+    p = index_path(root)
+    try:
+        ensure_within_root(root, p, block_git=True)
+    except ValueError:
+        return {}
+    return _load_index_file(p)
+
+
+def load_user_disk_index(root: str) -> Dict[str, Tuple[int, int, IRFile]]:
+    """Load out-of-tree read-only user cache (~/.cache/memir-index) without touching the repo."""
+    if os.environ.get("MEMIR_NO_USER_CACHE") == "1":
+        return {}
+    return _load_index_file(_user_index_path(root))
+
+
+def save_user_disk_index(root: str, entries: Dict[str, Tuple[int, int, IRFile]]) -> bool:
+    """Persist Tier-1 structural metadata strictly outside the repo in ~/.cache/memir-index."""
+    if os.environ.get("MEMIR_NO_USER_CACHE") == "1" or not entries:
+        return False
+    target = _user_index_path(root)
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        serialized: Dict[str, Dict] = {}
+        for rel, (mtime_ns, size, irf) in sorted(entries.items()):
+            if not rel or "\x00" in rel or _has_git_component(rel) or is_sensitive_path(rel):
+                continue
+            serialized[rel] = _serialize_ir_file(irf, mtime_ns, size)
+        payload = {
+            "version": INDEX_VERSION,
+            "updated_at": _utc_now(),
+            "file_count": len(serialized),
+            "files": serialized,
+        }
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(raw.encode("utf-8")) > MAX_DISK_INDEX_BYTES:
+            return False
+        tmp = target + "." + os.urandom(6).hex() + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(raw)
+        os.replace(tmp, target)
+        return True
+    except OSError:
+        return False
 
 
 def save_disk_index(

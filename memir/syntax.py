@@ -5,6 +5,7 @@ Strictly pure ASCII syntax tokens (zero Unicode box-drawing chars).
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -363,46 +364,142 @@ def render_ir(
                             break
             selected_files = matched
 
+    query_unmatched: List[str] = []
     if query and str(query).strip():
-        q = str(query).strip().lower()
-        q_tokens = [t for t in re.split(r"[\s,/]+", q) if t]
-        direct_ids = set()
-        matched_file_paths = set()
-        for f in selected_files:
-            f_hay = (f.rel_path + " " + f.file_summary).lower()
-            if all(t in f_hay for t in q_tokens):
-                matched_file_paths.add(f.rel_path)
-            for s in f.symbols:
-                hay = " ".join([
-                    s.sym_id, s.local_key, s.name, s.summary, s.docstring, s.auto_hint, f.rel_path
-                ]).lower()
-                if q in hay or (q_tokens and all(t in hay for t in q_tokens)):
-                    direct_ids.add(s.sym_id)
-            for rt in f.routes:
-                rhay = ("%s %s %s %s" % (rt.method, rt.path, rt.handler, rt.intent)).lower()
-                if q in rhay or (q_tokens and all(t in rhay for t in q_tokens)):
-                    matched_file_paths.add(f.rel_path)
-            for tb in f.tables:
-                if q in tb.name.lower() or any(q in fld.name.lower() for fld in tb.fields):
-                    matched_file_paths.add(f.rel_path)
+        q_raw = str(query).strip()
+        q = q_raw.lower()
+        _q_stops = {
+            "the", "and", "for", "with", "from", "into", "that", "this", "what", "where", "when", "how",
+            "are", "was", "were", "does", "file", "files", "code", "function", "class",
+            "cua", "trong", "cho", "voi", "nao", "cac", "duoc", "khi", "toi", "qua",
+        }
+        raw_tokens = []
+        for tok in re.split(r"[\s,;|]+", q):
+            tok_c = tok.strip("`'\"()[]{}?!.:")
+            if len(tok_c) >= 2 and tok_c not in _q_stops and tok_c not in raw_tokens:
+                raw_tokens.append(tok_c)
+        if not raw_tokens:
+            raw_tokens = [q]
 
-        # Expand 1-hop callers & callees around matched symbols (LOD 1 neighborhood)
+        def _split_ident_words(text_s: str) -> List[str]:
+            # Split camelCase/PascalCase + non-alnum into searchable lowercase terms
+            s1 = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text_s)
+            return [w.lower() for w in re.split(r"[^A-Za-z0-9_]+", s1) if len(w) >= 2]
+
+        # Build per-file and per-symbol token sets + haystacks
+        file_hays: Dict[str, str] = {}
+        file_words: Dict[str, set] = {}
+        sym_hays: Dict[str, str] = {}
+        sym_words: Dict[str, set] = {}
+
+        for f in selected_files:
+            rt_txt = " ".join("%s %s %s %s" % (rt.method, rt.path, rt.handler, rt.intent) for rt in f.routes)
+            tb_txt = " ".join("%s %s" % (tb.name, " ".join(fl.name for fl in tb.fields)) for tb in f.tables)
+            fh = " ".join([f.rel_path, f.file_summary, rt_txt, tb_txt]).lower()
+            file_hays[f.rel_path] = fh
+            fw = set(_split_ident_words(f.rel_path + " " + f.file_summary + " " + rt_txt + " " + tb_txt))
+            file_words[f.rel_path] = fw
+            for s in f.symbols:
+                extra_sql = " ".join(rc[5:] for rc in s.raw_calls if rc.startswith("@sql:"))
+                extra_rt = " ".join(rc[7:] for rc in s.raw_calls if rc.startswith("@route:") and not rc.startswith("@route:ANY:"))
+                sh_orig = " ".join([s.sym_id, s.local_key, s.name, s.summary, s.docstring, s.auto_hint, f.rel_path, extra_sql, extra_rt])
+                sym_hays[s.sym_id] = sh_orig.lower()
+                sw = set(_split_ident_words(sh_orig))
+                sym_words[s.sym_id] = sw
+                fw.update(sw)
+
+        # Document frequency per raw query token across files
+        n_docs = max(1, len(selected_files))
+        df_tok: Dict[str, int] = {}
+        for t in raw_tokens:
+            t_parts = _split_ident_words(t)
+            cnt = 0
+            for f in selected_files:
+                fw = file_words[f.rel_path]
+                fh = file_hays[f.rel_path]
+                if t in fw or (len(t) >= 4 and t in fh) or (len(t_parts) > 1 and all(p in fw for p in t_parts)):
+                    cnt += 1
+            df_tok[t] = cnt
+
+        matched_tokens = [t for t in raw_tokens if df_tok[t] > 0]
+        query_unmatched = [t for t in raw_tokens if df_tok[t] == 0]
+
+        if not matched_tokens:
+            um = ", ".join(query_unmatched[:10])
+            return "%s\n# no matches for query: %s (unmatched: %s)" % (header, ascii_sanitize(query), um)
+
+        idf_tok: Dict[str, float] = {
+            t: math.log(1.0 + (n_docs - df_tok[t] + 0.5) / (df_tok[t] + 0.5))
+            for t in matched_tokens
+        }
+
+        def _score_item(hay: str, words: set, path_low: str = "", name_low: str = "") -> Tuple[float, int]:
+            score = 0.0
+            hits_n = 0
+            if q in hay:
+                score += 6.0
+            for t in matched_tokens:
+                w_idf = idf_tok[t]
+                t_parts = _split_ident_words(t)
+                if t in words or (name_low and t == name_low):
+                    boost = 2.8 if (t in path_low or (name_low and t in name_low)) else 1.5
+                    score += w_idf * boost
+                    hits_n += 1
+                elif len(t_parts) > 1 and all(p in words for p in t_parts):
+                    score += w_idf * 2.2
+                    hits_n += 1
+                elif len(t) >= 4 and t in hay:
+                    # Substring match (e.g. 'submission' inside 'submissions')
+                    boost = 1.6 if (t in path_low or (name_low and t in name_low)) else 0.45
+                    score += w_idf * boost
+                    hits_n += 1
+            if hits_n >= 2:
+                score *= 1.0 + 0.55 * (hits_n - 1)
+            return score, hits_n
+
+        sym_scores: List[Tuple[float, int, IRSymbol]] = []
+        file_scores: Dict[str, float] = {}
+        for f in selected_files:
+            rp_low = f.rel_path.lower()
+            fs, fh_n = _score_item(file_hays[f.rel_path], file_words[f.rel_path], path_low=rp_low)
+            if fh_n > 0:
+                file_scores[f.rel_path] = fs
+            for s in f.symbols:
+                ss, sh_n = _score_item(sym_hays[s.sym_id], sym_words[s.sym_id], path_low=rp_low, name_low=s.name.lower())
+                if sh_n > 0:
+                    # Slight tie-break bonus for hotter symbols, penalty for test files when prod exists
+                    is_t = 1 if ("test" in rp_low or "spec" in rp_low) else 0
+                    ss_adj = ss + min(0.8, s.hotness * 0.05) - (0.35 if is_t else 0.0)
+                    sym_scores.append((ss_adj, sh_n, s))
+                    if ss_adj > file_scores.get(f.rel_path, 0.0):
+                        file_scores[f.rel_path] = ss_adj
+
+        sym_scores.sort(key=lambda x: (-x[0], -x[1], x[2].sym_id))
+        top_syms = [s for _, _, s in sym_scores[:26]]
+        direct_ids = {s.sym_id for s in top_syms}
+
+        # Expand 1-hop callers & callees around top 12 matched symbols (LOD 1 neighborhood)
         expanded_ids = set(direct_ids)
-        for sid in list(direct_ids):
-            sym = sym_by_id.get(sid)
-            if sym:
-                for c in sym.callers[:4]:
-                    if c in sym_by_id:
-                        expanded_ids.add(c)
-                for c in sym.callees[:4]:
-                    if c in sym_by_id:
-                        expanded_ids.add(c)
-        if expanded_ids or matched_file_paths:
+        for s in top_syms[:12]:
+            for c in s.callers[:4]:
+                if c in sym_by_id:
+                    expanded_ids.add(c)
+            for c in s.callees[:4]:
+                if c in sym_by_id:
+                    expanded_ids.add(c)
+
+        # Rank selected files by relevance score (highest first)
+        top_file_paths = {
+            rp for rp, _sc in sorted(file_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:18]
+        }
+        for sid in expanded_ids:
+            if sid in sym_by_id:
+                top_file_paths.add(sym_by_id[sid].rel_path)
+
+        if expanded_ids or top_file_paths:
             selected_sym_ids = expanded_ids
-            next_files = []
-            for f in all_files:
-                if f.rel_path in matched_file_paths or any(s.sym_id in expanded_ids for s in f.symbols):
-                    next_files.append(f)
+            next_files = [f for f in selected_files if f.rel_path in top_file_paths]
+            next_files.sort(key=lambda f: (-file_scores.get(f.rel_path, 0.0), f.rel_path))
             selected_files = next_files
         else:
             return "%s\n# no matches for query: %s" % (header, ascii_sanitize(query))
@@ -455,6 +552,8 @@ def render_ir(
         )
     if doc.extra_docs_count and not filter_paths and not query:
         footer_bits.append("+%d docs/cfg" % doc.extra_docs_count)
+    if query_unmatched:
+        footer_bits.append("unmatched: %s" % ", ".join(query_unmatched[:8]))
     meta_comment = "# %d files %d sym" % (len(selected_files), total_syms)
     if footer_bits:
         meta_comment += " | " + " | ".join(footer_bits)

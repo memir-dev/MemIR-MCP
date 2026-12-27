@@ -1,8 +1,10 @@
 """Canonical <mod>:<Class.func> addressing, cross-file callgraph resolution & symbol slicing."""
 from __future__ import annotations
 
+from collections import deque
 import io
 import os
+import posixpath
 import re
 import tokenize
 from typing import Dict, List, Optional, Set, Tuple
@@ -172,8 +174,30 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
             if s.cls_name:
                 by_file_cls_method[(f.rel_path, s.cls_name, s.name)] = s
 
-    # Map barrel files (index.ts, __init__.py, init.luau) -> re-exported IRFiles (directory-relative first, same lang family)
+    # Map barrel/facade files (index.ts, index.cjs, __init__.py, init.luau) -> re-exported IRFiles
     rel_low_to_file: Dict[str, IRFile] = {f.rel_path.replace("\\", "/").lower(): f for f in files}
+    _REL_EXTS = (
+        "", ".ts", ".tsx", ".js", ".jsx", ".cjs", ".mjs", ".py", ".luau", ".lua",
+        "/index.ts", "/index.tsx", "/index.js", "/index.cjs", "/index.mjs", "/__init__.py", "/init.luau",
+    )
+
+    def _resolve_relative_file(from_rel: str, spec: str, caller_fam: str) -> Optional[IRFile]:
+        s = (spec or "").strip().replace("\\", "/")
+        if not s or not s.startswith("."):
+            return None
+        fdir = posixpath.dirname(from_rel.replace("\\", "/"))
+        joined = posixpath.normpath(posixpath.join(fdir, s)) if fdir else posixpath.normpath(s)
+        joined_low = joined.lstrip("./").lower()
+        hit = rel_low_to_file.get(joined_low)
+        if hit is not None and rel_to_lang_fam.get(hit.rel_path) == caller_fam:
+            return hit
+        no_ext = re.sub(r"\.(?:py|ts|tsx|js|jsx|mjs|cjs|luau|lua)$", "", joined_low, flags=re.I)
+        for ext in _REL_EXTS:
+            hit = rel_low_to_file.get(no_ext + ext)
+            if hit is not None and rel_to_lang_fam.get(hit.rel_path) == caller_fam:
+                return hit
+        return None
+
     barrel_children: Dict[str, List[IRFile]] = {}
     for f in files:
         if not f.reexports:
@@ -183,10 +207,16 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
         kids: List[IRFile] = []
         seen_rp = set()
         for rx in f.reexports:
-            rx_clean = rx.strip().lstrip("./\\").replace("\\", "/")
-            if not rx_clean:
+            rx_raw = rx.strip().replace("\\", "/")
+            if not rx_raw:
                 continue
-            # Try directory-relative paths first (e.g. `from .sansio.app import App` in `src/flask/__init__.py`)
+            if rx_raw.startswith("."):
+                rhit = _resolve_relative_file(f.rel_path, rx_raw, ffam)
+                if rhit is not None and rhit.rel_path != f.rel_path and rhit.rel_path not in seen_rp:
+                    seen_rp.add(rhit.rel_path)
+                    kids.append(rhit)
+                    continue
+            rx_clean = rx_raw.lstrip("./")
             rx_slash = rx_clean.replace(".", "/") if "/" not in rx_clean else rx_clean
             rx_no_ext = re.sub(r"\.(?:py|ts|tsx|js|jsx|mjs|cjs|luau|lua)$", "", rx_slash, flags=re.I)
             local_hits: List[IRFile] = []
@@ -198,8 +228,10 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                     base_prefix + rx_no_ext + ".tsx",
                     base_prefix + rx_no_ext + "/index.ts",
                     base_prefix + rx_no_ext + ".js",
+                    base_prefix + rx_no_ext + ".cjs",
                     base_prefix + rx_no_ext + ".mjs",
                     base_prefix + rx_no_ext + "/index.js",
+                    base_prefix + rx_no_ext + "/index.cjs",
                     base_prefix + rx_no_ext + ".luau",
                     base_prefix + rx_no_ext + "/init.luau",
                 ):
@@ -220,26 +252,61 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
         if kids:
             barrel_children[f.rel_path] = kids
 
-    def _lookup_in_module_file(mf: IRFile, fn_name: str, _depth: int = 0) -> Optional[IRSymbol]:
+    def _lookup_all_in_module_file(mf: IRFile, fn_name: str, _depth: int = 0) -> List[IRSymbol]:
         mc = by_file_name.get((mf.rel_path, fn_name), [])
         if len(mc) == 1:
-            return mc[0]
+            return [mc[0]]
         if len(mc) > 1:
             top_mc = [c for c in mc if "." not in c.local_key]
             if len(top_mc) == 1:
-                return top_mc[0]
+                return [top_mc[0]]
+            return mc[:2]
         if _depth >= 2:
-            return None
+            return []
         kids = barrel_children.get(mf.rel_path)
         if kids:
             khits: List[IRSymbol] = []
+            seen_k: Set[str] = set()
             for kf in kids:
-                sub = _lookup_in_module_file(kf, fn_name, _depth=_depth + 1)
-                if sub is not None:
-                    khits.append(sub)
-            if len(khits) == 1:
-                return khits[0]
-        return None
+                for sub in _lookup_all_in_module_file(kf, fn_name, _depth=_depth + 1):
+                    if sub.sym_id not in seen_k:
+                        seen_k.add(sub.sym_id)
+                        khits.append(sub)
+            return khits[:4]
+        return []
+
+    def _lookup_in_module_file(mf: IRFile, fn_name: str, _depth: int = 0) -> Optional[IRSymbol]:
+        hits_m = _lookup_all_in_module_file(mf, fn_name, _depth=_depth)
+        return hits_m[0] if len(hits_m) == 1 else None
+
+    def _resolve_module_spec(from_rel: str, mod_tok: str, caller_fam: str) -> Optional[IRFile]:
+        if not mod_tok:
+            return None
+        if mod_tok.startswith("."):
+            rhit = _resolve_relative_file(from_rel, mod_tok, caller_fam)
+            if rhit is not None:
+                return rhit
+        return _find_module_by_token(mod_tok, caller_fam)
+
+    def _norm_route_path(p: str) -> str:
+        p2 = (p or "").split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        p2 = re.sub(r"\$\{[^}]+\}", ":param", p2)
+        p2 = re.sub(r"/:([A-Za-z_]\w*)", "/:param", p2)
+        p2 = re.sub(r"/\$([A-Za-z_]\w*)", "/:param", p2)
+        return (p2 or "/").lower()
+
+    route_syms_exact: Dict[Tuple[str, str], List[IRSymbol]] = {}
+    route_syms_any: Dict[str, List[IRSymbol]] = {}
+    for f in files:
+        if not f.routes:
+            continue
+        for s in f.symbols:
+            if s.local_key.startswith("route_"):
+                parts = s.name.split(" ", 1)
+                if len(parts) == 2:
+                    rmeth, rpath = parts[0].upper(), _norm_route_path(parts[1])
+                    route_syms_exact.setdefault((rmeth, rpath), []).append(s)
+                    route_syms_any.setdefault(rpath, []).append(s)
 
     def _find_module_by_token(mod_tok: str, caller_fam: str) -> Optional[IRFile]:
         if not mod_tok:
@@ -294,9 +361,16 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
         ffam = rel_to_lang_fam[f.rel_path]
         f_is_test = rel_is_test_mock[f.rel_path]
         imp_tokens = set()
+        resolved_imp_files: Set[str] = set()
         for imp in f.imports:
+            if imp.startswith("."):
+                rf = _resolve_relative_file(f.rel_path, imp, ffam)
+                if rf is not None:
+                    resolved_imp_files.add(rf.rel_path)
+                    for kf in barrel_children.get(rf.rel_path, []):
+                        resolved_imp_files.add(kf.rel_path)
             for tok in re.split(r"[./\\:]", imp):
-                if tok and tok not in ("src", "lib", "app", "mjs", "js", "ts", "py", "luau", "lua"):
+                if tok and tok not in ("src", "lib", "app", "mjs", "js", "ts", "cjs", "py", "luau", "lua"):
                     imp_tokens.add(tok)
                     imp_tokens.add(tok.lower())
         aliases = f.import_aliases or {}
@@ -388,23 +462,51 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
         for s in f.symbols:
             resolved_out: List[str] = []
             seen_out = set()
+            matched_route_paths: Set[str] = set()
+
+            def _emit_target(t_sym: Optional[IRSymbol]) -> None:
+                if t_sym is not None and t_sym.sym_id != s.sym_id and t_sym.sym_id not in seen_out:
+                    seen_out.add(t_sym.sym_id)
+                    resolved_out.append(t_sym.sym_id)
+
             for raw in s.raw_calls:
+                if raw.startswith("@sql:"):
+                    continue
+                if raw.startswith("@route:"):
+                    rparts = raw.split(":", 2)
+                    if len(rparts) == 3:
+                        rmeth, rpath_raw = rparts[1].upper(), _norm_route_path(rparts[2])
+                        if rmeth != "ANY":
+                            rhits = route_syms_exact.get((rmeth, rpath_raw), [])
+                            if rhits:
+                                matched_route_paths.add(rpath_raw)
+                                for rh in rhits[:3]:
+                                    _emit_target(rh)
+                        elif rpath_raw not in matched_route_paths:
+                            for rh in route_syms_any.get(rpath_raw, [])[:3]:
+                                _emit_target(rh)
+                    continue
+
                 target: Optional[IRSymbol] = None
 
                 if "." in raw:
                     left, right = raw.rsplit(".", 1)
                     left_head = left.rsplit(".", 1)[-1]
-                    # 0. Explicit import alias (e.g. `local CS = require(...CombatService)` -> `CS:ApplyDamage()`)
+                    # 0. Explicit import alias (e.g. `const db = require('./database/index.cjs')` -> `db.createSubmission()`)
                     aliased_mod = aliases.get(left) or aliases.get(left_head)
                     if aliased_mod:
-                        amf = _find_module_by_token(aliased_mod, ffam)
+                        am_spec = aliased_mod.split("::", 1)[0]
+                        amf = _resolve_module_spec(f.rel_path, am_spec, ffam)
                         if amf is not None:
-                            target = _lookup_in_module_file(amf, right)
+                            multi_t = _lookup_all_in_module_file(amf, right)
+                            if multi_t:
+                                for mt in multi_t:
+                                    _emit_target(mt)
+                                continue
                     # Skip stdlib/engine API receivers (os.clock, TweenService:Create, Debris:AddItem, table.insert, etc.)
                     if target is None and not aliased_mod and left_head in _STDLIB_RECEIVERS:
                         continue
                     # 1. super.m -> base class method; self.m / this.m / cls.m -> same-class or inherited method
-                    #    (Checked BEFORE _BUILTIN_CALLS so self.get/close/update/copy/clear resolve on project classes!)
                     if target is None and left == "super" and s.cls_name:
                         target = _resolve_base_method(f, s.cls_name, right)
                     if target is None and left in ("self", "this", "cls") and s.cls_name:
@@ -423,11 +525,21 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                     if target is None:
                         mf = _find_module_by_token(left_head, ffam)
                         if mf is not None and (f_is_test or not rel_is_test_mock.get(mf.rel_path, False) or left_head.lower() in imp_tokens):
-                            target = _lookup_in_module_file(mf, right)
-                    # 4. Fallback on method name only (strict: same lang family, prod skips test/mock, generic engine methods require explicit import)
+                            multi_t = _lookup_all_in_module_file(mf, right)
+                            if multi_t:
+                                for mt in multi_t:
+                                    _emit_target(mt)
+                                continue
+                    # 4. Fallback on method name only
                     if target is None:
                         cands = _filter_cands(by_name.get(right, []))
                         is_generic_meth = right.lower() in _GENERIC_ENGINE_METHODS
+                        if resolved_imp_files and cands:
+                            exact_imp = [c for c in cands if c.rel_path in resolved_imp_files]
+                            if exact_imp:
+                                for mt in exact_imp[:3]:
+                                    _emit_target(mt)
+                                continue
                         if imp_tokens and cands:
                             imp_hits = [
                                 c for c in cands
@@ -438,7 +550,6 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                                 target = imp_hits[0]
                         if target is None and not is_generic_meth and len(cands) == 1:
                             target = cands[0]
-                        # If all candidates belong to one class hierarchy (1 base + overrides), link to the base method
                         if target is None and not is_generic_meth and 2 <= len(cands) <= 8:
                             cand_cls_set = {c.cls_name.rsplit(".", 1)[-1] for c in cands if c.cls_name}
                             if len(cand_cls_set) == len(cands):
@@ -453,21 +564,29 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                                     target = roots[0]
                 else:
                     # Bare call fn()
-                    # Allow project-defined or explicitly imported names even if they collide with a builtin (e.g. `from api import get`)
                     if raw in _BUILTIN_CALLS and raw not in aliases and not by_file_name.get((f.rel_path, raw)):
                         continue
-                    # 0. Explicit symbol import alias (e.g. `from pricing import compute_total as calc` -> `calc()`)
+                    # 0. Explicit symbol import alias (`../scoring.cjs::resolveProblemSubmission` or `pricing.compute_total`)
                     al_spec = aliases.get(raw)
-                    if al_spec and "." in al_spec:
-                        al_mod, al_sym = al_spec.rsplit(".", 1)
-                        amf = _find_module_by_token(al_mod, ffam)
-                        if amf is not None:
-                            target = _lookup_in_module_file(amf, al_sym)
-                        if target is None:
+                    if al_spec:
+                        if "::" in al_spec:
+                            al_mod, al_sym = al_spec.split("::", 1)
+                        elif "." in al_spec and not al_spec.startswith("."):
+                            al_mod, al_sym = al_spec.rsplit(".", 1)
+                        else:
+                            al_mod, al_sym = al_spec, raw
+                        if al_mod and al_sym:
+                            amf = _resolve_module_spec(f.rel_path, al_mod, ffam)
+                            if amf is not None:
+                                multi_t = _lookup_all_in_module_file(amf, al_sym)
+                                if multi_t:
+                                    for mt in multi_t:
+                                        _emit_target(mt)
+                                    continue
                             cands_al = _filter_cands(by_name.get(al_sym, []), allow_test_from_prod=True)
                             if len(cands_al) == 1:
                                 target = cands_al[0]
-                    # 1. Same file first (prefer top-level over nested closure if multiple share bare name)
+                    # 1. Same file first
                     if target is None:
                         same = by_file_name.get((f.rel_path, raw), [])
                         if len(same) == 1:
@@ -478,10 +597,16 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                                 target = top_same[0]
                     if target is None and raw in _BUILTIN_CALLS:
                         continue
-                    # 2. Imported module / symbol disambiguation (same lang family, prod excludes test/mock unless imported)
+                    # 2. Exact relative imported module disambiguation FIRST
                     if target is None:
                         cands = _filter_cands(by_name.get(raw, []))
                         is_generic_bare = raw.lower() in _GENERIC_ENGINE_METHODS
+                        if resolved_imp_files and cands:
+                            exact_imp = [c for c in cands if c.rel_path in resolved_imp_files]
+                            if exact_imp:
+                                for mt in exact_imp[:3]:
+                                    _emit_target(mt)
+                                continue
                         if imp_tokens and cands:
                             imp_hits = [
                                 c for c in cands
@@ -492,15 +617,13 @@ def build_callgraph(files: List[IRFile]) -> Dict[str, IRSymbol]:
                                 target = imp_hits[0]
                         if target is None and not is_generic_bare and len(cands) == 1:
                             target = cands[0]
-                        # 3. Same-directory / same-package unique match (Go packages, sibling modules)
+                        # 3. Same-directory / same-package unique match
                         if target is None and not is_generic_bare and len(cands) > 1:
                             dir_hits = [c for c in _filter_cands(by_dir_name.get((fdir, raw), [])) if c.rel_path != f.rel_path]
                             if len(dir_hits) == 1:
                                 target = dir_hits[0]
 
-                if target is not None and target.sym_id != s.sym_id and target.sym_id not in seen_out:
-                    seen_out.add(target.sym_id)
-                    resolved_out.append(target.sym_id)
+                _emit_target(target)
 
             s.callees = resolved_out
             for tid in resolved_out:
@@ -1106,7 +1229,8 @@ def find_caller_sites(
             def_cls_tokens.add(d.cls_name.rsplit(".", 1)[-1].lower())
 
     call_re = re.compile(r"(?:\b|[.:])" + re.escape(bare_name) + r"\s*\(")
-    attr_call_re = re.compile(r"([A-Za-z_][\w.]*)\s*[.:]\s*" + re.escape(bare_name) + r"\s*\(")
+    attr_call_dot_re = re.compile(r"([A-Za-z_][\w.]*)\s*\.\s*" + re.escape(bare_name) + r"\s*\(")
+    attr_call_lua_re = re.compile(r"([A-Za-z_][\w.]*)\s*[.:]\s*" + re.escape(bare_name) + r"\s*\(")
     def_kw_re = re.compile(r"^\s*(?:async\s+)?(?:def|function|local\s+function|func|fn|class)\b")
 
     root_abs = os.path.abspath(root)
@@ -1230,7 +1354,8 @@ def find_caller_sites(
             snip = ascii_sanitize(stripped, allow_utf8_payload=True)
             if len(snip) > 76:
                 snip = snip[:73] + "..."
-            am = attr_call_re.search(code_ln)
+            a_re = attr_call_lua_re if f.lang in ("lua", "luau") else attr_call_dot_re
+            am = a_re.search(code_ln)
             recv = am.group(1) if am else ""
             if is_module_fn:
                 if not recv:
@@ -1297,7 +1422,10 @@ def find_caller_sites(
     for ct, _is_t, _neg_c, rp, lineno, enc, snip, recv, extra in collapsed_entries:
         if max_sites is not None and shown_lines >= max_sites:
             break
-        enc_tag = (" [%s]" % enc) if enc else ""
+        enc_disp = enc
+        if enc and enc in by_id and by_id[enc].local_key.startswith("route_"):
+            enc_disp = by_id[enc].name
+        enc_tag = (" [%s]" % enc_disp) if enc_disp else ""
         attr_tag = ""
         if is_module_fn and recv:
             recv_disp = recv if recv != "." else "<expr>"
@@ -1854,5 +1982,266 @@ def find_impact_radius(
         out.append("TESTS related (%d files):" % len(test_files))
         for tf in test_files[:18]:
             out.append("  test %s" % tf)
+
+    return slice_utf8_bytes("\n".join(out), max_chars)
+
+
+def _resolve_graph_nodes(doc: "IRDocument", by_id: Dict[str, IRSymbol], query: str) -> List[IRSymbol]:
+    """Resolve a symbol name, canonical ID, file:sym, route path, or file path into matching IRSymbols."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    if q in by_id:
+        return [by_id[q]]
+    pair = split_file_and_symbol_spec(q)
+    if pair:
+        fp, sp = pair
+        norm_fp = re.sub(r"^(?:\./)+", "", fp.replace("\\", "/")).lstrip("/").lower()
+        fsyms = [
+            s for s in by_id.values()
+            if s.rel_path.replace("\\", "/").lower() == norm_fp
+            or s.rel_path.replace("\\", "/").lower().endswith("/" + norm_fp)
+        ]
+        hit, _ = _match_symbol_in_file(fsyms, sp)
+        if hit is not None:
+            return [hit]
+    q_low = q.lower()
+    # Exact sym_id, local_key, or route name (e.g. 'POST /api/submissions' or '/api/submissions')
+    exact = [
+        s for s in by_id.values()
+        if s.sym_id.lower() == q_low or s.local_key.lower() == q_low or s.name.lower() == q_low
+    ]
+    if exact:
+        exact.sort(key=lambda s: (_is_test_or_mock_path(s.rel_path), -s.hotness, s.sym_id))
+        return exact
+    if q_low.startswith("/"):
+        rt_hits = [s for s in by_id.values() if s.local_key.startswith("route_") and q_low in s.name.lower()]
+        if rt_hits:
+            return rt_hits
+    bare = q.rsplit(":", 1)[-1].rsplit(".", 1)[-1].lower()
+    by_bare = [s for s in by_id.values() if s.name.lower() == bare]
+    if by_bare:
+        by_bare.sort(key=lambda s: (_is_test_or_mock_path(s.rel_path), -s.hotness, s.sym_id))
+        return by_bare
+    # Partial match on sym_id / file path
+    part = [s for s in by_id.values() if q_low in s.sym_id.lower() or q_low in s.rel_path.lower()]
+    part.sort(key=lambda s: (_is_test_or_mock_path(s.rel_path), -s.hotness, s.sym_id))
+    return part[:6]
+
+
+def _symbol_sql_ops(sym: IRSymbol) -> List[Tuple[str, str]]:
+    """Return list of (op, table_name) extracted from sym.raw_calls."""
+    ops: List[Tuple[str, str]] = []
+    seen = set()
+    for rc in sym.raw_calls:
+        if rc.startswith("@sql:"):
+            parts = rc.split(":", 2)
+            if len(parts) == 3:
+                key = (parts[1], parts[2])
+                if key not in seen:
+                    seen.add(key)
+                    ops.append(key)
+    return ops
+
+
+def _fmt_node_ref(sym: IRSymbol) -> str:
+    label = sym.name if sym.local_key.startswith("route_") else sym.sym_id
+    return "%s (%s L%d-%d)" % (label, sym.rel_path, sym.start_line, sym.end_line)
+
+
+def explain_symbol(
+    doc: "IRDocument",
+    by_id: Dict[str, IRSymbol],
+    target: str,
+    max_chars: int = 8800,
+) -> str:
+    """Rich single-node explanation: location, signature, callers, callees, routes, and SQL tables touched."""
+    from .syntax import slice_utf8_bytes
+
+    hits = _resolve_graph_nodes(doc, by_id, target)
+    if not hits:
+        return "@explain %s: symbol not found" % (target or "").strip()
+
+    out: List[str] = []
+    for sym in hits[:3]:
+        out.append("NODE %s (%s L%d-%d) (%s)" % (
+            sym.name if sym.local_key.startswith("route_") else sym.sym_id,
+            sym.rel_path, sym.start_line, sym.end_line, sym.args,
+        ))
+        if sym.docstring:
+            out.append("  doc: %s" % sym.docstring)
+        if sym.callers:
+            out.append("  CALLERS (%d):" % len(sym.callers))
+            for cid in sym.callers[:16]:
+                cs = by_id.get(cid)
+                out.append("    < %s" % (_fmt_node_ref(cs) if cs else cid))
+        if sym.callees:
+            out.append("  CALLEES (%d):" % len(sym.callees))
+            for cid in sym.callees[:16]:
+                cs = by_id.get(cid)
+                out.append("    > %s" % (_fmt_node_ref(cs) if cs else cid))
+        sql_ops = _symbol_sql_ops(sym)
+        if sql_ops:
+            out.append("  SQL: %s" % ", ".join("%s:%s" % (op.upper(), tb) for op, tb in sql_ops[:12]))
+        rt_calls = [rc for rc in sym.raw_calls if rc.startswith("@route:") and not rc.startswith("@route:ANY:")]
+        if rt_calls:
+            out.append("  API_CALLS: %s" % ", ".join(rc[7:] for rc in rt_calls[:8]))
+    return slice_utf8_bytes("\n".join(out), max_chars)
+
+
+def trace_flow(
+    doc: "IRDocument",
+    by_id: Dict[str, IRSymbol],
+    start_q: str,
+    end_q: Optional[str] = None,
+    max_depth: int = 6,
+    max_chars: int = 8800,
+) -> str:
+    """Cross-layer execution trace (FE -> Express Route -> Adapter -> Repo -> SQL / Queue -> Judge).
+
+    - With `end_q`: shortest path(s) from `start_q` to `end_q` (symbol or SQL table name).
+    - Without `end_q`: forward downstream call tree up to `max_depth` hops + SQL tables touched.
+    """
+    from .syntax import slice_utf8_bytes
+
+    starts = _resolve_graph_nodes(doc, by_id, start_q)
+    if not starts:
+        return "@trace %s: start symbol not found" % (start_q or "").strip()
+
+    # Mode A: Shortest path from start_q -> end_q (supports both symbol targets AND SQL table targets)
+    if end_q and end_q.strip():
+        eq = end_q.strip()
+        # Prefer exact symbol match or SQL table terminal over broad partial matches
+        exact_end_syms = [
+            s for s in by_id.values()
+            if s.sym_id.lower() == eq.lower() or s.local_key.lower() == eq.lower() or s.name.lower() == eq.lower()
+        ]
+        end_tbl_low = eq.lower()
+        sql_end_ids: Set[str] = set()
+        for sid, sym in by_id.items():
+            for _op, tb in _symbol_sql_ops(sym):
+                if tb.lower() == end_tbl_low:
+                    sql_end_ids.add(sid)
+                    break
+
+        if exact_end_syms or sql_end_ids:
+            end_ids = {s.sym_id for s in exact_end_syms}
+        else:
+            end_ids = {s.sym_id for s in _resolve_graph_nodes(doc, by_id, eq)}
+        target_ids = end_ids | sql_end_ids
+        if not target_ids:
+            return "@path %s -> %s: target symbol/table not found" % (start_q, eq)
+
+        found_paths: List[List[str]] = []
+        # Directed forward BFS (up to max_depth + 2 hops)
+        q_bfs: deque = deque()
+        visited_depth: Dict[str, int] = {}
+        for st in starts[:3]:
+            q_bfs.append([st.sym_id])
+            visited_depth[st.sym_id] = 0
+        limit_d = max(4, max_depth + 2)
+        while q_bfs and len(found_paths) < 3:
+            path = q_bfs.popleft()
+            cur_id = path[-1]
+            if cur_id in target_ids and len(path) > 1:
+                found_paths.append(path)
+                continue
+            if len(path) > limit_d:
+                continue
+            cur_sym = by_id.get(cur_id)
+            if cur_sym is None:
+                continue
+            for nxt in cur_sym.callees:
+                if nxt in path:
+                    continue
+                d_nxt = len(path)
+                if nxt in target_ids or visited_depth.get(nxt, 999) > d_nxt:
+                    visited_depth[nxt] = d_nxt
+                    q_bfs.append(path + [nxt])
+
+        out: List[str] = ["@path %s -> %s" % (start_q.strip(), eq)]
+        if not found_paths:
+            out.append("# no directed call path within %d hops" % limit_d)
+            return slice_utf8_bytes("\n".join(out), max_chars)
+
+        for idx_p, path in enumerate(found_paths, 1):
+            out.append("PATH #%d (%d hops):" % (idx_p, len(path) - 1))
+            for step_i, sid in enumerate(path):
+                sym = by_id.get(sid)
+                prefix = "  " if step_i == 0 else "  -> "
+                if sym:
+                    sql_ops = _symbol_sql_ops(sym)
+                    sql_tag = (" [SQL: %s]" % ", ".join("%s %s" % (o.upper(), t) for o, t in sql_ops[:4])) if sql_ops else ""
+                    out.append("%s%s%s" % (prefix, _fmt_node_ref(sym), sql_tag))
+                else:
+                    out.append("%s%s" % (prefix, sid))
+            if path[-1] in sql_end_ids and path[-1] not in end_ids:
+                out.append("  => SQL TABLE %s" % end_tbl_low)
+        return slice_utf8_bytes("\n".join(out), max_chars)
+
+    # Mode B: Forward downstream flow tree (prioritize routes, SQL repos, and cross-file hops; cap per-branch expansion)
+    out = ["@trace %s (forward flow, max_depth=%d)" % (start_q.strip(), max_depth)]
+    visited: Set[str] = set()
+    sql_summary: Dict[str, Set[str]] = {}
+    max_nodes = 60
+    emitted = 0
+
+    def _callee_priority(cur_sym: IRSymbol, cid: str) -> Tuple[int, int, int, str]:
+        cs = by_id.get(cid)
+        if cs is None:
+            return (9, 9, 9, cid)
+        is_t = 1 if _is_test_or_mock_path(cs.rel_path) else 0
+        # 0: Express/API routes, 1: SQL-touching symbols, 2: cross-file backend/core, 3: same-file, 4: cache/ui util
+        if cs.local_key.startswith("route_"):
+            tier = 0
+        elif _symbol_sql_ops(cs):
+            tier = 1
+        elif cs.rel_path != cur_sym.rel_path and "apicache" not in cs.rel_path.lower() and "cosmetics" not in cs.rel_path.lower():
+            tier = 2
+        elif cs.rel_path == cur_sym.rel_path:
+            tier = 3
+        else:
+            tier = 4
+        return (is_t, tier, -len(_symbol_sql_ops(cs)), cid)
+
+    def _dfs_render(sid: str, depth: int, branch_budget: int = 24):
+        nonlocal emitted
+        if emitted >= max_nodes or depth > max_depth or branch_budget <= 0:
+            return
+        sym = by_id.get(sid)
+        if sym is None:
+            return
+        already = sid in visited
+        visited.add(sid)
+        emitted += 1
+        indent = "  " * depth
+        arrow = "" if depth == 0 else "-> "
+        sql_ops = _symbol_sql_ops(sym)
+        for op, tb in sql_ops:
+            sql_summary.setdefault(tb, set()).add(op.upper())
+        sql_tag = (" [SQL: %s]" % ", ".join("%s %s" % (o.upper(), t) for o, t in sql_ops[:4])) if sql_ops else ""
+        cyc_tag = " [seen]" if already else ""
+        out.append("%s%s%s%s%s" % (indent, arrow, _fmt_node_ref(sym), sql_tag, cyc_tag))
+        if already or depth >= max_depth:
+            return
+        # Limit noisy client cache/utility subtrees to depth + 1 so they never starve main backend flow
+        if "apicache" in sym.rel_path.lower() or "cosmetics" in sym.rel_path.lower():
+            return
+        callees_sorted = sorted(sym.callees, key=lambda c: _callee_priority(sym, c))
+        per_child = max(4, min(18, branch_budget))
+        for nxt in callees_sorted[:10]:
+            before = emitted
+            _dfs_render(nxt, depth + 1, per_child)
+            branch_budget -= max(1, emitted - before)
+            if branch_budget <= 0 or emitted >= max_nodes:
+                break
+
+    for st in starts[:2]:
+        _dfs_render(st.sym_id, 0, max_nodes)
+
+    if sql_summary:
+        out.append("SQL TABLES TOUCHED (%d):" % len(sql_summary))
+        for tb, ops in sorted(sql_summary.items()):
+            out.append("  table %s [%s]" % (tb, "/".join(sorted(ops))))
 
     return slice_utf8_bytes("\n".join(out), max_chars)
