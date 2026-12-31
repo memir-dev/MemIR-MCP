@@ -526,6 +526,39 @@ class TestReplayContractsV15(unittest.TestCase):
         recs = context_audit._build_recommendations(sess, None)
         self.assertTrue(any("[CRITICAL] 0 MemIR calls" in r for r in recs), recs)
 
+        # Regression: when cm_read is called but falls outside truncated --top N, never false-alarm 0 MemIR calls
+        tp_ok = os.path.join(self.tmp, "active_memir_low_topn.jsonl")
+        rows_ok = [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": _iso(now - 300), "content": "Fix UI"}]
+        for idx in range(1, 26):
+            if idx <= 8:
+                tcs = [{"name": "read_file", "args": {"Path": os.path.join(self.repo, "src", "app.py")}}]
+            elif idx <= 14:
+                tcs = [{"name": "run_command", "args": {"CommandLine": "echo ok"}}]
+            elif idx <= 18:
+                tcs = [{"name": "edit_file", "args": {"Path": os.path.join(self.repo, "src", "app.py")}}]
+            elif idx == 19:
+                tcs = [{"name": "call_mcp_tool", "args": {"ServerName": "code-mode", "ToolName": "cm_read", "Arguments": {"op": "diff", "stat_only": True}}}]
+            else:
+                tcs = []
+            rows_ok.append(
+                {
+                    "step_index": idx,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso(now - 300 + idx * 5),
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 5000,
+                    "cache_read_tokens": 120000,
+                    "output_tokens": 150,
+                    "tool_calls": tcs,
+                }
+            )
+        _write_jsonl(tp_ok, rows_ok)
+        sess_ok = context_audit.audit_transcript(tp_ok, ws_dir=self.repo, top_n=2, now_ts=now)
+        self.assertEqual(sess_ok["memir_calls"], 1)
+        recs_ok = context_audit._build_recommendations(sess_ok, None)
+        self.assertFalse(any("[CRITICAL] 0 MemIR calls" in r for r in recs_ok), recs_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -203,8 +203,6 @@ def classify_session_origin(payload, ws_dir=None):
     if ws_dir:
         if _is_non_project_dir(ws_dir):
             return "subagent"
-        if _detect_swarm_worktree(ws_dir):
-            return "subagent"
     tp = _resolve_transcript_path_from_payload(payload)
     if tp:
         norm_parts = [seg.lower() for seg in str(tp).replace("\\", "/").split("/") if seg]

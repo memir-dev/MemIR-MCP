@@ -1040,8 +1040,10 @@ class TestCodeModeMCP(unittest.TestCase):
         p4 = subprocess.run([sys.executable, "-u", inst_script, "--doctor"], env=inst_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
         assert p4.returncode == 0 and "HEALTHY" in p4.stdout and "loading=lazy" in p4.stdout and "[WARN]" in p4.stdout, (p4.stdout, p4.stderr)
 
-        # Switch back to eager & verify invalid flag exits 2
-        p5 = subprocess.run([sys.executable, "-u", inst_script, "--write", "--eager"], env=inst_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+        # With overlapping agy-fast plugin, --write --eager fails closed (exit 2) unless --unsafe-force-eager is passed
+        p5_refuse = subprocess.run([sys.executable, "-u", inst_script, "--write", "--eager"], env=inst_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+        assert p5_refuse.returncode == 2 and "Refusing --eager" in p5_refuse.stderr, (p5_refuse.returncode, p5_refuse.stdout, p5_refuse.stderr)
+        p5 = subprocess.run([sys.executable, "-u", inst_script, "--write", "--eager", "--unsafe-force-eager"], env=inst_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
         assert p5.returncode == 0, (p5.stdout, p5.stderr)
         c5 = json.loads(open(mcp_cfg, "r", encoding="utf-8").read())
         assert c5["mcpServers"]["code-mode"]["tools"]["py_exec"]["eager"] is True, c5
@@ -1216,8 +1218,10 @@ class TestCodeModeMCP(unittest.TestCase):
         assert ph1.returncode == 0, (ph1.stdout, ph1.stderr)
         hc1 = json.loads(open(heavy_mcp, "r", encoding="utf-8").read())
         assert "tools" not in hc1["mcpServers"]["code-mode"], hc1
-        # Explicit --eager on heavy host triggers read-only SessionStart [code-mode eager-risk] without mutating mcp_config.json
-        ph2 = subprocess.run([sys.executable, "-u", inst_script, "--write", "--eager"], env=h_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+        # Explicit --eager on heavy host fails closed (exit 2); --unsafe-force-eager writes eager and SessionStart emits read-only [code-mode eager-risk]
+        ph2_refuse = subprocess.run([sys.executable, "-u", inst_script, "--write", "--eager"], env=h_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+        assert ph2_refuse.returncode == 2 and "Refusing --eager" in ph2_refuse.stderr, (ph2_refuse.returncode, ph2_refuse.stdout, ph2_refuse.stderr)
+        ph2 = subprocess.run([sys.executable, "-u", inst_script, "--write", "--eager", "--unsafe-force-eager"], env=h_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
         assert ph2.returncode == 0, (ph2.stdout, ph2.stderr)
         before_raw = open(heavy_mcp, "r", encoding="utf-8").read()
         hook_p = subprocess.run(

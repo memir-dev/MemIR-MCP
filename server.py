@@ -162,8 +162,10 @@ def _validate_workspace_cwd(raw_cwd):
         return None, "Directory does not exist: %s" % raw_cwd
     return real_cwd, None
 
-sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
 
 
 def truncate(text, limit=MAX_CHARS):

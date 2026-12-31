@@ -975,7 +975,7 @@ class TestColdCacheGuardV141(unittest.TestCase):
         for rfn in ("README.md", "README.vi.md"):
             with open(os.path.join(BASE, rfn), "r", encoding="utf-8") as fh:
                 rtxt = fh.read()
-            self.assertIn("version-1.4.4-2ea44f", rtxt)
+            self.assertIn("version-1.5.0-2ea44f", rtxt)
             self.assertIn("CODEMODE_NO_CLIPBOARD", rtxt)
             self.assertIn("5.5 KB", rtxt)
         with open(os.path.join(BASE, "PRIVACY.md"), "r", encoding="utf-8") as fh:

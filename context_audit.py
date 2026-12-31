@@ -689,6 +689,17 @@ def audit_transcript(transcript_path, ws_dir=None, top_n=10, now_ts=None):
     cold_next_turn_usd = context_guard._estimate_cold_cost_usd(cur_eff) if cur_eff > 0 else 0.0
     warm_next_turn_usd = max(0.01, (float(cur_eff) / 1_000_000.0) * 0.35) if cur_eff > 0 else 0.0
 
+    total_memir_calls = sum(
+        int(t.get("calls") or 0)
+        for t in ranked_tools
+        if any(k in str(t.get("tool") or "").lower() for k in ("cm_read", "py_exec", "code-mode"))
+    )
+    total_raw_read_calls = sum(
+        int(t.get("calls") or 0)
+        for t in ranked_tools
+        if str(t.get("tool") or "").lower() in _RAW_READ_TOOLS
+    )
+
     return {
         "transcript_path": os.path.basename(tp),
         "models": models_seen,
@@ -714,6 +725,8 @@ def audit_transcript(transcript_path, ws_dir=None, top_n=10, now_ts=None):
         "total_tool_output_bytes": total_tool_output_bytes,
         "cold_cache_misses": cold_misses[-8:],
         "cold_cache_miss_count": len(cold_misses),
+        "memir_calls": total_memir_calls,
+        "raw_read_calls": total_raw_read_calls,
         "top_file_hogs": ranked_files[:top_n],
         "top_tool_hogs": ranked_tools[: min(top_n, 8)],
     }
@@ -946,16 +959,22 @@ def _build_recommendations(sess, ws):
         # Telemetry Ratchet: surface silent MCP eager-budget eviction (`0` MemIR calls across >=20 steps)
         if int(sess.get("model_steps") or 0) >= 20:
             tool_hogs = sess.get("top_tool_hogs") or []
-            memir_calls = sum(
-                int(t.get("calls") or 0)
-                for t in tool_hogs
-                if any(k in str(t.get("tool") or "").lower() for k in ("cm_read", "py_exec", "code-mode"))
-            )
-            raw_read_calls = sum(
-                int(t.get("calls") or 0)
-                for t in tool_hogs
-                if str(t.get("tool") or "").lower() in _RAW_READ_TOOLS
-            )
+            if sess.get("memir_calls") is not None:
+                memir_calls = int(sess["memir_calls"])
+            else:
+                memir_calls = sum(
+                    int(t.get("calls") or 0)
+                    for t in tool_hogs
+                    if any(k in str(t.get("tool") or "").lower() for k in ("cm_read", "py_exec", "code-mode"))
+                )
+            if sess.get("raw_read_calls") is not None:
+                raw_read_calls = int(sess["raw_read_calls"])
+            else:
+                raw_read_calls = sum(
+                    int(t.get("calls") or 0)
+                    for t in tool_hogs
+                    if str(t.get("tool") or "").lower() in _RAW_READ_TOOLS
+                )
             if memir_calls == 0 and raw_read_calls >= 5:
                 recs.insert(
                     0,
