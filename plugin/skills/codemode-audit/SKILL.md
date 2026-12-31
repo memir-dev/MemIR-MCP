@@ -1,6 +1,10 @@
 ---
 name: codemode-audit
 description: Audit context window usage, token quota, prompt-cache hit rate, remaining cache TTL, cold-cache misses, and identify which files or tool outputs are bloating context. Use whenever the user asks which files eat context window, checks token or cache quota, asks why a chat session is expensive or slow, checks whether to run Warm /compact vs open New Chat, or profiles a repository for large monolith files before reading code.
+license: MIT
+metadata:
+  author: memir-dev
+  version: "1.5.0"
 ---
 
 # codemode-audit

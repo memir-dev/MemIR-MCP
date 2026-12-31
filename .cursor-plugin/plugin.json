@@ -1,0 +1,24 @@
+{
+  "name": "memir-mcp",
+  "version": "1.5.0",
+  "description": "Zero-dependency code intelligence, persistent Python execution, prompt-cache circuit breaker, and context window quota auditor for agent sessions.",
+  "author": {
+    "name": "memir-dev",
+    "url": "https://github.com/memir-dev"
+  },
+  "skills": "./plugin/skills",
+  "homepage": "https://github.com/memir-dev/MemIR-MCP",
+  "repository": "https://github.com/memir-dev/MemIR-MCP",
+  "license": "MIT",
+  "keywords": [
+    "code-mode",
+    "memir",
+    "mcp",
+    "context-audit",
+    "prompt-cache",
+    "repomap",
+    "token-saver",
+    "prompt-architect",
+    "skills"
+  ]
+}

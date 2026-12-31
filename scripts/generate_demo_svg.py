@@ -971,6 +971,25 @@ def build_svg() -> str:
 
     /* === STAGGERED STREAMING CODE LINES === */
     {stagger_css}
+
+    @media (prefers-reduced-motion: reduce) {{
+      * {{ animation: none !important; }}
+      .st1, .st2, .st3, .cam-1, .s1-raw, .s1-pruned, .s1-pruned-hud, .laser-beam,
+      .s2-only-tag, .s2-hint-card, .s3-patch-card,
+      .c0-0, .c0-1, .c0-2, .c0-3, .c0-4, .c0-5,
+      .c1-0, .c1-1, .c1-2, .c1-3, .c1-4, .c1-5,
+      .c2-0, .c2-1, .c2-2, .c2-3, .c2-4, .c2-5,
+      .c3-0, .c3-1, .c3-2, .c3-3, .c3-4, .c3-5 {{ opacity: 0 !important; }}
+      .st4, .s4-overlay, .c4-0, .c4-1, .c4-2, .c4-3, .c4-4, .c4-5 {{
+        opacity: 1 !important;
+        transform: none !important;
+      }}
+      .cam-23 {{ opacity: 0.16 !important; transform: translate(0px, -8px) scale(0.93) !important; }}
+      .step-slider {{ transform: translateX(396px) !important; fill: #0f2f21 !important; stroke: #56d364 !important; }}
+      .prog-bar {{ transform: scaleX(1) !important; fill: #56d364 !important; }}
+      .quota-fill {{ transform: scaleX(0.53) !important; fill: #3fb950 !important; }}
+      .cap-fill {{ transform: scaleX(0.21) !important; fill: #3fb950 !important; }}
+    }}
   ]]></style>
 
   <!-- Outer IDE Window Shell -->
@@ -988,7 +1007,7 @@ def build_svg() -> str:
   <circle cx="58" cy="22" r="5.5" fill="#27c93f"/>
   {txt(78, 26, "MemIR-MCP", cls="sans", size=13.5, fill="#f0f6fc", weight="700")}
   {box(170, 12, 48, 20, "#1c2430", "#30363d", rx=10, sw=1.0)}
-  {txt(194, 25.5, "v1.4.0", cls="mono", size=9.6, fill="#79c0ff", weight="600", anchor="middle")}
+  {txt(194, 25.5, "v1.4.4", cls="mono", size=9.6, fill="#79c0ff", weight="600", anchor="middle")}
   {txt(229, 26, "Split-Privilege MCP · 749 tok", cls="sans", size=11.0, fill="#8b949e", weight="500")}
 
   <!-- 4-Step Segmented Stepper with Sliding Glass Indicator -->
@@ -1220,5 +1239,5 @@ def build_svg() -> str:
 if __name__ == "__main__":
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     svg_data = build_svg()
-    OUT_PATH.write_text(svg_data, encoding="utf-8")
+    OUT_PATH.write_text(svg_data, encoding="utf-8", newline="\n")
     print(f"[OK] Wrote {OUT_PATH} ({len(svg_data):,} bytes)")

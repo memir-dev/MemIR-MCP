@@ -418,8 +418,8 @@ def _is_non_project_dir(path):
         win_dir = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows")).rstrip("\\/")
         if p == win_dir or p.startswith(win_dir + "\\"):
             return True
-    plugin_root = os.path.normcase(os.path.join(home, ".gemini", "config", "plugins"))
-    if p == plugin_root or p.startswith(plugin_root + os.sep):
+    gemini_root = os.path.normcase(os.path.join(home, ".gemini"))
+    if p == gemini_root or p.startswith(gemini_root + os.sep):
         return True
     return False
 

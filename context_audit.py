@@ -785,24 +785,50 @@ def audit_workspace(ws_dir, top_n=10):
     # 2. Walk workspace source files to rank potential context bombs (>800L or >46KB)
     candidates = []
     scanned_files = 0
+    _MAX_SCAN_FILES = 12000
     try:
         _non_source_dirs = {
+            ".agents", ".fast", ".claude", ".cursor", ".gemini", ".codex", ".windsurf",
+            ".vscode", ".idea", ".turbo", ".nuxt", ".svelte-kit", ".parcel-cache", ".gradle",
             "artifacts", "coverage", ".tox", ".mypy_cache", ".ruff_cache",
             "backups", "backup", "dumps", "dump", "snapshots", "db_backups", "sql_backups",
+            "vendor", "third_party", "out", "release", "releases", "logs", "uploads", "storage",
+            "tmp", "temp", "demo-videos", "video", "output", "_audit_snapshot", "graphify-out",
+        }
+        _priority_source_dirs = {
+            "src", "server", "client", "app", "apps", "packages", "lib", "electron",
+            "api", "backend", "frontend", "core", "cmd", "pkg", "internal", "services",
+            "modules", "components", "views", "scripts", "tests", "test", "rust_memir",
+        }
+        _deprioritized_dirs = {
+            "content", "data", "fixtures", "assets", "public", "static", "docs", "doc",
+            "examples", "samples", "archive", "archives", "migrations", "seeds", "locales", "i18n",
         }
         _non_source_exts = {
             ".sql", ".bak", ".dump", ".log", ".sqlite", ".sqlite3", ".db",
             ".csv", ".tsv", ".jsonl", ".ndjson",
         }
         for dirpath, dirnames, filenames in os.walk(real_ws):
-            dirnames[:] = [
+            if scanned_files >= _MAX_SCAN_FILES:
+                dirnames[:] = []
+                break
+            filtered_dirs = [
                 d for d in dirnames
                 if d not in context_guard._SKIP_SCAN_DIRS
                 and not d.startswith(".pytest")
                 and d.lower() not in _non_source_dirs
             ]
+            # Traverse real source trees before bulk content/data/doc directories so monoliths are never missed
+            filtered_dirs.sort(
+                key=lambda d: (
+                    0 if d.lower() in _priority_source_dirs else (2 if d.lower() in _deprioritized_dirs else 1),
+                    d.lower(),
+                )
+            )
+            dirnames[:] = filtered_dirs
             for fn in filenames:
-                if scanned_files >= 8000:
+                if scanned_files >= _MAX_SCAN_FILES:
+                    dirnames[:] = []
                     break
                 low_fn = fn.lower()
                 _, ext = os.path.splitext(low_fn)
@@ -917,6 +943,33 @@ def _build_recommendations(sess, ws):
                 "`%s` spilled >8.8 KB %dx (max %s). Route test/lint runs through `py_exec` `run_checks([...])` to keep full logs in `_last_out`."
                 % (st0["tool"], st0["spills_over_8k"], _fmt_bytes(st0["max_single_bytes"]))
             )
+        # Telemetry Ratchet: surface silent MCP eager-budget eviction (`0` MemIR calls across >=20 steps)
+        if int(sess.get("model_steps") or 0) >= 20:
+            tool_hogs = sess.get("top_tool_hogs") or []
+            memir_calls = sum(
+                int(t.get("calls") or 0)
+                for t in tool_hogs
+                if any(k in str(t.get("tool") or "").lower() for k in ("cm_read", "py_exec", "code-mode"))
+            )
+            raw_read_calls = sum(
+                int(t.get("calls") or 0)
+                for t in tool_hogs
+                if str(t.get("tool") or "").lower() in _RAW_READ_TOOLS
+            )
+            if memir_calls == 0 and raw_read_calls >= 5:
+                recs.insert(
+                    0,
+                    "[CRITICAL] 0 MemIR calls (`cm_read`/`py_exec`) across %d steps (%d raw `read_file` calls) — "
+                    "likely eager-budget eviction (`tool cm_read is not enabled`). Run `python install_antigravity.py --doctor` and switch to `--auto` / `--lazy`."
+                    % (sess["model_steps"], raw_read_calls),
+                )
+            total_raw_reads = sum(int(f.get("raw_reads") or 0) for f in (sess.get("top_file_hogs") or []))
+            repeat_raw_reads = sum(max(0, int(f.get("raw_reads") or 0) - 1) for f in (sess.get("top_file_hogs") or []))
+            if total_raw_reads >= 10 and (repeat_raw_reads / float(total_raw_reads)) > 0.20:
+                recs.append(
+                    "[WARN] High raw `read_file` repeat rate (%.0f%%; %d/%d repeated reads) — prefer `cm_read(op=\"slices\")` with session SHA-1 dedup."
+                    % ((repeat_raw_reads * 100.0) / total_raw_reads, repeat_raw_reads, total_raw_reads)
+                )
     if ws and ws["heavy_repo_files"]:
         big0 = ws["heavy_repo_files"][0]
         if big0["exceeds_read_file_cap"] and not big0["is_lockfile"]:
@@ -1068,35 +1121,48 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MemIR Context &amp; Cache Quota Audit</title>
+<title>MemIR Context Audit</title>
 <style>
   :root {
-    color-scheme: dark light;
-    --bg: #0b1120;
-    --card: #111827;
-    --card-alt: #1e293b;
-    --border: rgba(148, 163, 184, 0.18);
-    --fg: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #38bdf8;
-    --good: #34d399;
-    --warn: #fbbf24;
-    --bad: #f87171;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --surface: #f5f5f7;
+    --surface-hover: #ebebef;
+    --hairline: #d8dce0;
+    --ink: #111111;
+    --muted: #575b5f;
+    --accent: #0f62fe;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(15, 98, 254, 0.10);
+    --good: #0a7b52;
+    --warn: #b45309;
+    --bad: #c81e1e;
+    --seg-cache: #9aa2ad;
+    --seg-input: #0f62fe;
+    --seg-output: #d97706;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --text-h: 14px;
+    --text-body: 13px;
+    --text-sm: 12px;
   }
-  @media (prefers-color-scheme: light) {
+  @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #f8fafc;
-      --card: #ffffff;
-      --card-alt: #f1f5f9;
-      --border: rgba(15, 23, 42, 0.12);
-      --fg: #0f172a;
-      --muted: #475569;
-      --accent: #0284c7;
-      --good: #059669;
-      --warn: #d97706;
-      --bad: #dc2626;
+      --bg: #0b0d11;
+      --surface: #141821;
+      --surface-hover: #1c2230;
+      --hairline: #252b37;
+      --ink: #f2f4f8;
+      --muted: #98a2b3;
+      --accent: #5ea2ff;
+      --accent-ink: #07111f;
+      --accent-soft: rgba(94, 162, 255, 0.16);
+      --good: #34d399;
+      --warn: #f59e0b;
+      --bad: #f87171;
+      --seg-cache: #647084;
+      --seg-input: #5ea2ff;
+      --seg-output: #f59e0b;
     }
   }
   * { box-sizing: border-box; }
@@ -1104,139 +1170,355 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
     margin: 0;
     padding: 0;
     background: var(--bg);
-    color: var(--fg);
+    color: var(--ink);
     font-family: var(--sans);
-    font-size: 13px;
-    line-height: 1.45;
+    font-size: var(--text-body);
+    line-height: 1.48;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
   }
   #app {
-    max-width: 980px;
+    width: 100%;
+    max-width: 960px;
     margin: 0 auto;
-    padding: 14px 16px 20px;
+    padding: 16px 20px 22px;
     min-height: 420px;
   }
   .topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 12px;
     flex-wrap: wrap;
-    margin-bottom: 12px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .brand-wrap {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    flex-wrap: wrap;
+    min-width: 0;
   }
   .brand {
-    display: flex;
-    align-items: center;
-    gap: 9px;
+    margin: 0;
+    font-size: 16px;
     font-weight: 700;
-    font-size: 15px;
+    letter-spacing: -0.02em;
+    color: var(--ink);
   }
-  .badge {
+  .status-inline {
     display: inline-flex;
     align-items: center;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    border: 1px solid var(--border);
-    background: var(--card-alt);
+    gap: 6px;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
-  .badge.warm { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
-  .badge.soft { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
-  .badge.cold { color: var(--bad); border-color: rgba(248, 113, 113, 0.4); }
-  .actions { display: flex; gap: 6px; align-items: center; }
-  button {
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex: 0 0 auto;
+  }
+  .status-inline.warm { color: var(--good); }
+  .status-inline.warm .status-dot { background: var(--good); }
+  .status-inline.soft { color: var(--warn); }
+  .status-inline.soft .status-dot { background: var(--warn); }
+  .status-inline.cold { color: var(--bad); }
+  .status-inline.cold .status-dot { background: var(--bad); }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn-toggle {
     cursor: pointer;
-    border: 1px solid var(--border);
-    background: var(--card-alt);
-    color: var(--fg);
-    border-radius: 7px;
+    border: 1px solid var(--hairline);
+    background: var(--surface);
+    color: var(--muted);
+    border-radius: 6px;
     padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 600;
+    font-family: var(--sans);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
-  button:hover { border-color: var(--accent); }
-  button.primary {
-    background: rgba(56, 189, 248, 0.16);
-    border-color: rgba(56, 189, 248, 0.45);
+  .btn-toggle:hover { background: var(--surface-hover); color: var(--ink); }
+  .btn-toggle.active { color: var(--ink); border-color: var(--ink); }
+  .btn-link {
+    cursor: pointer;
+    border: none;
+    background: transparent;
     color: var(--accent);
+    padding: 5px 6px;
+    font-family: var(--sans);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
+  .btn-link:hover { opacity: 0.78; text-decoration: underline; }
+  .btn-primary {
+    cursor: pointer;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-family: var(--sans);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .btn-primary:hover { opacity: 0.88; }
   .kpis {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-    gap: 10px;
-    margin-bottom: 12px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0;
+    border-bottom: 1px solid var(--hairline);
   }
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 11px 13px;
+  .kpi {
+    padding: 16px 16px 15px 0;
+    min-width: 0;
   }
-  .kpi-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi-val { font-size: 20px; font-weight: 700; margin-top: 3px; font-family: var(--mono); }
-  .kpi-sub { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
-  .meter {
-    height: 7px;
-    border-radius: 999px;
-    background: var(--card-alt);
-    overflow: hidden;
-    margin-top: 7px;
+  .kpi + .kpi {
+    padding-left: 16px;
+    border-left: 1px solid var(--hairline);
   }
-  .meter > div {
-    height: 100%;
-    border-radius: 999px;
-    transition: width 0.25s ease;
+  .kpi-label {
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--muted);
   }
-  .section { margin-top: 12px; }
-  .section h3 {
-    margin: 0 0 8px;
-    font-size: 13px;
+  .kpi-val {
+    font-size: 24px;
     font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+  }
+  .kpi-sub {
+    font-size: var(--text-sm);
+    color: var(--muted);
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .visuals {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 24px;
+    padding: 16px 0;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .vis-block { min-width: 0; }
+  .vis-head {
     display: flex;
     justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .vis-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .vis-stat {
+    font-size: var(--text-sm);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .vis-svg {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    overflow: hidden;
+  }
+  .mix-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 6px;
+    font-size: var(--text-sm);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .mix-item {
+    display: inline-flex;
     align-items: center;
+    gap: 5px;
+  }
+  .mix-swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    flex: 0 0 auto;
+  }
+  .section {
+    padding-top: 18px;
+    margin-top: 4px;
+  }
+  .section + .section {
+    border-top: 1px solid var(--hairline);
+    margin-top: 18px;
+  }
+  .sec-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .section h2 {
+    margin: 0;
+    font-size: var(--text-h);
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+  .subhead {
+    margin: 18px 0 8px;
+    font-size: var(--text-h);
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
   }
   table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 12px;
+    font-size: var(--text-body);
   }
   th, td {
     text-align: left;
-    padding: 6px 8px;
-    border-bottom: 1px solid var(--border);
+    padding: 7px 10px 7px 0;
+    border-bottom: 1px solid var(--hairline);
     vertical-align: top;
   }
-  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
-  td.num, th.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  th:last-child, td:last-child { padding-right: 0; }
+  th {
+    color: var(--muted);
+    font-weight: 500;
+    font-size: var(--text-sm);
+    white-space: nowrap;
+  }
+  td.num, th.num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  .share-track {
+    width: 64px;
+    height: 3px;
+    background: var(--surface);
+    border-radius: 2px;
+    margin: 4px 0 0 auto;
+    overflow: hidden;
+  }
+  .share-fill {
+    height: 100%;
+    background: var(--accent);
+    border-radius: 2px;
+  }
   code {
     font-family: var(--mono);
-    font-size: 11.5px;
-    background: var(--card-alt);
+    font-size: var(--text-sm);
+    background: var(--surface);
+    color: var(--ink);
     padding: 1px 5px;
     border-radius: 4px;
-    word-break: break-all;
+    overflow-wrap: break-word;
   }
-  .recs { margin: 0; padding-left: 18px; }
-  .recs li { margin-bottom: 5px; }
-  .empty { color: var(--muted); font-style: italic; padding: 6px 0; }
+  td:first-child code {
+    white-space: nowrap;
+  }
+  .row-note {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--text-sm);
+    color: var(--warn);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .spill-note {
+    color: var(--bad);
+    font-weight: 600;
+  }
+  .recs {
+    margin: 0;
+    padding-left: 18px;
+    max-width: 72ch;
+  }
+  .recs li {
+    margin-bottom: 6px;
+    font-size: var(--text-body);
+  }
+  .empty {
+    color: var(--muted);
+    padding: 10px 0;
+    font-size: var(--text-body);
+  }
+  .footer-tip {
+    margin-top: 18px;
+    padding-top: 12px;
+    border-top: 1px solid var(--hairline);
+    font-size: var(--text-sm);
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  @media (max-width: 620px) {
+    #app { padding: 12px 14px 18px; }
+    .kpis { grid-template-columns: minmax(0, 1fr); }
+    .kpi { padding: 12px 0; }
+    .kpi + .kpi {
+      padding-left: 0;
+      border-left: none;
+      border-top: 1px solid var(--hairline);
+    }
+    .visuals { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition: none !important;
+      animation: none !important;
+    }
+  }
 </style>
 </head>
 <body>
 <div id="app">
-  <div class="topbar">
-    <div class="brand">
-      <span>&gt;_ MemIR Context Audit</span>
-      <span id="stateBadge" class="badge">Scanning...</span>
+  <header class="topbar">
+    <div class="brand-wrap">
+      <h1 class="brand">MemIR Context Audit</h1>
+      <span id="stateBadge" class="status-inline"><span class="status-dot"></span><span id="stateText">Scanning...</span></span>
     </div>
     <div class="actions">
-      <button id="btnAuto" title="Toggle live 4s auto-refresh while docked">Auto 4s: ON</button>
-      <button id="btnCompact" title="Send /compact to active chat" style="display:none">Run /compact</button>
-      <button id="btnRefresh" class="primary">Refresh Live</button>
+      <button id="btnAuto" type="button" class="btn-toggle active" title="Toggle live 4s auto-refresh while docked">Auto 4s: ON</button>
+      <button id="btnCompact" type="button" class="btn-link" title="Send /compact to active chat" style="display:none">Run /compact</button>
+      <button id="btnRefresh" type="button" class="btn-primary">Refresh live</button>
     </div>
-  </div>
-  <div id="content"><div class="empty">Loading session &amp; workspace telemetry...</div></div>
-  <div class="kpi-sub" style="margin-top:10px;text-align:right">Tip: Right-click tab &rarr; <b>Pin Tab</b> to keep this dashboard always visible beside chat.</div>
+  </header>
+  <main id="content"><div class="empty">Loading session and workspace telemetry...</div></main>
+  <footer class="footer-tip">
+    <span>Local read-only audit (0 repo writes)</span>
+    <span>Right-click tab to <strong>Pin Tab</strong> beside chat.</span>
+  </footer>
 </div>
 <script>
 (function() {
@@ -1266,6 +1548,12 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
     if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
     return Math.round(b) + " B";
   }
+  function setStatus(cls, text) {
+    var badge = document.getElementById("stateBadge");
+    var label = document.getElementById("stateText");
+    if (badge) badge.className = "status-inline" + (cls ? " " + cls : "");
+    if (label) label.textContent = text;
+  }
   function notifySize() {
     var appEl = document.getElementById("app");
     if (!appEl) return;
@@ -1282,14 +1570,71 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
     }
   }
 
+  function renderCeilingSvg(s) {
+    var cur = Math.max(0, Number(s.current_context || 0));
+    var peak = Math.max(cur, Number(s.peak_context || 0));
+    var maxScale = Math.max(200000, peak * 1.08, cur * 1.08);
+    var W = 440;
+    var barY = 22;
+    var barH = 12;
+    var xCur = Math.min(W, Math.max(3, Math.round((cur / maxScale) * W)));
+    var x160 = Math.round((160000 / maxScale) * W);
+    var x200 = Math.round((200000 / maxScale) * W);
+    var xPeak = Math.min(W - 2, Math.round((peak / maxScale) * W));
+    var fill = cur >= 160000 ? "var(--bad)" : (cur >= 120000 ? "var(--warn)" : "var(--accent)");
+    var peakMark = peak > cur + 2000
+      ? '<line x1="' + xPeak + '" y1="17" x2="' + xPeak + '" y2="38" stroke="var(--ink)" stroke-width="1.5" stroke-dasharray="2,2"/>' +
+        '<text x="' + Math.min(W - 2, xPeak) + '" y="12" text-anchor="end" fill="var(--muted)" font-size="11" style="font-variant-numeric:tabular-nums">Peak ' + esc(fmtTok(peak)) + '</text>'
+      : '';
+    return '<svg class="vis-svg" viewBox="0 0 ' + W + ' 56" role="img" aria-label="Context ceiling gauge">' +
+      '<rect x="0" y="' + barY + '" width="' + W + '" height="' + barH + '" rx="3" fill="var(--surface)"/>' +
+      '<rect x="0" y="' + barY + '" width="' + xCur + '" height="' + barH + '" rx="3" fill="' + fill + '"/>' +
+      '<line x1="' + x160 + '" y1="17" x2="' + x160 + '" y2="40" stroke="var(--warn)" stroke-width="1.5"/>' +
+      '<line x1="' + x200 + '" y1="19" x2="' + x200 + '" y2="39" stroke="var(--hairline)" stroke-width="1.2"/>' +
+      peakMark +
+      '<text x="' + x160 + '" y="52" text-anchor="middle" fill="var(--warn)" font-size="11" style="font-variant-numeric:tabular-nums">160K ceiling</text>' +
+      '<text x="' + Math.min(W - 2, x200) + '" y="52" text-anchor="' + (x200 > W - 28 ? 'end' : 'middle') + '" fill="var(--muted)" font-size="11" style="font-variant-numeric:tabular-nums">200K</text>' +
+    '</svg>';
+  }
+
+  function renderMixSvg(s) {
+    var cr = Math.max(0, Number(s.cache_read_tokens || 0));
+    var inp = Math.max(0, Number(s.input_tokens || 0));
+    var out = Math.max(0, Number(s.output_tokens || 0));
+    var total = cr + inp + out;
+    var W = 320;
+    if (total <= 0) {
+      return '<svg class="vis-svg" viewBox="0 0 ' + W + ' 14" role="img" aria-label="Token mix">' +
+        '<rect x="0" y="2" width="' + W + '" height="10" rx="3" fill="var(--surface)"/></svg>';
+    }
+    var wCr = Math.round((cr / total) * W);
+    var wIn = Math.round((inp / total) * W);
+    var wOut = Math.max(0, W - wCr - wIn);
+    if (cr > 0 && wCr < 2) wCr = 2;
+    if (inp > 0 && wIn < 2) wIn = 2;
+    if (out > 0 && wOut < 2) wOut = 2;
+    var sumW = wCr + wIn + wOut;
+    if (sumW > W && wCr > sumW - W) wCr -= (sumW - W);
+    return '<svg class="vis-svg" viewBox="0 0 ' + W + ' 14" role="img" aria-label="Session token mix">' +
+      '<clipPath id="mixClip"><rect x="0" y="2" width="' + W + '" height="10" rx="3"/></clipPath>' +
+      '<g clip-path="url(#mixClip)">' +
+        '<rect x="0" y="2" width="' + wCr + '" height="10" fill="var(--seg-cache)"/>' +
+        '<rect x="' + wCr + '" y="2" width="' + wIn + '" height="10" fill="var(--seg-input)"/>' +
+        '<rect x="' + (wCr + wIn) + '" y="2" width="' + wOut + '" height="10" fill="var(--seg-output)"/>' +
+      '</g></svg>' +
+      '<div class="mix-legend">' +
+        '<span class="mix-item"><span class="mix-swatch" style="background:var(--seg-cache)"></span>Cache ' + esc(fmtTok(cr)) + '</span>' +
+        '<span class="mix-item"><span class="mix-swatch" style="background:var(--seg-input)"></span>Uncached ' + esc(fmtTok(inp)) + '</span>' +
+        '<span class="mix-item"><span class="mix-swatch" style="background:var(--seg-output)"></span>Output ' + esc(fmtTok(out)) + '</span>' +
+      '</div>';
+  }
+
   function render(data) {
     var el = document.getElementById("content");
-    var badge = document.getElementById("stateBadge");
     var btnCompact = document.getElementById("btnCompact");
     if (!data || (!data.session && !data.workspace)) {
-      badge.className = "badge";
-      badge.textContent = "No Data";
-      el.innerHTML = '<div class="card"><div class="empty">No active session transcript or workspace detected yet. Start a turn or click Refresh Live.</div></div>';
+      setStatus("", "No data");
+      el.innerHTML = '<div class="empty">No active session transcript or workspace detected yet. Start a turn or click Refresh live.</div>';
       notifySize();
       return;
     }
@@ -1301,105 +1646,117 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
     if (s) {
       var st = String(s.cache_state || "");
       var cls = st.indexOf("COLD") === 0 ? "cold" : (st.indexOf("SOFT") === 0 ? "soft" : "warm");
-      badge.className = "badge " + cls;
-      badge.textContent = st.split("(")[0].trim() + " · " + (s.last_model || "model");
+      setStatus(cls, st.split("(")[0].trim() + " · " + (s.last_model || "model"));
       if (mcpConnected && cls === "warm" && Number(s.current_context || 0) >= 120000) {
         btnCompact.style.display = "inline-block";
       } else {
         btnCompact.style.display = "none";
       }
-      var pct = Math.min(100, Math.max(2, Number(s.pct_of_160k_ceiling || 0)));
-      var barColor = Number(s.current_context || 0) >= 160000 ? "var(--bad)" : (Number(s.current_context || 0) >= 120000 ? "var(--warn)" : "var(--good)");
 
-      html += '<div class="kpis">' +
-        '<div class="card"><div class="kpi-label">Active Context Window</div>' +
+      html += '<section class="kpis">' +
+        '<div class="kpi"><div class="kpi-label">Active context</div>' +
           '<div class="kpi-val">' + esc(fmtTok(s.current_context)) + '</div>' +
-          '<div class="meter"><div style="width:' + pct + '%;background:' + barColor + '"></div></div>' +
           '<div class="kpi-sub">' + esc(s.pct_of_160k_ceiling) + '% of 160K ceiling · Peak ' + esc(fmtTok(s.peak_context)) + '</div></div>' +
-        '<div class="card"><div class="kpi-label">Prompt-Cache Hit Rate</div>' +
+        '<div class="kpi"><div class="kpi-label">Cache hit rate</div>' +
           '<div class="kpi-val">' + esc(s.cache_hit_pct) + '%</div>' +
           '<div id="ttlSub" class="kpi-sub">' + esc(s.cache_state) + '</div></div>' +
-        '<div class="card"><div class="kpi-label">Billable Quota Eq</div>' +
+        '<div class="kpi"><div class="kpi-label">Billable quota equivalent</div>' +
           '<div class="kpi-val">' + esc(fmtTok(s.billable_quota_eq)) + '</div>' +
           '<div class="kpi-sub">Session ~$' + Number(s.estimated_session_usd || 0).toFixed(2) + ' · Cold miss ~$' + Number(s.next_turn_cold_usd || 0).toFixed(2) + '</div></div>' +
-      '</div>';
+      '</section>';
+
+      html += '<section class="visuals">' +
+        '<div class="vis-block"><div class="vis-head"><span class="vis-title">Context ceiling headroom</span>' +
+          '<span class="vis-stat">' + esc(fmtTok(s.current_context)) + ' / 160K (' + esc(s.pct_of_160k_ceiling) + '%)</span></div>' +
+          renderCeilingSvg(s) + '</div>' +
+        '<div class="vis-block"><div class="vis-head"><span class="vis-title">Cumulative token mix</span>' +
+          '<span class="vis-stat">' + esc(s.user_turns) + ' turns · ' + esc(s.model_steps) + ' steps</span></div>' +
+          renderMixSvg(s) + '</div>' +
+      '</section>';
 
       var hogs = s.top_file_hogs || [];
-      html += '<div class="card section"><h3><span>Top Files Eating Context Window</span><span class="kpi-sub">' + s.user_turns + ' turns · ' + s.model_steps + ' steps</span></h3>';
+      html += '<section class="section"><div class="sec-head"><h2>Top files eating context window</h2>' +
+        '<span class="kpi-sub">' + esc(s.user_turns) + ' turns · ' + esc(s.model_steps) + ' steps</span></div>';
       if (hogs.length) {
-        html += '<table><thead><tr><th>File</th><th class="num">Est. Context</th><th class="num">Payload</th><th class="num">Touches</th><th>Optimization</th></tr></thead><tbody>';
+        var maxFileTok = 1;
+        for (var m = 0; m < hogs.length; m++) {
+          maxFileTok = Math.max(maxFileTok, Number(hogs[m].attributed_tokens || 0));
+        }
+        html += '<div class="table-wrap"><table><thead><tr><th>File</th><th class="num">Est. context</th><th class="num">Payload</th><th class="num">Touches</th><th>Optimization</th></tr></thead><tbody>';
         for (var i = 0; i < hogs.length; i++) {
           var f = hogs[i];
+          var sharePct = Math.max(4, Math.min(100, Math.round((Number(f.attributed_tokens || 0) / maxFileTok) * 100)));
           html += '<tr><td><code>' + esc(f.path) + '</code></td>' +
-            '<td class="num">~' + esc(fmtTok(f.attributed_tokens)) + '</td>' +
+            '<td class="num">~' + esc(fmtTok(f.attributed_tokens)) +
+              '<div class="share-track"><div class="share-fill" style="width:' + sharePct + '%"></div></div></td>' +
             '<td class="num">' + esc(fmtBytes(f.attributed_bytes)) + '</td>' +
             '<td class="num">' + esc(f.touches) + 'x</td>' +
             '<td>' + esc(f.advice || "ok") + '</td></tr>';
         }
-        html += '</tbody></table>';
+        html += '</tbody></table></div>';
       } else {
         html += '<div class="empty">No file reads recorded in this session yet.</div>';
       }
-      html += '</div>';
+      html += '</section>';
 
       var tools = s.top_tool_hogs || [];
       if (tools.length) {
-        html += '<div class="card section"><h3><span>Tool Output Spills &amp; Growth</span><span class="kpi-sub">Cold misses: ' + esc(s.cold_cache_miss_count) + '</span></h3>' +
-          '<table><thead><tr><th>Tool</th><th class="num">Calls</th><th class="num">Est. Context</th><th class="num">Output</th><th class="num">Max Call</th></tr></thead><tbody>';
+        html += '<section class="section"><div class="sec-head"><h2>Tool output spills and growth</h2>' +
+          '<span class="kpi-sub">Cold misses (&gt;=100K): ' + esc(s.cold_cache_miss_count) + '</span></div>' +
+          '<div class="table-wrap"><table><thead><tr><th>Tool</th><th class="num">Calls</th><th class="num">Est. context</th><th class="num">Output</th><th class="num">Max call</th></tr></thead><tbody>';
         for (var j = 0; j < tools.length; j++) {
           var t = tools[j];
-          var sp = t.spills_over_8k ? ' (!' + t.spills_over_8k + 'x >8.8KB)' : '';
+          var sp = t.spills_over_8k ? ' <span class="spill-note">(' + t.spills_over_8k + 'x &gt;8.8KB)</span>' : '';
           html += '<tr><td><code>' + esc(t.tool) + '</code></td><td class="num">' + esc(t.calls) + '</td>' +
             '<td class="num">~' + esc(fmtTok(t.attributed_tokens)) + '</td>' +
             '<td class="num">' + esc(fmtBytes(t.output_bytes)) + '</td>' +
-            '<td class="num">' + esc(fmtBytes(t.max_single_bytes) + sp) + '</td></tr>';
+            '<td class="num">' + esc(fmtBytes(t.max_single_bytes)) + sp + '</td></tr>';
         }
-        html += '</tbody></table></div>';
+        html += '</tbody></table></div></section>';
       }
     } else {
-      badge.className = "badge";
-      badge.textContent = "Workspace Static Audit";
+      setStatus("", "Workspace static audit");
     }
 
     if (w) {
       var heavy = w.heavy_repo_files || [];
       var heavyData = w.heavy_data_files || [];
-      html += '<div class="card section"><h3><span>Workspace Resident Tax &amp; Largest Source Files (' + esc(w.workspace) + ')</span>' +
-        '<span class="kpi-sub">Resident: ' + esc(fmtBytes(w.resident_total_bytes)) + ' (~' + esc(fmtTok(w.resident_total_est_tokens)) + ' tok)</span></h3>';
+      html += '<section class="section"><div class="sec-head"><h2>Workspace resident tax and largest source files</h2>' +
+        '<span class="kpi-sub">' + esc(w.workspace) + ' · Resident ' + esc(fmtBytes(w.resident_total_bytes)) + ' (~' + esc(fmtTok(w.resident_total_est_tokens)) + ' tok)</span></div>';
       if (heavy.length) {
-        html += '<table><thead><tr><th>Source File</th><th class="num">Lines</th><th class="num">Size</th><th class="num">Raw Read Cost</th><th>cm_read Alternative</th></tr></thead><tbody>';
+        html += '<div class="table-wrap"><table><thead><tr><th>Source file</th><th class="num">Lines</th><th class="num">Size</th><th class="num">Raw read cost</th><th>cm_read alternative</th></tr></thead><tbody>';
         for (var k = 0; k < Math.min(heavy.length, 8); k++) {
           var hf = heavy[k];
-          html += '<tr><td><code>' + esc(hf.path) + '</code>' + (hf.exceeds_read_file_cap ? ' <span class="badge soft">&gt;800L/46KB</span>' : '') + '</td>' +
+          html += '<tr><td><code>' + esc(hf.path) + '</code>' + (hf.exceeds_read_file_cap ? '<span class="row-note">&gt;800L/46KB</span>' : '') + '</td>' +
             '<td class="num">' + esc(hf.lines) + '</td>' +
             '<td class="num">' + esc(fmtBytes(hf.bytes)) + '</td>' +
             '<td class="num">~' + esc(fmtTok(hf.est_full_read_tokens)) + '</td>' +
             '<td><code>' + esc(hf.recommended) + '</code></td></tr>';
         }
-        html += '</tbody></table>';
+        html += '</tbody></table></div>';
       }
       if (heavyData.length) {
-        html += '<h3 style="margin-top:12px"><span>Largest Data / Fixture Files (Non-Source)</span></h3>' +
-          '<table><thead><tr><th>Data / Fixture File</th><th class="num">Lines</th><th class="num">Size</th><th class="num">Raw Read Cost</th><th>cm_read Alternative</th></tr></thead><tbody>';
+        html += '<h3 class="subhead">Largest Data / Fixture Files (Non-Source)</h3>' +
+          '<div class="table-wrap"><table><thead><tr><th>Data / fixture file</th><th class="num">Lines</th><th class="num">Size</th><th class="num">Raw read cost</th><th>cm_read alternative</th></tr></thead><tbody>';
         for (var d = 0; d < Math.min(heavyData.length, 8); d++) {
           var df = heavyData[d];
-          html += '<tr><td><code>' + esc(df.path) + '</code>' + (df.exceeds_read_file_cap ? ' <span class="badge soft">&gt;800L/46KB</span>' : '') + '</td>' +
+          html += '<tr><td><code>' + esc(df.path) + '</code>' + (df.exceeds_read_file_cap ? '<span class="row-note">&gt;800L/46KB</span>' : '') + '</td>' +
             '<td class="num">' + esc(df.lines) + '</td>' +
             '<td class="num">' + esc(fmtBytes(df.bytes)) + '</td>' +
             '<td class="num">~' + esc(fmtTok(df.est_full_read_tokens)) + '</td>' +
             '<td><code>' + esc(df.recommended) + '</code></td></tr>';
         }
-        html += '</tbody></table>';
+        html += '</tbody></table></div>';
       }
-      html += '</div>';
+      html += '</section>';
     }
 
     if (recs.length) {
-      html += '<div class="card section"><h3><span>Recommended Actions</span></h3><ol class="recs">';
+      html += '<section class="section"><div class="sec-head"><h2>Recommended actions</h2></div><ol class="recs">';
       for (var r = 0; r < recs.length; r++) {
         html += '<li>' + esc(recs[r]) + '</li>';
       }
-      html += '</ol></div>';
+      html += '</ol></section>';
     }
 
     lastSnapshot = data;
@@ -1424,16 +1781,15 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
     var idle = Math.max(0, Number(s.idle_seconds || 0) + elapsed);
     var model = String(s.last_model || "").toLowerCase();
     var isGem = model.indexOf("gemini") >= 0 || !model || model === "unknown";
-    var badge = document.getElementById("stateBadge");
     var sub = document.getElementById("ttlSub");
     if (idle >= ttl) {
-      if (badge) { badge.className = "badge cold"; badge.textContent = "COLD · " + (s.last_model || "model"); }
+      setStatus("cold", "COLD · " + (s.last_model || "model"));
       if (sub) sub.textContent = "COLD (expired " + fmtDurSec(idle - ttl) + " ago; hard TTL " + fmtDurSec(ttl) + ")";
     } else if (isGem && idle >= 300 && ttl > 300) {
-      if (badge) { badge.className = "badge soft"; badge.textContent = "SOFT-COLD · " + (s.last_model || "model"); }
+      setStatus("soft", "SOFT-COLD · " + (s.last_model || "model"));
       if (sub) sub.textContent = "SOFT-COLD (idle " + fmtDurSec(idle) + "; hard block in " + fmtDurSec(ttl - idle) + ")";
     } else {
-      if (badge) { badge.className = "badge warm"; badge.textContent = "WARM · " + (s.last_model || "model"); }
+      setStatus("warm", "WARM · " + (s.last_model || "model"));
       if (sub) sub.textContent = "WARM (" + fmtDurSec(ttl - idle) + " remaining before " + fmtDurSec(ttl) + " TTL)";
     }
   }
@@ -1478,7 +1834,7 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
       if (!silent) btn.textContent = "Refreshing...";
       rpcSend("tools/call", { name: "context_audit", arguments: {} }, function(res) {
         refreshInFlight = false;
-        btn.textContent = "Refresh Live";
+        btn.textContent = "Refresh live";
         if (res && res.structuredContent) render(res.structuredContent);
       });
     } else if (INITIAL) {
@@ -1490,6 +1846,7 @@ _DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
   document.getElementById("btnAuto").addEventListener("click", function() {
     autoLive = !autoLive;
     this.textContent = "Auto 4s: " + (autoLive ? "ON" : "OFF");
+    this.classList.toggle("active", autoLive);
     if (autoLive) refreshLive(true);
   });
   document.getElementById("btnCompact").addEventListener("click", function() {

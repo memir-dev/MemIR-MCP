@@ -918,6 +918,158 @@ class TestContextAuditAndPluginSkills(unittest.TestCase):
             self.assertNotIn("max_chars=24000", tpl)
             self.assertNotIn("max_chars=16000", tpl)
 
+    def test_11_cross_host_plugin_manifests_agentskills_frontmatter_and_dashboard_craft(self):
+        with open(os.path.join(BASE, "plugin", "plugin.json"), "r", encoding="utf-8") as fh:
+            canonical_version = json.load(fh)["version"]
+
+        # 1) All 6 root/host plugin & marketplace manifests parse cleanly, share one version, and point to existing paths
+        plugin_manifests = [
+            "plugin.json",
+            os.path.join(".claude-plugin", "plugin.json"),
+            os.path.join(".codex-plugin", "plugin.json"),
+            os.path.join(".cursor-plugin", "plugin.json"),
+        ]
+        for rel in plugin_manifests:
+            full = os.path.join(BASE, rel)
+            self.assertTrue(os.path.isfile(full), "Missing manifest: %s" % rel)
+            with open(full, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.assertEqual(data.get("version"), canonical_version, rel)
+            self.assertEqual(data.get("license"), "MIT", rel)
+            skills_rel = data.get("skills")
+            self.assertEqual(skills_rel, "./plugin/skills", rel)
+            self.assertTrue(os.path.isdir(os.path.join(BASE, skills_rel.lstrip("./"))), rel)
+            if rel == "plugin.json":
+                self.assertTrue(os.path.isfile(os.path.join(BASE, data["logo"])))
+
+        with open(os.path.join(BASE, ".claude-plugin", "marketplace.json"), "r", encoding="utf-8") as fh:
+            cl_mp = json.load(fh)
+        self.assertEqual(cl_mp["metadata"]["version"], canonical_version)
+        self.assertEqual(cl_mp["plugins"][0]["version"], canonical_version)
+        self.assertEqual(cl_mp["plugins"][0]["source"], "./")
+
+        with open(os.path.join(BASE, ".agents", "plugins", "marketplace.json"), "r", encoding="utf-8") as fh:
+            cx_mp = json.load(fh)
+        self.assertEqual(cx_mp["plugins"][0]["version"], canonical_version)
+        self.assertEqual(cx_mp["plugins"][0]["source"]["path"], "./")
+
+        # 2) All 4 bundled SKILL.md files carry agentskills.io license + metadata and zero typo regressions
+        skills_root = os.path.join(BASE, "plugin", "skills")
+        for sk in ("codemode-audit", "codemode-setup", "codemode-handoff", "codemode-prompt"):
+            with open(os.path.join(skills_root, sk, "SKILL.md"), "r", encoding="utf-8") as fh:
+                txt = fh.read()
+            fm = txt.split("---\n", 2)[1]
+            self.assertIn("license: MIT", fm, sk)
+            self.assertIn("author: memir-dev", fm, sk)
+            self.assertIn('version: "%s"' % canonical_version, fm, sk)
+            if sk == "codemode-setup":
+                self.assertNotIn("install_antigravity.py --agent", txt)
+                self.assertIn("install_agents.py --agent claude-code --write --sandbox", txt)
+            if sk == "codemode-handoff":
+                self.assertIn("<= 8-12 tool steps", txt)
+                self.assertIn("straggler", txt.lower())
+
+        # 3) Redesigned Context Audit dashboard includes subtractive inline SVG charts, tabular-nums, and reduced-motion
+        html = context_audit.render_dashboard_html({"session": None, "workspace": None, "recommendations": []})
+        self.assertIn("tabular-nums", html)
+        self.assertIn("prefers-reduced-motion: reduce", html)
+        self.assertIn("renderCeilingSvg", html)
+        self.assertIn("renderMixSvg", html)
+        self.assertNotIn("text-transform: uppercase", html)
+        self.assertNotIn("\u2014", html)
+
+    def test_12_workspace_audit_skips_agent_noise_and_handoff_preserves_outcome(self):
+        # 1) context_audit skips .agents/ and .fast/ and surfaces real monoliths in src/ and server/
+        for noisy in (".agents/skills/huge_skill.py", ".fast/cache/huge_cache.js"):
+            p = os.path.join(self.repo, noisy)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("# noisy\n" + ("x = 1234567890\n" * 6000))
+        real_mono = os.path.join(self.repo, "server", "real_monolith.cjs")
+        os.makedirs(os.path.dirname(real_mono), exist_ok=True)
+        with open(real_mono, "w", encoding="utf-8") as fh:
+            fh.write("// real monolith\n" + ("const v = 1234567890;\n" * 3000))
+
+        ws = context_audit.audit_workspace(self.repo, top_n=5)
+        heavy_paths = [h["path"] for h in ws["heavy_repo_files"]]
+        self.assertIn("server/real_monolith.cjs", heavy_paths)
+        self.assertFalse(any(p.startswith((".agents/", ".fast/")) for p in heavy_paths), heavy_paths)
+
+        # 2) Multi-step subagent / bare tool-only Stop MUST NOT wipe @last_outcome in session_handoff.ir
+        memir_dir = os.path.join(self.repo, ".memir")
+        os.makedirs(memir_dir, exist_ok=True)
+        state_dir = os.path.join(self.tmp, "guard_state_12")
+        os.makedirs(state_dir, exist_ok=True)
+        old_state = os.environ.get("CODEMODE_GUARD_STATE_DIR")
+        old_toast = os.environ.get("CODEMODE_TTL_TOAST")
+        os.environ["CODEMODE_GUARD_STATE_DIR"] = state_dir
+        os.environ["CODEMODE_TTL_TOAST"] = "0"
+        try:
+            t0 = 1767500000.0
+            tp_main = os.path.join(self.tmp, "main_rich.jsonl")
+            with open(tp_main, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "USER_INPUT", "content": "Fix grading CSS and diff bug"}) + "\n")
+                fh.write(json.dumps({
+                    "step_index": 15,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso(t0),
+                    "input_tokens": 5000,
+                    "cache_read_tokens": 200000,
+                    "output_tokens": 350,
+                    "text": "RICH_MAIN_OUTCOME_MUST_SURVIVE",
+                    "tool_calls": [],
+                }) + "\n")
+            context_audit.context_guard.handle_stop({"transcriptPath": tp_main, "workspacePaths": [self.repo]}, now_ts=t0 + 5)
+
+            # Subagent with 6 tool steps (step_count > 3!) and NO assistant text
+            tp_sub = os.path.join(self.tmp, "subagent_6steps.jsonl")
+            with open(tp_sub, "w", encoding="utf-8") as fh:
+                for idx in range(1, 7):
+                    fh.write(json.dumps({
+                        "step_index": idx,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(t0 + 10 + idx),
+                        "input_tokens": 2000,
+                        "cache_read_tokens": 30000,
+                        "output_tokens": 100,
+                        "tool_calls": [{"name": "read_file", "args": {"Path": os.path.join(self.repo, "server", "real_monolith.cjs")}}],
+                    }) + "\n")
+            context_audit.context_guard.handle_stop({"transcriptPath": tp_sub, "workspacePaths": [self.repo]}, now_ts=t0 + 30)
+
+            ho_path = os.path.join(memir_dir, "session_handoff.ir")
+            with open(ho_path, "r", encoding="utf-8") as fh:
+                ho_after_sub = fh.read()
+            self.assertIn("RICH_MAIN_OUTCOME_MUST_SURVIVE", ho_after_sub)
+
+            # Same main session emitting a tool-only burst (empty last_assistant_text) carries forward its own @last_outcome
+            with open(tp_main, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "step_index": 20,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso(t0 + 60),
+                    "input_tokens": 4000,
+                    "cache_read_tokens": 210000,
+                    "output_tokens": 120,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": os.path.join(self.repo, "server", "real_monolith.cjs")}}],
+                }) + "\n")
+            context_audit.context_guard.handle_stop({"transcriptPath": tp_main, "workspacePaths": [self.repo]}, now_ts=t0 + 65)
+            with open(ho_path, "r", encoding="utf-8") as fh:
+                ho_after_burst = fh.read()
+            self.assertIn("@last_outcome", ho_after_burst)
+            self.assertIn("RICH_MAIN_OUTCOME_MUST_SURVIVE", ho_after_burst)
+        finally:
+            if old_state is None:
+                os.environ.pop("CODEMODE_GUARD_STATE_DIR", None)
+            else:
+                os.environ["CODEMODE_GUARD_STATE_DIR"] = old_state
+            if old_toast is None:
+                os.environ.pop("CODEMODE_TTL_TOAST", None)
+            else:
+                os.environ["CODEMODE_TTL_TOAST"] = old_toast
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

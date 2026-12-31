@@ -90,7 +90,7 @@ _DELEGATE_TOOL_NAMES = {
     "agent",
 }
 CONFIG_WRITE_WARN_MIN_CTX = 120_000
-COLD_BYPASS_WINDOW_SEC = 120.0
+COLD_BYPASS_WINDOW_SEC = 300.0
 HANDOFF_MIN_CTX_TOKENS = 100_000
 HANDOFF_MAX_BYTES = 4200
 HANDOFF_PROMPT_MAX_BYTES = 320
@@ -109,6 +109,7 @@ HUD_MID_TURN_DELTA_TOKENS = 10_000
 _CLI_OVERRIDES = {
     "cache_ttl": None,
     "no_cold_breaker": False,
+    "hard_cold_breaker": False,
     "no_toast": False,
     "always_hud": None,
 }
@@ -1350,12 +1351,76 @@ def _explicit_cache_ttl_sec():
 
 
 def _get_cache_ttl_sec(model=None, default_family=""):
-    """Model-aware hard-block TTL: explicit override, else Claude 3600s, else Gemini/unknown 1800s."""
+    """Model-aware cache TTL: explicit override, else Claude 3600s, else Gemini/unknown 1800s."""
     explicit = _explicit_cache_ttl_sec()
     if explicit is not None:
         return explicit
     fam = _model_family(model) or default_family
     return CACHE_TTL_CLAUDE_SEC if fam == "claude" else CACHE_TTL_GEMINI_SEC
+
+
+def _is_hard_cold_breaker_enabled(model=None, default_family=""):
+    """Hard-terminate only when TTL is deterministic (Claude 1h or explicit --cache-ttl) or user opted in."""
+    if _explicit_cache_ttl_sec() is not None:
+        return True
+    fam = _model_family(model) or default_family
+    if fam == "claude":
+        return True
+    if _CLI_OVERRIDES.get("hard_cold_breaker"):
+        return True
+    raw = (os.environ.get("CODEMODE_HARD_COLD_BREAKER") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(_load_plugin_prefs().get("hardColdBreaker") is True)
+
+
+_EXEMPT_SLASH_RE = re.compile(r"^\s*/([a-zA-Z][a-zA-Z0-9_:-]*)(?:\s|$)")
+_EXEMPT_SLASH_CMDS = {
+    "compact",
+    "clear",
+    "reset",
+    "new",
+    "plan",
+    "btw",
+    "help",
+    "doctor",
+    "status",
+    "cost",
+    "context",
+    "model",
+    "config",
+    "mcp",
+    "swarm",
+    "audit-task",
+    "audit-epic",
+}
+
+
+def _is_exempt_slash_command(prompt_text):
+    """True for explicit interactive slash commands (/compact, /clear, /plan, ...) without matching Unix file paths."""
+    s = str(prompt_text or "").strip()
+    if not s.startswith("/"):
+        return False
+    first_tok = s.split(None, 1)[0]
+    if "/" in first_tok[1:]:
+        return False
+    m = _EXEMPT_SLASH_RE.match(s)
+    if not m:
+        return False
+    cmd = m.group(1).lower()
+    return cmd in _EXEMPT_SLASH_CMDS or cmd.startswith("codemode-")
+
+
+def _extract_payload_model(payload):
+    if not isinstance(payload, dict):
+        return ""
+    for mk in ("model", "modelName", "modelId"):
+        val = payload.get(mk)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
 
 
 def _fmt_dur(sec):
@@ -1554,10 +1619,6 @@ def _resolve_state_dir(payload):
     override = (os.environ.get("CODEMODE_GUARD_STATE_DIR") or "").strip()
     if override:
         return os.path.abspath(override)
-    art_dir = payload.get("artifactDirectoryPath") if isinstance(payload, dict) else None
-    if isinstance(art_dir, str) and art_dir.strip():
-        cand = os.path.join(os.path.abspath(os.path.expanduser(art_dir.strip())), "scratch")
-        return cand
     pdir = _plugin_dir()
     if os.path.isdir(pdir):
         return os.path.join(pdir, ".guard_state")
@@ -2065,12 +2126,16 @@ def _clean_pending_prompt(prompt_text):
 
 
 def _copy_to_clipboard_best_effort(text):
-    """Copy blocked prompt to OS clipboard (`<15ms` via `clip.exe`/`pbcopy`), disabled in tests/CI."""
+    """Opt-in OS clipboard backup (`CODEMODE_CLIPBOARD_BACKUP=1` or `CODEMODE_FORCE_CLIPBOARD=1`), disabled by default."""
     if not text or not str(text).strip():
         return False
     if (os.environ.get("CODEMODE_NO_CLIPBOARD") or "").strip() == "1":
         return False
-    if (os.environ.get("CODEMODE_FORCE_CLIPBOARD") or "").strip() != "1":
+    opt_in = (os.environ.get("CODEMODE_CLIPBOARD_BACKUP") or "").strip().lower() in ("1", "true", "yes", "on")
+    force = (os.environ.get("CODEMODE_FORCE_CLIPBOARD") or "").strip() == "1"
+    if not opt_in and not force:
+        return False
+    if not force:
         if (
             "unittest" in sys.modules
             or os.environ.get("PYTEST_CURRENT_TEST")
@@ -2236,14 +2301,16 @@ _HANDOFF_CTX_RE = re.compile(r"\bctx=([0-9]+(?:\.[0-9]+)?)K\b")
 _HANDOFF_SID_RE = re.compile(r"\bsid=([0-9a-fA-F]{6,12})\b")
 
 
-def _is_side_or_btw_turn(payload, tp, parsed):
+def _is_side_or_btw_turn(payload, tp, parsed, st=None):
     """Return True for `/btw` side queries or subagent transcripts that must not clobber main `session_handoff.ir`."""
+    if isinstance(st, dict) and st.get("is_subagent") is True:
+        return True
     if isinstance(payload, dict):
         if payload.get("isSubagent") or payload.get("is_subagent"):
             return True
         if payload.get("parentConversationId") or payload.get("parent_conversation_id") or payload.get("parentTranscriptPath"):
             return True
-        for k in ("channel", "threadType", "thread_type", "mode", "conversationType"):
+        for k in ("channel", "threadType", "thread_type", "mode", "conversationType", "agentRole"):
             val = str(payload.get(k) or "").strip().lower()
             if val and ("btw" in val or "subagent" in val or "side" in val):
                 return True
@@ -2254,14 +2321,21 @@ def _is_side_or_btw_turn(payload, tp, parsed):
         norm_parts = [seg.lower() for seg in str(tp).replace("\\", "/").split("/") if seg]
         if any(seg in ("subagent", "subagents", "btw") for seg in norm_parts):
             return True
+        try:
+            import session_start as _ss
+
+            if _ss._inspect_transcript_origin(tp) == "subagent":
+                return True
+        except Exception:
+            pass
     u_prompts = (parsed or {}).get("user_prompts") or []
     if u_prompts and _BTW_PROMPT_RE.match(str(u_prompts[-1] or "").strip()):
         return True
     return False
 
 
-def _should_preserve_main_handoff(ws_dir, tp, eff, steps, readonly=False, now_ts=None):
-    """Prevent a short side chat (`<60K`, `<=3` steps) from clobbering a recent `>=80K` main session or `@pending_prompt`."""
+def _should_preserve_main_handoff(ws_dir, tp, eff, steps, readonly=False, now_ts=None, parsed=None):
+    """Prevent side/subagent/outcome-less chats from clobbering a recent main session or `@pending_prompt`."""
     target = resolve_handoff_write_path(ws_dir, readonly=readonly)
     if not target or not os.path.isfile(target):
         return False
@@ -2293,11 +2367,38 @@ def _should_preserve_main_handoff(ws_dir, tp, eff, steps, readonly=False, now_ts
     if "\n@pending_prompt\n" in existing_txt and (int(eff or 0) < 80_000 or step_count <= 3):
         return True
 
+    existing_has_outcome = "\n@last_outcome\n" in existing_txt
+    if parsed is not None and existing_has_outcome:
+        new_has_outcome = bool(_strip_code_and_logs(parsed.get("last_assistant_text") or ""))
+        if not new_has_outcome:
+            return True
+
     m_ctx = _HANDOFF_CTX_RE.search(first_ln)
     existing_ctx = int(float(m_ctx.group(1)) * 1000.0) if m_ctx else 0
-    if existing_ctx >= 80_000 and int(eff or 0) < max(60_000, int(existing_ctx * 0.4)) and step_count <= 3:
-        return True
+    if existing_ctx >= 80_000 and int(eff or 0) < max(60_000, int(existing_ctx * 0.45)):
+        new_prompt_count = len((parsed or {}).get("user_prompts") or [])
+        if step_count <= 3 or (existing_has_outcome and new_prompt_count <= 1):
+            return True
     return False
+
+
+def _extract_named_handoff_section(ho_txt, header):
+    """Extract lines of a named `@section` (e.g. `@last_outcome`) from an existing handoff."""
+    if not ho_txt or ("\n" + header + "\n") not in ("\n" + ho_txt):
+        return []
+    out = []
+    capturing = False
+    for raw_ln in ho_txt.splitlines():
+        s = raw_ln.strip()
+        if s == header:
+            capturing = True
+            out.append(raw_ln)
+            continue
+        if capturing:
+            if s.startswith("@"):
+                break
+            out.append(raw_ln)
+    return out if len(out) >= 2 else []
 
 
 def write_session_handoff(
@@ -2323,6 +2424,33 @@ def write_session_handoff(
         pending_prompt=pending_prompt,
         session_id=session_id,
     )
+    # Never downgrade an existing fresh handoff by stripping @last_outcome / @recent_prompts during tool-only bursts
+    if "\n@last_outcome\n" not in content and os.path.isfile(target):
+        try:
+            now = float(now_ts) if now_ts is not None else time.time()
+            st_stat = os.stat(target)
+            with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                existing_txt = fh.read(6144)
+            first_ln = existing_txt.splitlines()[0] if existing_txt else ""
+            m_ts = _CKPT_ISO_RE.search(first_ln)
+            ho_ts = _parse_iso_ts(m_ts.group(1).replace(" ", "T")) if m_ts else 0.0
+            ref_ts = ho_ts if ho_ts > 0 else st_stat.st_mtime
+            if -60.0 <= (now - ref_ts) <= float(MAIN_HANDOFF_PROTECT_WINDOW_SEC):
+                carry = []
+                if "\n@recent_prompts\n" not in content:
+                    carry.extend(_extract_named_handoff_section(existing_txt, "@recent_prompts"))
+                if "\n@prev_outcome\n" not in content:
+                    carry.extend(_extract_named_handoff_section(existing_txt, "@prev_outcome"))
+                carry.extend(_extract_named_handoff_section(existing_txt, "@last_outcome"))
+                if carry:
+                    merged_lines = content.rstrip().splitlines()
+                    state_idx = next((i for i, ln in enumerate(merged_lines) if ln.strip() == "@state"), len(merged_lines))
+                    merged_lines = merged_lines[:state_idx] + carry + merged_lines[state_idx:]
+                    content = redact_secrets("\n".join(merged_lines)).strip() + "\n"
+                    if len(content.encode("utf-8", errors="replace")) > max_bytes:
+                        content = _slice_utf8_clean(content, max_bytes - 1).rstrip() + "\n"
+        except OSError:
+            pass
     _atomic_write_text(target, content)
     return target
 
@@ -2445,6 +2573,10 @@ def evaluate_cold_breaker(st, eff, idle_sec, now, prompt_text="", is_turn_start=
     ttl_sec = _get_cache_ttl_sec(model, default_family)
     if breaker_tok <= 0 or not is_turn_start:
         return False, "", False
+    if _is_exempt_slash_command(prompt_text):
+        return False, "", False
+    if not _is_hard_cold_breaker_enabled(model, default_family):
+        return False, "", False
     if eff < breaker_tok or idle_sec < ttl_sec:
         return False, "", False
 
@@ -2483,16 +2615,16 @@ def evaluate_cold_breaker(st, eff, idle_sec, now, prompt_text="", is_turn_start=
     )
     msg = (
         "[MemIR-MCP Cold-Cache Circuit Breaker] Paused before sending %s cold tokens (idle %s >= %ds cache TTL). "
-        "Sending a turn or cold `/compact` here costs ~$%.2f+ in cache-miss input tokens. "
-        "Your prompt & active context were saved locally to `session_handoff.ir` ($0.00, plus clipboard): %s, "
-        "or **re-submit within 120s** (e.g. send `/compact` again to compact in-place with 5.5KB auto-restore, or prefix `!`) to stay in this chat."
-        % (_fmt_k(eff), idle_fmt, int(ttl_sec), est_usd, resume_cta)
+        "Sending a turn here costs ~$%.2f+ in cache-miss input tokens. "
+        "Your prompt & active context were saved locally to `session_handoff.ir` ($0.00): %s, "
+        "or **re-submit within %ds** (or prefix `!`) to stay in this chat."
+        % (_fmt_k(eff), idle_fmt, int(ttl_sec), est_usd, resume_cta, int(COLD_BYPASS_WINDOW_SEC))
     )
     return True, msg, False
 
 
-def evaluate_cold_soft_warning(st, eff, idle_sec, last_step_idx, is_turn_start=True, model=None):
-    """Gemini/unknown soft tier: 0-token UI warning for idle in [300s, hard TTL), once per idle gap.
+def evaluate_cold_soft_warning(st, eff, idle_sec, last_step_idx, is_turn_start=True, model=None, default_family=""):
+    """Gemini/unknown soft tier: 0-token UI warning (never blocks unless hard-breaker is explicitly enabled).
 
     Never blocks. Disabled for Claude (single 1h tier) and when the user set an explicit TTL.
     """
@@ -2503,18 +2635,34 @@ def evaluate_cold_soft_warning(st, eff, idle_sec, last_step_idx, is_turn_start=T
         return ""
     if _explicit_cache_ttl_sec() is not None or _model_family(model) == "claude":
         return ""
-    hard_ttl = _get_cache_ttl_sec(model)
-    if idle_sec < COLD_SOFT_WARN_SEC or idle_sec >= hard_ttl:
+    hard_ttl = _get_cache_ttl_sec(model, default_family)
+    hard_enabled = _is_hard_cold_breaker_enabled(model, default_family)
+    if idle_sec < COLD_SOFT_WARN_SEC:
         return ""
-    key = "soft:%d" % int(last_step_idx)
+    if hard_enabled and idle_sec >= hard_ttl:
+        return ""
+    tier = "high" if idle_sec >= hard_ttl else "soft"
+    key = "%s:%d" % (tier, int(last_step_idx))
     if st.get("cold_soft_warn_key") == key:
         return ""
     st["cold_soft_warn_key"] = key
+    if tier == "high":
+        return (
+            "**Idle Cache Risk** (`%s` context, idle `%s` >= `%s`): Gemini implicit cache may be cold "
+            "(~$%.2f if cache misses; handoff auto-saved to `session_handoff.ir`). Open a **New Chat** anytime "
+            "or continue cleanly here."
+            % (_fmt_k(eff), _fmt_dur(idle_sec), _fmt_dur(hard_ttl), _estimate_cold_cost_usd(eff))
+        )
+    tail_note = (
+        "Hard pause at `%s` idle." % _fmt_dur(hard_ttl)
+        if hard_enabled
+        else "Handoff auto-saved at `%s` idle (non-blocking; pass `--hard-cold-breaker` to hard-pause)." % _fmt_dur(hard_ttl)
+    )
     return (
         "**Idle Cache Risk** (`%s` context, idle `%s`): Gemini implicit prompt cache is best-effort, so this turn "
         "may re-send the prompt uncached (~$%.2f). If the reply shows `cache_read=0`, open a **New Chat** "
-        "(auto-resumes `session_handoff.ir`). Hard pause at `%s` idle."
-        % (_fmt_k(eff), _fmt_dur(idle_sec), _estimate_cold_cost_usd(eff), _fmt_dur(hard_ttl))
+        "(auto-resumes `session_handoff.ir`). %s"
+        % (_fmt_k(eff), _fmt_dur(idle_sec), _estimate_cold_cost_usd(eff), tail_note)
     )
 
 
@@ -2777,9 +2925,9 @@ def handle_pre_invocation(payload, now_ts=None):
     steps = parsed["steps"]
     if not steps:
         file_size = int(parsed.get("file_size") or 0)
+        state_path = _state_file_path(payload, tp)
+        st = _load_state(state_path)
         if file_size > SCHEMA_DRIFT_MIN_BYTES:
-            state_path = _state_file_path(payload, tp)
-            st = _load_state(state_path)
             if not st.get("warned_schema_drift") and st.get("last_seen_step") is None:
                 st["warned_schema_drift"] = True
                 st["transcript_path"] = tp
@@ -2802,6 +2950,30 @@ def handle_pre_invocation(payload, now_ts=None):
                         }
                     ]
                 }
+            return {}
+        # Turn-0 2-phase Subagent Gate / Main Chat Startup Fallback (zero cache-bust because len(steps) == 0)
+        ws_dir = _resolve_workspace_from_payload(payload)
+        try:
+            import session_start as _ss
+
+            origin = _ss.classify_session_origin(payload, ws_dir)
+            if origin == "subagent":
+                if st.get("is_subagent") is not True:
+                    st["is_subagent"] = True
+                    st["transcript_path"] = tp
+                    _save_state(state_path, st)
+                return {}
+            if origin == "main" and ws_dir and not st.get("startup_injected"):
+                snap = _ss.build_snapshot(ws_dir, include_handoff=True, now_ts=now)
+                st["startup_injected"] = True
+                st["is_subagent"] = False
+                st["transcript_path"] = tp
+                st["workspace_dir"] = ws_dir
+                _save_state(state_path, st)
+                if snap:
+                    return {"injectSteps": [{"systemMessage": {"systemMessage": snap}}]}
+        except Exception:
+            pass
         return {}
 
     last = steps[-1]
@@ -2809,10 +2981,10 @@ def handle_pre_invocation(payload, now_ts=None):
     last_step_idx = int(last["step_index"])
     last_ts = last.get("created_at_ts")
     last_cache_read = int(last.get("cache_read_tokens") or 0)
-    last_model = _last_model(steps)
-    ttl_sec = _get_cache_ttl_sec(last_model)
     state_path = _state_file_path(payload, tp)
     st = _load_state(state_path)
+    last_model = _last_model(steps) or str(st.get("last_model") or "") or _extract_payload_model(payload)
+    ttl_sec = _get_cache_ttl_sec(last_model)
     if last_ts is None:
         last_ts = st.get("last_activity_ts")
     idle_sec = (now - float(last_ts)) if (last_ts is not None and now >= float(last_ts)) else 0.0
@@ -2900,6 +3072,18 @@ def handle_pre_invocation(payload, now_ts=None):
         is_turn_start = True
     prompt_text = str(payload.get("lastUserInput") or payload.get("prompt") or "")
 
+    # Pre-save fresh session_handoff.ir on explicit `/compact` before compaction starts (never blocks!)
+    if (
+        is_turn_start
+        and ws_dir
+        and prompt_text.strip().lower().startswith("/compact")
+        and not _is_side_or_btw_turn(payload, tp, parsed, st=st)
+    ):
+        write_session_handoff(
+            parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly, pending_prompt="", session_id=_transcript_sid(tp)
+        )
+        st["last_handoff_ts"] = now
+
     should_block, block_msg, _bypassed = evaluate_cold_breaker(
         st,
         eff=eff,
@@ -2947,12 +3131,28 @@ def handle_pre_invocation(payload, now_ts=None):
     # --- Normal step path (including after `!` or 2nd-submit bypass): systemMessage MUST ALWAYS be "" ---
     alerts = []
 
-    # 0a. Gemini soft tier: idle in [300s, hard TTL) at >= breaker tokens -> warn only, never terminate
+    # 0a. Gemini/unknown soft tier: 0-token warning + auto pre-save handoff at >= hard TTL (never terminates)
     soft_msg = evaluate_cold_soft_warning(
         st, eff=eff, idle_sec=idle_sec, last_step_idx=last_step_idx, is_turn_start=is_turn_start, model=last_model
     )
     if soft_msg:
         alerts.append(soft_msg)
+        if (
+            ws_dir
+            and idle_sec >= ttl_sec
+            and not _is_side_or_btw_turn(payload, tp, parsed, st=st)
+            and not _should_preserve_main_handoff(ws_dir, tp, eff, steps, readonly=readonly, now_ts=now, parsed=parsed)
+        ):
+            write_session_handoff(
+                parsed,
+                ws_dir,
+                eff=eff,
+                now_ts=now,
+                readonly=readonly,
+                pending_prompt="",
+                session_id=_transcript_sid(tp),
+            )
+            st["last_handoff_ts"] = now
 
     # 0b. Model switch (last two model steps differ, or payload model differs from last step model)
     if eff >= MODEL_SWITCH_WARN_MIN_CTX:
@@ -3106,7 +3306,13 @@ def handle_pre_invocation(payload, now_ts=None):
             alerts.append("**Top Context Hogs:** %s (run `/codemode-audit` for full breakdown)." % badges)
 
     # Throttled local handoff snapshot (>= 100K, max once per 25s; skipped on `/btw` or subagents)
-    if ws_dir and eff >= HANDOFF_MIN_CTX_TOKENS and not _is_side_or_btw_turn(payload, tp, parsed):
+    is_side_turn = _is_side_or_btw_turn(payload, tp, parsed, st=st)
+    if (
+        ws_dir
+        and eff >= HANDOFF_MIN_CTX_TOKENS
+        and not is_side_turn
+        and not _should_preserve_main_handoff(ws_dir, tp, eff, steps, readonly=readonly, now_ts=now, parsed=parsed)
+    ):
         last_ho = float(st.get("last_handoff_ts") or 0.0)
         if (now - last_ho) >= HANDOFF_THROTTLE_SEC:
             write_session_handoff(
@@ -3134,7 +3340,7 @@ def handle_pre_invocation(payload, now_ts=None):
     st["last_model"] = last_model
     _save_state(state_path, st)
 
-    if eff >= WATCHER_MIN_CTX_TOKENS:
+    if eff >= WATCHER_MIN_CTX_TOKENS and not is_side_turn:
         _ensure_ttl_watcher(state_path, st, now, model=last_model)
 
     if not alerts and not hud_line:
@@ -3156,6 +3362,100 @@ def handle_pre_invocation(payload, now_ts=None):
             }
         ]
     }
+
+
+def _sync_existing_checkpoint_from_stop(ws_dir, steps, now_ts):
+    """Keep existing `.memir/checkpoint.ir` fresh after native edit_file/write_file turns (0 new files on clean repos)."""
+    if not ws_dir or not steps:
+        return False
+    ckpt_path = os.path.join(ws_dir, ".memir", "checkpoint.ir")
+    if not os.path.isfile(ckpt_path) or os.path.islink(ckpt_path):
+        return False
+    last_turn = steps[-1].get("turn")
+    edited = []
+    seen = set()
+    ws_real = os.path.normcase(os.path.realpath(os.path.abspath(ws_dir))).rstrip("\\/")
+    for s in reversed(steps):
+        if s.get("turn") != last_turn:
+            break
+        for tc in s.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            name = str(tc.get("name") or "").strip().lower()
+            if name not in _WRITE_TOOL_NAMES and name not in ("edit", "multiedit", "write"):
+                continue
+            args = tc.get("args")
+            if not isinstance(args, dict):
+                continue
+            raw_p = (
+                args.get("Path")
+                or args.get("TargetFile")
+                or args.get("file_path")
+                or args.get("path")
+                or ""
+            )
+            if not isinstance(raw_p, str) or not raw_p.strip():
+                continue
+            p_str = raw_p.strip().strip('"').strip("'")
+            if os.path.isabs(p_str):
+                p_real = os.path.normcase(os.path.realpath(p_str))
+                if not (p_real == ws_real or p_real.startswith(ws_real + os.sep)):
+                    continue
+                rel = os.path.relpath(p_str, ws_dir).replace("\\", "/")
+            else:
+                rel = p_str.replace("\\", "/").lstrip("./")
+            if not rel or rel.startswith("..") or rel.startswith(".memir/"):
+                continue
+            if rel not in seen:
+                seen.add(rel)
+                edited.append(rel)
+    if not edited:
+        return False
+    try:
+        with open(ckpt_path, "r", encoding="utf-8", errors="replace") as fh:
+            old_txt = fh.read(4096)
+    except OSError:
+        return False
+    old_lines = old_txt.splitlines()
+    old_edited = []
+    verify_line = ""
+    old_ts = None
+    if old_lines:
+        m_ts = _CKPT_ISO_RE.search(old_lines[0])
+        if m_ts:
+            old_ts = _parse_iso_ts(m_ts.group(1))
+    in_edited = False
+    for ln in old_lines:
+        s = ln.strip()
+        if s == "@edited":
+            in_edited = True
+            continue
+        if s.startswith("@verify "):
+            in_edited = False
+            if old_ts is None or max(0.0, float(now_ts) - old_ts) <= CHECKPOINT_MAX_AGE_SEC:
+                verify_line = s
+            continue
+        if s.startswith("@"):
+            in_edited = False
+            continue
+        if in_edited and s:
+            old_edited.append(s)
+    merged = list(edited)
+    for item in old_edited:
+        if item not in seen:
+            seen.add(item)
+            merged.append(item)
+        if len(merged) >= 12:
+            break
+    ts_str = datetime.fromtimestamp(float(now_ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out_lines = ["@ckpt ts=%s" % ts_str, "@edited"] + merged[:12]
+    if verify_line:
+        out_lines.append(verify_line)
+    body = redact_secrets("\n".join(out_lines)).encode("ascii", errors="replace").decode("ascii") + "\n"
+    if len(body.encode("utf-8")) > 1200:
+        body = _slice_utf8_clean(body, 1199).rstrip() + "\n"
+    _atomic_write_text(ckpt_path, body)
+    return True
 
 
 def handle_stop(payload, now_ts=None):
@@ -3180,27 +3480,33 @@ def handle_stop(payload, now_ts=None):
     if not ws_dir and st.get("workspace_dir"):
         ws_dir = st.get("workspace_dir")
 
+    is_side_turn = _is_side_or_btw_turn(payload, tp, parsed, st=st)
     if (
         ws_dir
         and (steps or parsed.get("user_prompts") or parsed.get("last_assistant_text"))
-        and not _is_side_or_btw_turn(payload, tp, parsed)
-        and not _should_preserve_main_handoff(ws_dir, tp, eff, steps, readonly=readonly, now_ts=now)
+        and not is_side_turn
+        and not _should_preserve_main_handoff(ws_dir, tp, eff, steps, readonly=readonly, now_ts=now, parsed=parsed)
     ):
         write_session_handoff(
             parsed, ws_dir, eff=eff, now_ts=now, readonly=readonly, session_id=_transcript_sid(tp)
         )
         st["last_handoff_ts"] = now
 
+    if ws_dir and steps and not readonly and not is_side_turn:
+        _sync_existing_checkpoint_from_stop(ws_dir, steps, now)
+
     if steps:
+        last_model = _extract_payload_model(payload) or _last_model(steps) or str(st.get("last_model") or "")
         st["last_activity_ts"] = now
         st["last_effective_context"] = eff
         st["workspace_dir"] = ws_dir or ""
         st["transcript_path"] = tp
         st["readonly"] = readonly
-        st["cache_ttl_sec"] = float(_get_cache_ttl_sec(_last_model(steps)))
+        st["last_model"] = last_model
+        st["cache_ttl_sec"] = float(_get_cache_ttl_sec(last_model))
         _save_state(state_path, st)
-        if eff >= WATCHER_MIN_CTX_TOKENS and not _is_side_or_btw_turn(payload, tp, parsed):
-            _ensure_ttl_watcher(state_path, st, now, model=_last_model(steps))
+        if eff >= WATCHER_MIN_CTX_TOKENS and not is_side_turn:
+            _ensure_ttl_watcher(state_path, st, now, model=last_model)
 
     prune_stale_guard_state(os.path.dirname(state_path), now_ts=now)
     return {"decision": "allow"}
@@ -3447,6 +3753,7 @@ def _read_stdin_nonblocking(max_bytes=524288, timeout_sec=0.15):
 def _apply_cli_overrides(argv):
     _CLI_OVERRIDES["cache_ttl"] = None
     _CLI_OVERRIDES["no_cold_breaker"] = "--no-cold-breaker" in argv
+    _CLI_OVERRIDES["hard_cold_breaker"] = "--hard-cold-breaker" in argv
     _CLI_OVERRIDES["no_toast"] = "--no-toast" in argv
     if "--hud" in argv:
         _CLI_OVERRIDES["always_hud"] = True

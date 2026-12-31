@@ -17,7 +17,7 @@ The `PreInvocation`, `PreToolUse`, and `Stop` hooks in `hooks.json` render inlin
 
 - **Automatic Top Context-Hog Surfacing**: Calls out the top 2–3 files consuming your context window when crossing `>= 120K`, on sudden single-step file-read spikes (`+18K` tokens), and alongside `155K` / `220K` / `Delegate Long Work` cards.
 - **Stay-In-One-Chat `/compact` Restore (`<= 5.5 KB`)**: Automatically restores `.memir/memory.ir`, `.memir/checkpoint.ir`, `@active_files`, `@recent_prompts`, and `@last_outcome` 1-shot right after `/compact`.
-- **Model-Aware Cache TTL & `$0.00` Cold-Cache Circuit Breaker**: Protects `>= 180K` sessions past TTL (`30m` Gemini hard + `5m` soft warning; `1h` Claude) before cold tokens are billed, saving your pending prompt to `session_handoff.ir` and clipboard (re-submit within `120s` or prefix `!` to stay in-chat).
+- **Model-Aware Cache Guard & Subagent Isolation**: Uses 2-phase `SessionStart` + Turn-0 `PreInvocation` isolation so subagents receive `0 B` startup clutter, exempts `/compact` & `/clear` from blocking, defaults Gemini to 0-token soft warnings + auto-saved `session_handoff.ir` (opt-in `--hard-cold-breaker`), and keeps Claude `1h` hard-pause with a `300s` re-submit or `!` bypass.
 - **GUI & Swarm Isolation Gates**: Prompts once with atomic debounce before launching heavy browser automation (`>= 120K`) or `/swarm` (`>= 170K`) on a bloated coordinator prefix.
 
 ## Core MCP Tools (`2,866 B` Total Schema)

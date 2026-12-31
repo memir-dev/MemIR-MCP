@@ -99,6 +99,126 @@ def _is_plugin_dir(path):
     return n == installed_plugin
 
 
+def _is_non_project_dir(path):
+    if not path:
+        return True
+    if _is_home_or_system_root(path) or _is_plugin_dir(path):
+        return True
+    n = _norm(path).rstrip("\\/")
+    home = _norm(os.path.expanduser("~")).rstrip("\\/")
+    gemini_dir = os.path.join(home, ".gemini")
+    if n == gemini_dir or n.startswith(gemini_dir + os.sep):
+        return True
+    return False
+
+
+def _resolve_transcript_path_from_payload(payload):
+    if not isinstance(payload, dict):
+        return None
+    for k in ("transcriptPath", "transcript_path"):
+        v = payload.get(k)
+        if isinstance(v, str) and v.strip():
+            return os.path.abspath(os.path.expanduser(v.strip()))
+    art = payload.get("artifactDirectoryPath") or payload.get("artifact_directory_path")
+    if isinstance(art, str) and art.strip():
+        cand = os.path.join(os.path.abspath(os.path.expanduser(art.strip())), ".system_generated", "logs", "transcript.jsonl")
+        if os.path.isfile(cand):
+            return cand
+    cid = payload.get("conversationId") or payload.get("conversation_id")
+    if isinstance(cid, str) and cid.strip():
+        cand = os.path.join(
+            os.path.expanduser("~"),
+            ".gemini",
+            "antigravity",
+            "brain",
+            cid.strip(),
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+        )
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _inspect_transcript_origin(tp):
+    """Read first <=32KB of transcript.jsonl to distinguish Antigravity Main Chat (`USER_EXPLICIT`) vs Subagent (`SYSTEM [Message] sender=`)."""
+    if not tp or not os.path.isfile(tp):
+        return None
+    try:
+        with open(tp, "rb") as fh:
+            raw = fh.read(32768)
+    except OSError:
+        return None
+    if not raw:
+        return None
+    saw_user_explicit = False
+    saw_subagent_msg = False
+    for line in raw.decode("utf-8", errors="replace").splitlines()[:60]:
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        src = str(obj.get("source") or "").strip().upper()
+        typ = str(obj.get("type") or "").strip().upper()
+        role = str(obj.get("role") or "").strip().lower()
+        content = obj.get("content")
+        c_txt = content if isinstance(content, str) else ""
+        if src == "USER_EXPLICIT":
+            saw_user_explicit = True
+            break
+        if typ in ("USER_INPUT", "USER") and src != "SYSTEM":
+            if "[Message]" not in c_txt[:160]:
+                saw_user_explicit = True
+                break
+        if role == "user" and src != "SYSTEM":
+            if not c_txt.lstrip().startswith("[Message]"):
+                saw_user_explicit = True
+                break
+        if src == "SYSTEM" and ("[Message]" in c_txt[:240] and "sender=" in c_txt[:360]):
+            saw_subagent_msg = True
+    if saw_user_explicit:
+        return "main"
+    if saw_subagent_msg:
+        return "subagent"
+    return None
+
+
+def classify_session_origin(payload, ws_dir=None):
+    """Classify session as 'main', 'subagent', or 'deferred' (zero-guesswork 2-phase Antigravity gate)."""
+    if isinstance(payload, dict):
+        if payload.get("isSubagent") or payload.get("is_subagent"):
+            return "subagent"
+        if payload.get("parentConversationId") or payload.get("parent_conversation_id") or payload.get("parentTranscriptPath"):
+            return "subagent"
+        for k in ("channel", "threadType", "thread_type", "mode", "conversationType", "agentRole"):
+            val = str(payload.get(k) or "").strip().lower()
+            if val and ("btw" in val or "subagent" in val or "side" in val):
+                return "subagent"
+    if ws_dir:
+        if _is_non_project_dir(ws_dir):
+            return "subagent"
+        if _detect_swarm_worktree(ws_dir):
+            return "subagent"
+    tp = _resolve_transcript_path_from_payload(payload)
+    if tp:
+        norm_parts = [seg.lower() for seg in str(tp).replace("\\", "/").split("/") if seg]
+        if any(seg in ("subagent", "subagents", "btw") for seg in norm_parts):
+            return "subagent"
+        inspected = _inspect_transcript_origin(tp)
+        if inspected in ("main", "subagent"):
+            return inspected
+        return "deferred"
+    if isinstance(payload, dict) and payload.get("hookEventName"):
+        return "deferred"
+    return "main"
+
+
 def _collect_workspace_candidates(payload):
     cands = []
     if not isinstance(payload, dict):
@@ -138,14 +258,14 @@ def resolve_workspace(payload):
         if os.path.isabs(p) and os.path.isdir(p):
             explicit.append(os.path.abspath(p))
 
-    non_home = [p for p in explicit if not _is_home_or_system_root(p)]
+    non_home = [p for p in explicit if not _is_non_project_dir(p)]
     if non_home:
         return non_home[0]
 
     cwd = payload.get("cwd") if isinstance(payload, dict) else None
     if isinstance(cwd, str) and cwd.strip():
         p = os.path.abspath(os.path.expanduser(cwd.strip()))
-        if os.path.isdir(p) and not _is_home_or_system_root(p) and not _is_plugin_dir(p):
+        if os.path.isdir(p) and not _is_non_project_dir(p):
             return p
     return None
 
@@ -297,33 +417,43 @@ def _detect_eager_eviction_risk():
     """Read-only check (<3ms): warn only when code-mode is Eager on a heavy MCP host."""
     home = os.path.expanduser("~")
     cfg_dir = os.path.join(home, ".gemini", "config")
-    mcp_data = _read_json_quiet(os.path.join(cfg_dir, "mcp_config.json"))
-    if not isinstance(mcp_data, dict):
-        return None
-    servers = mcp_data.get("mcpServers")
-    if not isinstance(servers, dict):
-        return None
-    cm = servers.get("code-mode")
-    if not isinstance(cm, dict):
-        return None
-    cm_tools = cm.get("tools")
-    is_eager = isinstance(cm_tools, dict) and isinstance(cm_tools.get("py_exec"), dict) and cm_tools["py_exec"].get("eager") is True
-    if not is_eager:
-        return None
-
+    candidates = [
+        os.path.join(cfg_dir, "mcp_config.json"),
+        os.path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+    ]
+    is_eager = False
     server_count = 0
     other_eager = 0
-    for name, srv in servers.items():
-        if not isinstance(srv, dict) or srv.get("disabled") is True:
+    for cpath in candidates:
+        mcp_data = _read_json_quiet(cpath)
+        if not isinstance(mcp_data, dict):
             continue
-        server_count += 1
-        if name == "code-mode":
+        servers = mcp_data.get("mcpServers")
+        if not isinstance(servers, dict):
             continue
-        tools = srv.get("tools")
-        if isinstance(tools, dict):
-            for meta in tools.values():
-                if isinstance(meta, dict) and meta.get("eager") is True and meta.get("enabled") is not False:
-                    other_eager += 1
+        cm = servers.get("code-mode")
+        if isinstance(cm, dict):
+            cm_tools = cm.get("tools")
+            if isinstance(cm_tools, dict) and any(
+                isinstance(cm_tools.get(tn), dict) and cm_tools[tn].get("eager") is True
+                for tn in ("py_exec", "cm_read")
+            ):
+                is_eager = True
+        local_sc = 0
+        for name, srv in servers.items():
+            if not isinstance(srv, dict) or srv.get("disabled") is True:
+                continue
+            local_sc += 1
+            if name == "code-mode":
+                continue
+            tools = srv.get("tools")
+            if isinstance(tools, dict):
+                for meta in tools.values():
+                    if isinstance(meta, dict) and meta.get("eager") is True and meta.get("enabled") is not False:
+                        other_eager += 1
+        server_count = max(server_count, local_sc)
+    if not is_eager:
+        return None
 
     host_cfg = _read_json_quiet(os.path.join(cfg_dir, "config.json")) or {}
     pmeta_map = host_cfg.get("plugins") if isinstance(host_cfg.get("plugins"), dict) else {}
@@ -338,12 +468,15 @@ def _detect_eager_eviction_risk():
                 pm = pmeta_map.get(pname)
                 if isinstance(pm, dict) and pm.get("enabled") is False:
                     continue
+                pjson = _read_json_quiet(os.path.join(pdir, "plugin.json"))
+                if isinstance(pjson, dict) and pjson.get("disabled") is True and not (isinstance(pm, dict) and pm.get("enabled") is True):
+                    continue
                 if pname.lower() == "agy-fast":
                     agy_fast = True
                 pmcp = _read_json_quiet(os.path.join(pdir, "mcp_config.json"))
                 if isinstance(pmcp, dict) and isinstance(pmcp.get("mcpServers"), dict):
-                    for srv in pmcp["mcpServers"].values():
-                        if not isinstance(srv, dict) or srv.get("disabled") is True:
+                    for sname, srv in pmcp["mcpServers"].items():
+                        if not isinstance(srv, dict) or srv.get("disabled") is True or sname == "code-mode":
                             continue
                         server_count += 1
                         tools = srv.get("tools")
@@ -363,7 +496,7 @@ def _detect_eager_eviction_risk():
         reasons.append("%d other eager tools" % other_eager)
     if not reasons:
         return None
-    return "[code-mode eager-risk] %s while py_exec is Eager — run: python install_antigravity.py --write --auto" % ", ".join(reasons)
+    return "[code-mode eager-risk] %s while code-mode is Eager — run: python install_antigravity.py --write --auto" % ", ".join(reasons)
 
 
 def _detect_swarm_worktree(ws_dir):
@@ -435,10 +568,9 @@ def _load_handoff_section(ws_dir, now_ts=None):
     return None
 
 
-def build_snapshot(ws_dir, max_bytes=None, include_handoff=True, now_ts=None):
-    if not ws_dir or not os.path.isdir(ws_dir) or _is_home_or_system_root(ws_dir):
+def build_snapshot(ws_dir, max_bytes=None, include_handoff=True, now_ts=None, record_workspace=True):
+    if not ws_dir or not os.path.isdir(ws_dir) or _is_non_project_dir(ws_dir):
         return None
-    _record_last_workspace(ws_dir)
     try:
         with os.scandir(ws_dir) as it:
             top_entries = sorted(
@@ -449,19 +581,25 @@ def build_snapshot(ws_dir, max_bytes=None, include_handoff=True, now_ts=None):
         return None
 
     top_names = [e.name for e in top_entries]
-    sections = [
-        "[code-mode startup snapshot] Workspace: %s" % ws_dir,
+    project_sections = [
         _git_summary(ws_dir),
         _detect_swarm_worktree(ws_dir),
         _manifest_summary(ws_dir, top_names),
         _shallow_tree(ws_dir, top_entries),
         _detect_oversized_rules(ws_dir),
-        _detect_eager_eviction_risk(),
     ]
-    sections = [s for s in sections if s]
+    project_sections = [s for s in project_sections if s]
     handoff_sec = _load_handoff_section(ws_dir, now_ts=now_ts) if include_handoff else None
-    if len(sections) <= 1 and not handoff_sec:
+    if not project_sections and not handoff_sec:
         return None
+
+    if record_workspace:
+        _record_last_workspace(ws_dir)
+
+    sections = ["[code-mode startup snapshot] Workspace: %s" % ws_dir] + project_sections
+    eager_warn = _detect_eager_eviction_risk()
+    if eager_warn:
+        sections.append(eager_warn)
 
     eff_cap = max_bytes if max_bytes is not None else (
         MAX_SNAPSHOT_WITH_HANDOFF_BYTES if handoff_sec else MAX_SNAPSHOT_BYTES
@@ -525,10 +663,28 @@ def main():
             return 0
         payload = json.loads(raw)
         ws_dir = resolve_workspace(payload)
+        origin = classify_session_origin(payload, ws_dir)
+        if origin != "main":
+            sys.stdout.write("{}\n")
+            return 0
         snap = build_snapshot(ws_dir) if ws_dir else None
         if not snap:
             sys.stdout.write("{}\n")
             return 0
+        tp = _resolve_transcript_path_from_payload(payload)
+        if tp:
+            try:
+                import context_guard
+
+                spath = context_guard._state_file_path(payload, tp)
+                st = context_guard._load_state(spath)
+                st["startup_injected"] = True
+                st["is_subagent"] = False
+                st["transcript_path"] = tp
+                st["workspace_dir"] = ws_dir or ""
+                context_guard._save_state(spath, st)
+            except Exception:
+                pass
         resp = {"injectSteps": [{"systemMessage": {"systemMessage": snap}}]}
         sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
         return 0

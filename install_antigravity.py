@@ -28,6 +28,7 @@ if hasattr(sys.stderr, "reconfigure"):
 BASE = os.path.dirname(os.path.abspath(__file__))
 PYTHON = sys.executable
 SERVER = os.path.join(BASE, "server.py")
+RUST_BIN = os.path.join(BASE, "rust_memir", "target", "release", "memir-rust.exe" if os.name == "nt" else "memir-rust")
 WORKER = os.path.join(BASE, "worker.py")
 HELPERS = os.path.join(BASE, "cm_helpers.py")
 SESSION_START = os.path.join(BASE, "session_start.py")
@@ -125,8 +126,6 @@ def assess_host_mcp_pressure():
                 continue
             if pname.lower() == "agy-fast":
                 agy_fast_enabled = True
-            if pname.lower() == "code-mode":
-                continue
             pmcp = _read_json_safe(os.path.join(pdir, "mcp_config.json"))
             if isinstance(pmcp, dict):
                 sc, ec = _count_servers_and_eager(pmcp.get("mcpServers") or {}, exclude_code_mode=True)
@@ -159,24 +158,45 @@ def build_guard_env(guard_opts=None):
         env["CODEMODE_CACHE_TTL_SECONDS"] = str(int(guard_opts["cache_ttl"]))
     if guard_opts.get("no_cold_breaker"):
         env["CODEMODE_COLD_BREAKER_TOKENS"] = "0"
+    if guard_opts.get("hard_cold_breaker"):
+        env["CODEMODE_HARD_COLD_BREAKER"] = "1"
     if guard_opts.get("no_toast"):
         env["CODEMODE_TTL_TOAST"] = "0"
     return env
 
 
-def build_entry(effective_mode="eager", server_mode="split", guard_opts=None):
-    args = ["-u", SERVER]
-    if server_mode == "readonly":
-        args.append("--readonly")
-    elif server_mode == "minimal":
-        args.append("--minimal")
-    entry = {
-        "command": PYTHON,
-        "args": args,
-    }
+def build_entry(effective_mode="eager", server_mode="split", guard_opts=None, force_python=False):
+    use_rust = (not force_python) and os.path.isfile(RUST_BIN)
     guard_env = build_guard_env(guard_opts)
-    if guard_env:
-        entry["env"] = guard_env
+    if use_rust:
+        args = ["--mcp"]
+        if server_mode == "readonly":
+            args.append("--readonly")
+        elif server_mode == "minimal":
+            args.append("--minimal")
+        env = {
+            "MEMIR_PYTHON": PYTHON,
+            "MEMIR_WORKER_PATH": WORKER,
+            "MEMIR_THREADS": "2",
+        }
+        env.update(guard_env)
+        entry = {
+            "command": RUST_BIN,
+            "args": args,
+            "env": env,
+        }
+    else:
+        args = ["-u", SERVER]
+        if server_mode == "readonly":
+            args.append("--readonly")
+        elif server_mode == "minimal":
+            args.append("--minimal")
+        entry = {
+            "command": PYTHON,
+            "args": args,
+        }
+        if guard_env:
+            entry["env"] = guard_env
     if effective_mode == "eager":
         tools_cfg = {}
         if server_mode in ("split", "readonly"):
@@ -251,8 +271,12 @@ def parse_tool_loading_cli(argv):
 
 
 def parse_guard_cli(argv):
-    """Parse --cache-ttl <sec>, --no-cold-breaker, --no-toast, --hud/--no-hud from argv."""
-    opts = {"cache_ttl": None, "no_cold_breaker": False, "no_toast": False}
+    """Parse --cache-ttl <sec>, --no-cold-breaker, --hard-cold-breaker, --no-toast, --hud/--no-hud, --enable-audit-app."""
+    opts = {
+        "cache_ttl": None,
+        "no_cold_breaker": False,
+        "no_toast": False,
+    }
     i = 1
     while i < len(argv):
         arg = argv[i]
@@ -260,6 +284,10 @@ def parse_guard_cli(argv):
             opts["no_cold_breaker"] = True
         elif arg == "--cold-breaker":
             opts["no_cold_breaker"] = False
+        elif arg == "--hard-cold-breaker":
+            opts["hard_cold_breaker"] = True
+        elif arg == "--soft-cold-breaker":
+            opts["hard_cold_breaker"] = False
         elif arg == "--no-toast":
             opts["no_toast"] = True
         elif arg == "--toast":
@@ -268,6 +296,10 @@ def parse_guard_cli(argv):
             opts["always_hud"] = True
         elif arg == "--no-hud":
             opts["always_hud"] = False
+        elif arg == "--enable-audit-app":
+            opts["audit_app"] = True
+        elif arg in ("--no-audit-app", "--disable-audit-app"):
+            opts["audit_app"] = False
         elif arg == "--cache-ttl":
             if i + 1 >= len(argv):
                 return None, "Missing integer seconds after --cache-ttl"
@@ -321,20 +353,31 @@ def _resolve_effective_always_hud(guard_opts):
     return bool(load_saved_prefs().get("alwaysHud") is True)
 
 
+def _resolve_effective_audit_app(guard_opts):
+    g = guard_opts if isinstance(guard_opts, dict) else {}
+    if g.get("audit_app") is not None:
+        return bool(g["audit_app"])
+    return bool(load_saved_prefs().get("auditApp") is True)
+
+
 def save_tool_loading(pref_mode, resolved_mode, server_mode="split", guard_opts=None):
     g = guard_opts if isinstance(guard_opts, dict) else {}
-    # v1.4.2: only persist an explicit TTL; omitted -> model-aware default (Claude 3600s, Gemini/unknown 1800s)
+    # v1.5: only persist an explicit TTL; omitted -> model-aware default (Claude 3600s hard, Gemini soft-warn)
     ttl_val = int(g["cache_ttl"]) if g.get("cache_ttl") is not None else None
     cold_breaker = not bool(g.get("no_cold_breaker"))
+    hard_cold_breaker = bool(g.get("hard_cold_breaker"))
     ttl_toast = not bool(g.get("no_toast"))
     always_hud = _resolve_effective_always_hud(g)
+    audit_app = _resolve_effective_audit_app(g)
     payload = {
         "toolLoading": pref_mode,
         "resolvedMode": resolved_mode,
         "serverMode": server_mode,
         "coldBreaker": cold_breaker,
+        "hardColdBreaker": hard_cold_breaker,
         "ttlToast": ttl_toast,
         "alwaysHud": always_hud,
+        "auditApp": audit_app,
     }
     if ttl_val is not None:
         payload["cacheTtlSeconds"] = ttl_val
@@ -384,11 +427,12 @@ def infer_entry_tool_loading(entry):
     return "lazy"
 
 
-def resolve_tool_loading(cli_mode, existing_entry=None, assessment=None):
+def resolve_tool_loading(cli_mode, existing_entry=None, assessment=None, force_eager=False):
     """Return (pref_mode, effective_mode, detail_str)."""
     if assessment is None:
         assessment = assess_host_mcp_pressure()
 
+    auto_healed_sticky_eager = False
     if cli_mode in VALID_TOOL_LOADING:
         pref = cli_mode
     else:
@@ -398,7 +442,11 @@ def resolve_tool_loading(cli_mode, existing_entry=None, assessment=None):
         else:
             saved = load_saved_tool_loading()
             if saved in VALID_TOOL_LOADING:
-                pref = saved
+                if saved == "eager" and assessment["recommended"] == "lazy" and not force_eager:
+                    pref = "auto"
+                    auto_healed_sticky_eager = True
+                else:
+                    pref = saved
             else:
                 inferred = infer_entry_tool_loading(existing_entry)
                 if inferred == "lazy":
@@ -410,12 +458,13 @@ def resolve_tool_loading(cli_mode, existing_entry=None, assessment=None):
     if pref == "auto":
         effective = assessment["recommended"]
         if assessment["reasons"]:
-            detail = "auto -> %s (%s)" % (effective, "; ".join(assessment["reasons"]))
+            prefix = "auto -> %s (auto-healed sticky eager: " if auto_healed_sticky_eager else "auto -> %s ("
+            detail = prefix % effective + "; ".join(assessment["reasons"]) + ")"
         else:
             detail = "auto -> %s (%d MCP server(s); light setup)" % (effective, assessment["server_count"])
     else:
         effective = pref
-        detail = "%s (explicit)" % pref
+        detail = "%s (explicit%s)" % (pref, "; --unsafe-force-eager" if (pref == "eager" and force_eager) else "")
     return pref, effective, detail
 
 
@@ -428,9 +477,18 @@ def _unique_backup_path(base_path):
     return cand
 
 
-def snippet(effective_mode="eager", server_mode="split", guard_opts=None):
+def snippet(effective_mode="eager", server_mode="split", guard_opts=None, force_python=False):
     return json.dumps(
-        {"mcpServers": {"code-mode": build_entry(effective_mode, server_mode=server_mode, guard_opts=guard_opts)}},
+        {
+            "mcpServers": {
+                "code-mode": build_entry(
+                    effective_mode,
+                    server_mode=server_mode,
+                    guard_opts=guard_opts,
+                    force_python=force_python,
+                )
+            }
+        },
         ensure_ascii=False,
         indent=2,
     )
@@ -444,6 +502,8 @@ def _format_guard_cli_flags(guard_opts):
         parts.append("--cache-ttl %d" % int(guard_opts["cache_ttl"]))
     if guard_opts.get("no_cold_breaker"):
         parts.append("--no-cold-breaker")
+    if guard_opts.get("hard_cold_breaker"):
+        parts.append("--hard-cold-breaker")
     if guard_opts.get("no_toast"):
         parts.append("--no-toast")
     if _resolve_effective_always_hud(guard_opts):
@@ -522,18 +582,29 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
         py_cmd = PYTHON
     else:
         py_cmd = "python"
-    plugin_mcp_payload = {
-        "mcpServers": {
-            "audit": {
-                "command": PYTHON if os.path.isfile(PYTHON) else py_cmd,
-                "args": ["-u", "${PLUGIN_ROOT}/audit_app_server.py"],
-                "tools": {"context_audit": {"eager": False}},
+    # MCP App dashboard (`audit_app_server.py`) is opt-in (--enable-audit-app) to save an MCP server slot
+    # and prevent Antigravity customization_budget eviction on heavy hosts.
+    plugin_mcp_path = os.path.join(PLUGIN_DIR, "mcp_config.json")
+    enable_audit_app = _resolve_effective_audit_app(guard_opts)
+    if enable_audit_app:
+        plugin_mcp_payload = {
+            "mcpServers": {
+                "audit": {
+                    "command": PYTHON if os.path.isfile(PYTHON) else py_cmd,
+                    "args": ["-u", "${PLUGIN_ROOT}/audit_app_server.py"],
+                    "tools": {"context_audit": {"eager": False}},
+                }
             }
         }
-    }
-    with open(os.path.join(PLUGIN_DIR, "mcp_config.json"), "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(plugin_mcp_payload, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
+        with open(plugin_mcp_path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(plugin_mcp_payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    elif os.path.isfile(plugin_mcp_path):
+        try:
+            os.unlink(plugin_mcp_path)
+            print("Removed opt-in audit MCP server config (pass --enable-audit-app to re-enable):", plugin_mcp_path)
+        except OSError:
+            pass
     hook_target = plugin_hook_script if os.path.isfile(plugin_hook_script) else SESSION_START
     hook_cmd = '%s -u "%s"' % (py_cmd, hook_target.replace("\\", "/"))
     guard_target = plugin_guard_script if os.path.isfile(plugin_guard_script) else CONTEXT_GUARD
@@ -692,12 +763,22 @@ def do_doctor():
     active_mode = "eager"
     active_server_mode = "split"
     saved_pref = load_saved_tool_loading() or "auto"
+    active_uses_rust = False
     if mcp_installed:
         entry = mcp_installed[0][1]
+        cmd_str = str(entry.get("command") or "")
         args = entry.get("args") or []
         real_server = os.path.normcase(os.path.realpath(SERVER))
-        points_here = any(os.path.normcase(os.path.realpath(str(a))) == real_server for a in args)
-        check(points_here, "MCP config points to this server.py", str(args))
+        real_rust = os.path.normcase(os.path.realpath(RUST_BIN))
+        points_py = any(os.path.normcase(os.path.realpath(str(a))) == real_server for a in args)
+        points_rust = os.path.isfile(RUST_BIN) and os.path.normcase(os.path.realpath(cmd_str)) == real_rust
+        points_here = points_py or points_rust
+        active_uses_rust = points_rust
+        check(
+            points_here,
+            "MCP config points to this engine",
+            ("memir-rust.exe (native Rust + lazy worker.py)" if points_rust else str(args)),
+        )
 
         active_mode = infer_entry_tool_loading(entry) or "lazy"
         active_server_mode = infer_entry_server_mode(entry) or "split"
@@ -766,7 +847,8 @@ def do_doctor():
     p_logo_rel = str(pjson_data.get("logo") or "") if isinstance(pjson_data, dict) else ""
     p_logo_ok = bool(p_logo_rel) and os.path.isfile(os.path.join(PLUGIN_DIR, p_logo_rel))
     p_readme_ok = os.path.isfile(os.path.join(PLUGIN_DIR, "README.md"))
-    p_mcp_app_ok = os.path.isfile(os.path.join(PLUGIN_DIR, "audit_app_server.py")) and os.path.isfile(os.path.join(PLUGIN_DIR, "mcp_config.json"))
+    p_audit_app_script_ok = os.path.isfile(os.path.join(PLUGIN_DIR, "audit_app_server.py"))
+    p_audit_app_enabled = os.path.isfile(os.path.join(PLUGIN_DIR, "mcp_config.json"))
     p_ui_ok = (
         isinstance(pjson_data, dict)
         and bool(pjson_data.get("$schema"))
@@ -774,24 +856,31 @@ def do_doctor():
         and 1 <= len(p_prompts) <= 3
         and p_logo_ok
         and p_readme_ok
-        and p_mcp_app_ok
+        and p_audit_app_script_ok
     )
     check(
         p_ui_ok,
-        "Antigravity Plugin v1 UI & MCP App Dashboard (Plugins sidebar + aux_pane + Overview)",
-        "%s (%d starter chips, MCP App ui://code-mode/context-audit.html, %s)" % (pjson_data.get("displayName", "code-mode"), len(p_prompts or []), p_logo_rel)
+        "Antigravity Plugin v1 UI & Audit App bundle (Plugins sidebar + Overview)",
+        "%s (%d starter chips, %s, audit-app MCP=%s)"
+        % (
+            pjson_data.get("displayName", "code-mode"),
+            len(p_prompts or []),
+            p_logo_rel,
+            "enabled" if p_audit_app_enabled else "opt-in off (pass --enable-audit-app)",
+        )
         if p_ui_ok
-        else "incomplete — run --write to sync plugin UI & MCP App dashboard",
+        else "incomplete — run --write to sync plugin UI & audit app bundle",
     )
     prefs_now = load_saved_prefs()
     raw_ttl = prefs_now.get("cacheTtlSeconds")
     env_ttl = (os.environ.get("CODEMODE_CACHE_TTL_SECONDS") or "").strip()
+    hard_gemini_on = bool(prefs_now.get("hardColdBreaker") is True) or (os.environ.get("CODEMODE_HARD_COLD_BREAKER") or "").strip().lower() in ("1", "true", "yes", "on")
     if env_ttl:
         ttl_desc = "TTL=%ss (env override)" % env_ttl
     elif isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool) and raw_ttl > 0:
         ttl_desc = "TTL=%ds (explicit)" % int(raw_ttl)
     else:
-        ttl_desc = "TTL=model-aware (Claude 3600s, Gemini 1800s hard + 300s soft warn)"
+        ttl_desc = "TTL=model-aware (Claude 3600s hard, Gemini %s)" % ("1800s hard opt-in" if hard_gemini_on else "0-token soft-warn")
     cb_on = prefs_now.get("coldBreaker", True) is not False and (os.environ.get("CODEMODE_COLD_BREAKER_TOKENS") or "").strip() != "0"
     toast_on = prefs_now.get("ttlToast", True) is not False and (os.environ.get("CODEMODE_TTL_TOAST") or "").strip() != "0"
     hud_on = bool(prefs_now.get("alwaysHud") is True) or (os.environ.get("CODEMODE_ALWAYS_HUD") or "").strip().lower() in ("1", "true", "yes", "on")
@@ -832,10 +921,18 @@ def do_doctor():
             "Disable one plugin or run: python install_antigravity.py --write --auto",
         )
     if active_mode == "eager" and assessment["recommended"] == "lazy":
-        warn(
-            "High MCP / eager tool footprint detected",
-            "%s. Switch to Auto/Lazy mode to prevent 'tool py_exec is not enabled' eviction: "
-            "python install_antigravity.py --write --auto" % "; ".join(assessment["reasons"]),
+        check(
+            False,
+            "Eager tool-loading eviction risk (HARD FAIL)",
+            "%s — Antigravity evicts eager cm_read/py_exec on coding agents under heavy MCP load. "
+            "Fix now: python install_antigravity.py --write --auto" % "; ".join(assessment["reasons"]),
+        )
+    elif saved_pref == "eager" and assessment["recommended"] == "lazy":
+        check(
+            False,
+            "Sticky eager preference in .codemode_prefs.json",
+            "saved toolLoading='eager' conflicts with heavy host (%s) — run: python install_antigravity.py --write --auto"
+            % "; ".join(assessment["reasons"]),
         )
 
     # Live SessionStart hook smoke test
@@ -881,17 +978,35 @@ def do_doctor():
         guard_detail = str(exc)
     check(guard_ok, "Live ContextGuard PreInvocation hook", guard_detail)
 
-    # Live JSON-RPC smoke test against server.py
+    # Live JSON-RPC smoke test against active server (Rust native or Python server.py)
     live_ok = False
     live_detail = ""
     schema_ok = False
     schema_detail = ""
     try:
-        srv_cmd = [PYTHON, "-u", SERVER]
-        if active_server_mode == "readonly":
-            srv_cmd.append("--readonly")
-        elif active_server_mode == "minimal":
-            srv_cmd.append("--minimal")
+        live_env = os.environ.copy()
+        if mcp_installed:
+            active_entry = mcp_installed[0][1]
+            entry_cmd = str(active_entry.get("command") or "").strip()
+            entry_args = [str(a) for a in (active_entry.get("args") or [])]
+            entry_env = active_entry.get("env") or {}
+            if isinstance(entry_env, dict):
+                for ek, ev in entry_env.items():
+                    if isinstance(ek, str) and ev is not None:
+                        live_env[ek] = str(ev)
+            srv_cmd = [entry_cmd] + entry_args if entry_cmd else ([RUST_BIN, "--mcp"] if (active_uses_rust and os.path.isfile(RUST_BIN)) else [PYTHON, "-u", SERVER])
+        else:
+            if active_uses_rust and os.path.isfile(RUST_BIN):
+                srv_cmd = [RUST_BIN, "--mcp"]
+                live_env["MEMIR_PYTHON"] = PYTHON
+                live_env["MEMIR_WORKER_PATH"] = WORKER
+                live_env["MEMIR_THREADS"] = "2"
+            else:
+                srv_cmd = [PYTHON, "-u", SERVER]
+            if active_server_mode == "readonly":
+                srv_cmd.append("--readonly")
+            elif active_server_mode == "minimal":
+                srv_cmd.append("--minimal")
         proc = subprocess.Popen(
             srv_cmd,
             stdin=subprocess.PIPE,
@@ -899,6 +1014,7 @@ def do_doctor():
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            env=live_env,
         )
         try:
             def rpc(req_id, method, params=None):
@@ -970,6 +1086,8 @@ def main():
     no_plugin = "--no-plugin" in sys.argv
     uninstall_mode = "--uninstall" in sys.argv
     doctor_mode = "--doctor" in sys.argv
+    force_python = "--python" in sys.argv
+    unsafe_force_eager = "--unsafe-force-eager" in sys.argv
 
     cli_mode, err = parse_tool_loading_cli(sys.argv)
     if err:
@@ -1000,21 +1118,31 @@ def main():
                 existing_entry = ent
                 break
     assessment = assess_host_mcp_pressure()
+    if cli_mode == "eager" and assessment["recommended"] == "lazy" and not unsafe_force_eager:
+        print(
+            "Error: Refusing --eager on heavy MCP host (%s). Antigravity silently evicts eager "
+            "cm_read/py_exec on coding agents under customization_budget.\n"
+            "Use --auto or --lazy instead (or pass --unsafe-force-eager to override)."
+            % "; ".join(assessment["reasons"]),
+            file=sys.stderr,
+        )
+        return 2
     pref_mode, effective_mode, loading_detail = resolve_tool_loading(
         cli_mode,
         existing_entry=existing_entry,
         assessment=assessment,
+        force_eager=unsafe_force_eager,
     )
     server_mode = resolve_server_mode(cli_srv_mode, existing_entry=existing_entry)
 
     print("Python :", PYTHON)
-    print("Server :", SERVER)
+    print("Server :", RUST_BIN if (not force_python and os.path.isfile(RUST_BIN)) else SERVER)
     print("Plugin :", PLUGIN_SRC)
     print("Mode   :", server_mode)
     print("Loading:", loading_detail)
-    print("Exists :", os.path.exists(PYTHON), "/", os.path.exists(SERVER), "/", os.path.isdir(PLUGIN_SRC))
+    print("Exists :", os.path.exists(PYTHON), "/", os.path.exists(SERVER), "/", os.path.isfile(RUST_BIN), "/", os.path.isdir(PLUGIN_SRC))
     print()
-    print(snippet(effective_mode, server_mode=server_mode, guard_opts=guard_opts))
+    print(snippet(effective_mode, server_mode=server_mode, guard_opts=guard_opts, force_python=force_python))
     print()
 
     if not write_mode:
@@ -1032,7 +1160,7 @@ def main():
         return 0
 
     targets = found if found else [default_gemini_cfg]
-    entry = build_entry(effective_mode, server_mode=server_mode, guard_opts=guard_opts)
+    entry = build_entry(effective_mode, server_mode=server_mode, guard_opts=guard_opts, force_python=force_python)
     for path in targets:
         try:
             if os.path.exists(path):

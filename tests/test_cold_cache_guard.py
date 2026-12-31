@@ -390,7 +390,7 @@ class TestColdCacheGuardV141(unittest.TestCase):
         err_msg = r_block["injectSteps"][0]["errorMessage"]["userMessage"]
         self.assertIn("240.0K", err_msg)
         self.assertIn("New Chat", err_msg)
-        self.assertIn("120s", err_msg)
+        self.assertIn("300s", err_msg)
 
         # 2nd-submit bypass within 120s -> passes cleanly with systemMessage == ""!
         r_retry = context_guard.handle_pre_invocation(
@@ -839,7 +839,7 @@ class TestColdCacheGuardV141(unittest.TestCase):
             ],
         )
 
-        # --- Audit #1: Blocked `/compact` or `/clear` MUST NOT overwrite clipboard; real prompt DOES copy ---
+        # --- Audit #1 (v1.5): `/compact` and `/clear` are ALWAYS exempt (never terminated); `/compact` pre-saves handoff ---
         with mock.patch.object(context_guard, "_copy_to_clipboard_best_effort") as m_clip:
             r_cmp = context_guard.handle_pre_invocation(
                 {
@@ -851,18 +851,16 @@ class TestColdCacheGuardV141(unittest.TestCase):
                 },
                 now_ts=now,
             )
-            self.assertEqual(r_cmp.get("terminationBehavior"), "terminate")
+            self.assertNotEqual(r_cmp.get("terminationBehavior"), "terminate")
             m_clip.assert_not_called()
 
             tp_cc_cmp = os.path.join(self.tmp, "cc_compact.jsonl")
             _write_jsonl(tp_cc_cmp, [_make_step(2, now - 400, 5000, 235000, text="Ready.")])
-            blk_cc_cmp = json.loads(
-                claude_code_hook.handle_user_prompt_submit(
-                    {"transcript_path": tp_cc_cmp, "cwd": self.repo, "prompt": "  /clear  "},
-                    now_ts=now,
-                )
+            blk_cc_cmp_raw = claude_code_hook.handle_user_prompt_submit(
+                {"transcript_path": tp_cc_cmp, "cwd": self.repo, "prompt": "  /clear  "},
+                now_ts=now,
             )
-            self.assertEqual(blk_cc_cmp.get("decision"), "block")
+            self.assertEqual(blk_cc_cmp_raw, "")
             m_clip.assert_not_called()
 
             # Fresh cold transcript with a real user prompt -> calls clipboard backup exactly once
@@ -1046,14 +1044,29 @@ class TestColdCacheGuardV141(unittest.TestCase):
         # Mid-turn invocation never soft-warns or blocks
         self.assertNotIn("Idle Cache Risk", _md(_pre(tp_gm, t0 + 900, inv=1)))
 
-        # 3) Gemini, 35m idle -> hard block + handoff with @pending_prompt
+        # 3) Gemini, 35m idle -> 0-token soft-warn + auto pre-save handoff by default (no false-positive terminate!)
         tp_gm2 = os.path.join(self.tmp, "m_gemini2.jsonl")
         _write_jsonl(tp_gm2, [{"type": "USER_INPUT", "content": "go"}, _model_step(7, t0, "gemini-4-neon-high")])
-        with mock.patch.object(context_guard, "_copy_to_clipboard_best_effort"):
-            r_gm_blk = _pre(tp_gm2, t0 + 2100, prompt="resume the refactor please")
-        self.assertEqual(r_gm_blk.get("terminationBehavior"), "terminate")
-        loaded = context_guard.load_recent_handoff(self.repo, now_ts=t0 + 2101)
-        self.assertIn("resume the refactor please", loaded)
+        r_gm_soft = _pre(tp_gm2, t0 + 2100, prompt="resume the refactor please")
+        self.assertNotEqual(r_gm_soft.get("terminationBehavior"), "terminate")
+        self.assertIn("Idle Cache Risk", _md(r_gm_soft))
+        self.assertEqual(r_gm_soft["injectSteps"][0]["systemMessage"]["systemMessage"], "")
+        loaded_soft = context_guard.load_recent_handoff(self.repo, now_ts=t0 + 2101)
+        self.assertIn("@handoff", loaded_soft)
+
+        # 3b) Opt-in `--hard-cold-breaker` hard-pauses Gemini at 35m + saves @pending_prompt
+        saved_hard = dict(context_guard._CLI_OVERRIDES)
+        try:
+            context_guard._apply_cli_overrides(["--hard-cold-breaker"])
+            tp_gm3 = os.path.join(self.tmp, "m_gemini3.jsonl")
+            _write_jsonl(tp_gm3, [{"type": "USER_INPUT", "content": "go"}, _model_step(7, t0, "gemini-4-neon-high")])
+            with mock.patch.object(context_guard, "_copy_to_clipboard_best_effort"):
+                r_gm_blk = _pre(tp_gm3, t0 + 2100, prompt="resume the refactor please")
+            self.assertEqual(r_gm_blk.get("terminationBehavior"), "terminate")
+            loaded = context_guard.load_recent_handoff(self.repo, now_ts=t0 + 2101)
+            self.assertIn("resume the refactor please", loaded)
+        finally:
+            context_guard._CLI_OVERRIDES.update(saved_hard)
 
         # 4) Explicit `--cache-ttl 300` override still blocks Gemini AND Claude at 5m (and disables soft tier)
         saved_overrides = dict(context_guard._CLI_OVERRIDES)

@@ -6,7 +6,7 @@ MCP server chạy cục bộ 0 dependency, kết hợp bản đồ mã nguồn t
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#cài-đặt)
-[![Version 1.4.4](https://img.shields.io/badge/version-1.4.4-2ea44f)](#các-tool-và-helper)
+[![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-2ea44f)](#các-tool-và-helper)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#bảo-mật-và-giới-hạn)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -32,7 +32,7 @@ Chạy qua stdio trên Claude Code, Cursor, Codex, Google Antigravity, Gemini CL
 
 Các phiên code với AI thường chậm và tốn token ở ba chỗ: schema `tools/list` của nhiều MCP server ngốn hàng chục nghìn token ngay trước khi chat bắt đầu, agent chạy vòng lặp grep mù trên repo hàng trăm file, và các lệnh gọi lẻ xả log dài vào lịch sử hội thoại.
 
-`MemIR-MCP` tách riêng đọc và ghi. Agent đọc cấu trúc repo rẻ qua `cm_read` (có cache dedup theo SHA-1 trong phiên để tránh in lại 6 KB khi gọi lặp), rồi gom sửa nhiều file và chạy test vào một lượt `py_exec`. Tầng hook tùy chọn (`v1.4.3+`) bảo vệ trực diện hóa đơn prompt-cache: **Cầu dao Cache Lạnh (`$0.00`)** nhắm vào các khoảng nghỉ dài với TTL theo model (Claude `1h`; Gemini dừng cứng ở `30p` và cảnh báo 0-token từ `5p`, vì cache ngầm của Gemini chỉ best-effort) và chặn các câu hỏi ngắn khi context `>= 180K` (vượt mượt bất kỳ lúc nào bằng dấu `!` đầu câu hoặc gửi lại trong 120s), thông báo desktop ngầm nhắc 90 giây trước TTL đó để kịp bấm Warm `/compact` (tự khôi phục `<= 5.5 KB` ngay tại chỗ để xài tiếp cùng đoạn chat), thẻ cảnh báo 0-token báo khi đổi model hoặc khi vừa ghi config Antigravity (lượt sau sẽ đọc lại toàn bộ prompt không cache), thẻ gợi ý giao việc dài giữa lượt (`>= 8` bước tool ở `>= 120K`, cache còn ấm) cho subagent tái dùng ấm qua `send_message`, **Cổng cách ly GUI/Browser (`>= 120K`)** cảnh báo trước khi chạy `cua-driver`/Playwright trên nền code nặng, và **`session_handoff.ir`** (`<= 4,200 B`, đã lọc secret, tốn `$0.00` token, giữ trọn `@pending_prompt` 1-shot, `@active_files`, 5 prompt gần nhất và kết luận phiên trước trong gói `SessionStart <= 5.5 KB`) giúp bạn mở **New Chat** rồi gõ `.` (`~$0.02`) thay vì mất `~$1.20` gõ `/compact` lạnh.
+`MemIR-MCP` tách riêng đọc và ghi. Agent đọc cấu trúc repo rẻ qua `cm_read` (có cache dedup theo SHA-1 trong phiên để tránh in lại 6 KB khi gọi lặp, kèm engine Rust thuần tùy chọn `rust_memir` cho tốc độ map ấm dưới 1 ms và tìm đa mẫu 1 lượt), rồi gom sửa nhiều file và chạy test vào một lượt `py_exec`. Tầng hook tùy chọn (`v1.5.0+`) bảo vệ trực diện hóa đơn prompt-cache: **Cầu dao Cache Lạnh theo model** mặc định cảnh báo 0-token không chặn + tự lưu `session_handoff.ir` cho Gemini (bật chặn cứng bằng `--hard-cold-breaker`) và dừng cứng chuẩn `1h` cho Claude (vượt bằng `!` hoặc gửi lại trong `300s`; lệnh `/compact`, `/clear`, `/plan` không bao giờ bị chặn), **Cách ly Subagent 2 pha** giữ rác `SessionStart` trên subagent ở `0 B`, thông báo desktop ngầm nhắc trước TTL để kịp bấm Warm `/compact` (tự khôi phục `<= 5.5 KB` ngay tại chỗ), thẻ cảnh báo 0-token báo khi đổi model hoặc ghi config, **Cổng cách ly GUI/Browser (`>= 120K`)** cảnh báo trước khi chạy browser trên nền code nặng, và **`session_handoff.ir`** (`<= 4,200 B`, đã lọc secret, tốn `$0.00` token) giúp bạn mở **New Chat** rồi gõ `.` (`~$0.02`) thay vì tốn phí `/compact` lạnh.
 
 ---
 
@@ -176,6 +176,33 @@ python install_antigravity.py --uninstall                      # Sao lưu config
 ```
 
 `--auto` tự chọn `eager` khi máy cài dưới 8 MCP server và `lazy` (`call_mcp_tool`) khi có từ 8 server trở lên để không vượt `customization_budget`. Mở chat mới hoặc khởi động lại Antigravity sau khi cài.
+
+</details>
+
+### Skills & Plugin Marketplace gốc theo từng công cụ
+
+4 skill đi kèm (`codemode-audit`, `codemode-handoff`, `codemode-prompt`, `codemode-setup`) tuân chuẩn mở [`agentskills.io`](https://agentskills.io/) và có sẵn manifest plugin/marketplace cho Antigravity, Claude Code, Cursor, Codex, Vercel `skills` và Context7:
+
+```bash
+# Vercel skills CLI (xem danh sách hoặc cài lẻ từng skill)
+npx skills add memir-dev/MemIR-MCP --list
+npx skills add memir-dev/MemIR-MCP --skill codemode-audit
+
+# Context7 skills CLI
+npx ctx7 skills install /memir-dev/MemIR-MCP codemode-audit
+
+# Antigravity CLI (cài 4 skill; chạy thêm install_antigravity.py --write --auto để nối MCP + hooks)
+agy plugin install https://github.com/memir-dev/MemIR-MCP
+```
+
+<details>
+<summary>Lệnh cài plugin gốc trên Claude Code, Cursor và Codex</summary>
+
+- **Claude Code:** `/plugin marketplace add memir-dev/MemIR-MCP` sau đó `/plugin install memir-mcp@memir-mcp`
+- **Cursor:** `/add-plugin memir-dev/MemIR-MCP`
+- **OpenAI Codex:** `codex plugin marketplace add memir-dev/MemIR-MCP` sau đó `codex plugin add memir-mcp@memir-mcp`
+
+Các lệnh plugin gốc này cài 4 skill trực tiếp từ nguồn duy nhất `plugin/skills/` (không nhân bản file). Chạy thêm `install_agents.py` (hoặc `install_antigravity.py`) ở trên khi cần nối cả MCP server Python (`server.py`) và lifecycle hooks.
 
 </details>
 

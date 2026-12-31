@@ -1,6 +1,10 @@
 ---
 name: codemode-setup
 description: Install, configure, update, diagnose (--doctor), switch modes (eager, lazy, auto, split, readonly, sandbox), tune Cache Guard TTL/toast/breaker settings, or uninstall MemIR-MCP (code-mode) across Google Antigravity and 10 AI coding hosts (Claude Code, Cursor, Codex, Gemini CLI, Windsurf, OpenCode, VS Code, Claude Desktop, Roo Code). Use whenever the user mentions codemode setup, plugin health check, fixing "tool py_exec is not enabled", switching readonly or sandbox mode, or configuring MemIR-MCP on another IDE/CLI.
+license: MIT
+metadata:
+  author: memir-dev
+  version: "1.5.0"
 ---
 
 # codemode-setup
@@ -42,11 +46,17 @@ Select one clear profile matching the user's goal:
 - **Strict read-only exploration (`348` tokens, `0` exec, `0` repo writes, best for small `flash-lite` models or sensitive audits)**:
   `python -u install_antigravity.py --write --readonly`
 - **In-process CPython audit-hook guardrail (pins file I/O to workspace and blocks subprocess/network/FFI inside `py_exec`)**:
-  `python -u install_antigravity.py --agent claude-code --write --sandbox --workspace-root "<repo_path>"` (via `install_agents.py`)
-- **Custom Cache Guard tuning**:
-  - Override hard cache TTL: `--cache-ttl <seconds>` (omit to keep model-aware defaults: Claude `3600s`, Gemini `1800s` hard + `300s` soft warning).
+  `python -u install_agents.py --agent claude-code --write --sandbox --workspace-root "<repo_path>"`
+- **Native skills & plugin package managers (skills only; run the Python installer above to also register the MCP server and lifecycle hooks)**:
+  - Vercel skills CLI: `npx skills add memir-dev/MemIR-MCP --list`
+  - Antigravity CLI: `agy plugin install https://github.com/memir-dev/MemIR-MCP` (validate local checkout with `agy plugin validate . --strict`)
+  - Claude Code / Cursor / Codex marketplaces: `/plugin marketplace add memir-dev/MemIR-MCP`, `/add-plugin memir-dev/MemIR-MCP`, `codex plugin marketplace add memir-dev/MemIR-MCP`
+- **Custom Cache Guard & MCP App tuning**:
+  - Override hard cache TTL: `--cache-ttl <seconds>` (omit to keep model-aware defaults: Claude `3600s` hard with `300s` bypass, Gemini 0-token soft warning + auto handoff; pass `--hard-cold-breaker` to opt into Gemini hard-pause).
   - Disable Cold-Cache Circuit Breaker or desktop TTL Toast: `--no-cold-breaker` / `--no-toast` (re-enable anytime with `--cold-breaker` / `--toast`).
-  - Disable OS clipboard backup on cold-blocked prompts: set `CODEMODE_NO_CLIPBOARD=1`.
+  - Opt-in MCP App Dashboard server (`audit_app_server.py`, off by default to save an MCP server slot): `--enable-audit-app` / `--no-audit-app`.
+  - Heavy MCP host protection: `--write --eager` refuses to install on `>= 8` MCP servers unless `--unsafe-force-eager` is passed; `--doctor` exits non-zero if eager-eviction risk is active.
+  - Opt-in OS clipboard backup on hard-blocked prompts: set `CODEMODE_CLIPBOARD_BACKUP=1`.
 - **Multi-agent install (`claude-code`, `cursor`, `codex`, `gemini-cli`, `windsurf`, `opencode`, `vscode`, `claude-desktop`, `roo-code`)**:
   Preview first without `--write` (default dry-run), then apply:
   `python -u install_agents.py --agent claude-code --write`

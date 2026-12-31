@@ -1,0 +1,32 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "code-mode",
+  "displayName": "MemIR Code Mode",
+  "version": "1.5.0",
+  "description": "Zero-dependency code intelligence, persistent Python execution, prompt-cache circuit breaker, and context window quota auditor for agent sessions.",
+  "logo": "plugin/assets/logo.svg",
+  "skills": "./plugin/skills",
+  "suggestedPrompts": [
+    "/codemode-prompt Clarify my context with targeted questions without guessing, then compile a self-prompt and execute",
+    "/codemode-audit Audit which files and tool outputs are eating my context window and check cache TTL",
+    "/codemode-handoff Package a zero-loss session handoff or subagent task brief before /compact"
+  ],
+  "author": {
+    "name": "memir-dev",
+    "url": "https://github.com/memir-dev"
+  },
+  "homepage": "https://github.com/memir-dev/MemIR-MCP",
+  "repository": "https://github.com/memir-dev/MemIR-MCP",
+  "license": "MIT",
+  "keywords": [
+    "code-mode",
+    "memir",
+    "mcp",
+    "context-audit",
+    "prompt-cache",
+    "repomap",
+    "token-saver",
+    "prompt-architect",
+    "skills"
+  ]
+}

@@ -6,7 +6,7 @@ Local zero-dependency MCP server combining a read-only ASCII RepoMap (`cm_read`)
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#install)
-[![Version 1.4.4](https://img.shields.io/badge/version-1.4.4-2ea44f)](#tools-and-helpers)
+[![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-2ea44f)](#tools-and-helpers)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#security-and-limits)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -32,7 +32,7 @@ Works over stdio with Claude Code, Cursor, Codex, Google Antigravity, Gemini CLI
 
 Agent sessions usually slow down on three mechanical problems: heavy MCP `tools/list` schemas eating thousands of context tokens before the first prompt, blind grep loops across noisy repositories, and serial tool calls that dump huge logs into chat history.
 
-`MemIR-MCP` splits exploration from execution. The agent reads structure cheaply through `cm_read` (with session-level SHA-1 dedup so repeated reads return a ~150 B stub instead of re-printing 6 KB) and batches multi-file patches plus tests in a single `py_exec` call. Optional lifecycle hooks (`v1.4.3+`) also protect your prompt-cache budget: a `$0.00` **Cold-Cache Circuit Breaker** targets long idle gaps with a model-aware TTL (Claude `1h`; Gemini `30m` hard pause plus a 0-token warning from `5m`, since Gemini implicit caching is best-effort) and pauses accidental 1-line prompts on `>= 180K` context (bypassable anytime with `!` or re-submitting within 120s), a detached desktop toast warns 90s before that TTL so you can Warm `/compact` (`<= 5.5 KB` in-place auto-restore to stay in the same chat), 0-token warning cards flag model switches and Antigravity config writes that force an uncached turn, a delegate hint suggests handing long mid-turn tool loops (`>= 8` steps at `>= 120K`, warm cache) to a warm-reused subagent via `send_message`, a `>= 120K` **GUI/Browser Isolation Gate** warns before running multi-step `cua-driver`/Playwright bursts on heavy code history, and a secret-scrubbed **`session_handoff.ir`** (`<= 4,200 B`, `$0.00` LLM tokens, carrying 1-shot `@pending_prompt`, `@active_files`, 5 recent prompts, and recent outcomes inside a `<= 5.5 KB` `SessionStart` snapshot) lets you open a **New Chat** and type `.` (`~$0.02`) instead of paying `~$1.20` for a cold `/compact`.
+`MemIR-MCP` splits exploration from execution. The agent reads structure cheaply through `cm_read` (with session-level SHA-1 dedup so repeated reads return a ~150 B stub instead of re-printing 6 KB, and an optional native Rust `rust_memir` binary for sub-millisecond warm maps and 1-pass multi-pattern search) and batches multi-file patches plus tests in a single `py_exec` call. Optional lifecycle hooks (`v1.5.0+`) also protect your prompt-cache budget: a model-aware **Cold-Cache Guard** defaults to non-blocking 0-token soft warnings + auto-saved `session_handoff.ir` on Gemini (opt-in `--hard-cold-breaker`) and deterministic `1h` hard-pause on Claude (with `300s` re-submit or `!` bypass; slash commands like `/compact` and `/clear` are never blocked), 2-phase **Subagent Isolation** keeps `SessionStart` snapshots at `0 B` on subagents, a detached desktop toast warns before TTL so you can Warm `/compact` (`<= 5.5 KB` in-place auto-restore), 0-token warning cards flag model switches and config writes, a `>= 120K` **GUI/Browser Isolation Gate** warns before multi-step browser bursts on heavy history, and a secret-scrubbed **`session_handoff.ir`** (`<= 4,200 B`, `$0.00` LLM tokens) lets you open a **New Chat** and type `.` (`~$0.02`) instead of paying for a cold `/compact`.
 
 ---
 
@@ -176,6 +176,33 @@ python install_antigravity.py --uninstall                      # Backs up config
 ```
 
 `--auto` picks `eager` when you have fewer than 8 MCP servers configured and `lazy` (`call_mcp_tool`) at 8 or more, avoiding `customization_budget` eviction. Open a new chat or restart Antigravity after installing.
+
+</details>
+
+### Skills & Native Plugin Marketplaces
+
+The 4 bundled skills (`codemode-audit`, `codemode-handoff`, `codemode-prompt`, `codemode-setup`) follow the open [`agentskills.io`](https://agentskills.io/) layout and ship with native plugin/marketplace manifests for Antigravity, Claude Code, Cursor, Codex, Vercel `skills`, and Context7:
+
+```bash
+# Vercel skills CLI (install one skill or list all 4)
+npx skills add memir-dev/MemIR-MCP --list
+npx skills add memir-dev/MemIR-MCP --skill codemode-audit
+
+# Context7 skills CLI
+npx ctx7 skills install /memir-dev/MemIR-MCP codemode-audit
+
+# Antigravity CLI (installs the 4 skills; run install_antigravity.py --write --auto for MCP + hooks)
+agy plugin install https://github.com/memir-dev/MemIR-MCP
+```
+
+<details>
+<summary>Claude Code, Cursor, and Codex native plugin commands</summary>
+
+- **Claude Code:** `/plugin marketplace add memir-dev/MemIR-MCP` then `/plugin install memir-mcp@memir-mcp`
+- **Cursor:** `/add-plugin memir-dev/MemIR-MCP`
+- **OpenAI Codex:** `codex plugin marketplace add memir-dev/MemIR-MCP` then `codex plugin add memir-mcp@memir-mcp`
+
+These native plugin commands install the 4 bundled skills without duplicating files (`plugin/skills/` is the single source of truth). Run `install_agents.py` (or `install_antigravity.py`) above when you also want to wire the local Python MCP server (`server.py`) and lifecycle hooks.
 
 </details>
 

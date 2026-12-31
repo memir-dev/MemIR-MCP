@@ -1,6 +1,10 @@
 ---
 name: codemode-prompt
 description: Clarify missing requirements with targeted questions without guessing, then compile a compact self-execution prompt contract before acting. Trigger ONLY when the user invokes /codemode-prompt or explicitly asks you to ask clarifying questions first, avoid guessing context, or design a self-prompt before executing.
+license: MIT
+metadata:
+  author: memir-dev
+  version: "1.5.0"
 ---
 
 # codemode-prompt

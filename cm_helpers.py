@@ -773,6 +773,9 @@ def _find_rg_bin():
 def _walk_candidate_files(root_abs, cwd_abs, respect_gitignore=True):
     """Single-walk candidate file collector respecting .gitignore and SKIP_DIRS (0 extra stat storms)."""
     out = []
+    if os.path.isfile(root_abs):
+        name = os.path.basename(root_abs)
+        return [(name, name, _format_output_path(root_abs, cwd_abs), root_abs)]
     git_rels = _git_list_files(root_abs) if respect_gitignore else None
     if git_rels is not None:
         for rel_root in git_rels:

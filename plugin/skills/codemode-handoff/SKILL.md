@@ -1,6 +1,10 @@
 ---
 name: codemode-handoff
 description: Package zero-loss session handoffs before Warm /compact or New Chat, curate persistent architectural facts in .memir/memory.ir, or write compact .memir/tasks/<worker>.md file-pointer specs to delegate long multi-step work to warm-reused subagents at >= 120K context. Use whenever the user asks to save project memory, stay in one chat via Warm /compact, inspect session_handoff.ir, or delegate long tasks to a persistent subagent without bloating the coordinator context.
+license: MIT
+metadata:
+  author: memir-dev
+  version: "1.5.0"
 ---
 
 # codemode-handoff
@@ -29,9 +33,10 @@ Choose the cheaper path to keep working inside the current chat thread:
 
 - **<= 5 steps left or `CRITICAL` work**: Finish the current milestone and run **Warm `/compact`** at `145K-160K` (`~$0.03`). `context_guard.py` automatically restores `<= 5.5 KB` (`memory.ir` + `checkpoint.ir` + `@active_files` + `@recent_prompts` + `@last_outcome`) on the very next turn inside the same chat, while `py_exec` keeps all live RAM variables and `.venv` state.
 - **> 5 non-critical steps left (crunching tests, multi-file batch edits, or broad recon)**:
-  1. Write a self-contained spec (`<= 1.5 KB`, scrubbed of secrets) to `.memir/tasks/<task-slug>.md` (`@goal`, `@files`, `@constraints`, `@output`).
-  2. Pass **only a 2-line file pointer** when invoking the subagent (`"Read .memir/tasks/<task-slug>.md, execute the spec, write details to .memir/tasks/<task-slug>.out.md, and reply with <=8 summary lines."`).
-  3. **Reuse warm, do not kill `invoke_subagent`**: Keep the subagent's `conversation_id` and reuse it via `send_message` across subsequent batches while its context is `< 110K` (`invoke_subagent` threads consume `0` tokens and `0` RAM when idle, whereas spawning a new one pays `~35K` uncached cold-spawn tax). At final completion, only remove persistent `/swarm` daemons or background bash servers and call `py_reset(session="*")` if parallel `py_exec` worker sessions were opened.
+  1. Write a self-contained spec (`<= 1.5 KB`, scrubbed of secrets) to `.memir/tasks/<task-slug>.md` (`@goal`, `@files`, `@constraints`, `@budget: <= 8-12 tool steps`, `@output`). When fanning out parallel tracks, keep scopes non-overlapping (`2-4` tracks max; cap at `2-3` on high-thinking models).
+  2. Pass **only a 2-line file pointer** when invoking the subagent (`"Read .memir/tasks/<task-slug>.md, execute within the step budget, write primary evidence (path:Lstart-Lend + raw check output + Unresolved gaps) to .memir/tasks/<task-slug>.out.md, and reply with a 2-sentence summary plus <=6 bullet lines."`).
+  3. **Primary evidence and straggler guard**: Tell workers to verify claims directly against source files or command outputs (never assumptions) and return partial verified findings plus remaining gaps if they hit the step budget instead of looping. When parallel peers finish and one worker stalls, cancel the straggler and proceed with verified findings rather than stalling the coordinator.
+  4. **Reuse warm, do not kill `invoke_subagent`**: Keep the subagent's `conversation_id` and reuse it via `send_message` across subsequent batches while its context is `< 110K` (`invoke_subagent` threads consume `0` tokens and `0` RAM when idle, whereas spawning a new one pays `~35K` uncached cold-spawn tax). At final completion, only remove persistent `/swarm` daemons or background bash servers and call `py_reset(session="*")` if parallel `py_exec` worker sessions were opened.
 
 ### 3. Curate Durable Project Memory (`.memir/memory.ir`)
 
