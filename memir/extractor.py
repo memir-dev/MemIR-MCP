@@ -739,6 +739,75 @@ def _extract_calls_from_lines(body_lines: List[str]) -> List[str]:
     return calls
 
 
+_HTTP_CLIENT_CALL_RE = re.compile(r"\.(get|post|put|patch|delete)\s*\(\s*$", re.I)
+
+
+def _augment_js_semantic_calls(
+    body_lines: List[str],
+    calls: List[str],
+    irf_tables: List[IRTable],
+    rel_path: str,
+) -> List[str]:
+    """Attach FE `/api/...` route edges and SQL table ops for zero-dep JS/TS fallback parity."""
+    if not body_lines:
+        return calls
+    code_only = [
+        ln for ln in body_lines
+        if ln and ln.lstrip()[:2] not in ("//", "/*") and not ln.lstrip().startswith("*")
+    ]
+    if not code_only:
+        return calls
+    body_txt = "\n".join(code_only)
+    has_api = "/api/" in body_txt
+    up = body_txt.upper()
+    has_sql = any(k in up for k in ("CREATE TABLE", "INSERT ", "UPDATE ", "DELETE FROM", "SELECT "))
+    if not has_api and not has_sql:
+        return calls
+
+    from .ts_extractor import (
+        _API_PATH_RE,
+        _HTTP_METHOD_RE,
+        _extract_sql_ops_from_text,
+        _normalize_api_path,
+    )
+
+    seen = set(calls)
+
+    def _add(tok: str) -> None:
+        if tok and tok not in seen:
+            seen.add(tok)
+            calls.append(tok)
+
+    if has_api:
+        for m in _API_PATH_RE.finditer(body_txt):
+            norm_p = _normalize_api_path(m.group(1))
+            prefix = body_txt[max(0, m.start() - 40):m.start()]
+            suffix = body_txt[m.end():min(len(body_txt), m.end() + 160)]
+            meth = ""
+            cm = _HTTP_CLIENT_CALL_RE.search(prefix)
+            if cm:
+                meth = cm.group(1).upper()
+            else:
+                mm = _HTTP_METHOD_RE.search(suffix)
+                if mm:
+                    meth = mm.group(1).upper()
+            if meth:
+                _add("@route:%s:%s" % (meth, norm_p))
+            _add("@route:ANY:%s" % norm_p)
+
+    if has_sql:
+        tables_seen = {t.name for t in irf_tables}
+        created, written, read_t = _extract_sql_ops_from_text(body_txt)
+        for kind, names in (("create", created), ("write", written), ("read", read_t)):
+            for tb in names:
+                _add("@sql:%s:%s" % (kind, tb))
+                if tb not in tables_seen:
+                    tables_seen.add(tb)
+                    irf_tables.append(IRTable(name=tb, fields=[], rel_path=rel_path))
+
+    return calls
+
+
 def _strip_balanced_angles(sig: str) -> str:
     """Collapse balanced TS generic `<...>` segments (skipping `=>`, `<=`) in O(N) so regexes match nested generics."""
     if "<" not in sig:
@@ -1230,6 +1299,7 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
             handler_label = "%s %s" % (meth, rpath)
             irf.routes.append(IRRoute(method=meth, path=rpath, rel_path=rel_path, start_line=lineno, end_line=rend, handler=handler_label))
             rcalls = _extract_calls_from_lines(lines[idx:rend])
+            _augment_js_semantic_calls(lines[idx:rend], rcalls, irf.tables, rel_path)
             safe_path = rpath.replace(":", "$")
             irf.symbols.append(IRSymbol(
                 sym_id="",
@@ -1383,7 +1453,18 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
                 fend, _ = _find_js_end(lines, idx, is_arrow=is_arrow_decl)
                 body = lines[idx:fend]
                 doc = _leading_doc_comment(lines, idx, lang=lang)
-                calls = _extract_calls_from_lines(lines[sig_end + 1:fend])
+                call_lines = list(lines[sig_end + 1:fend])
+                sig_ln = lines[sig_end] if sig_end < len(lines) else ""
+                if "=>" in sig_ln:
+                    tail = sig_ln.split("=>", 1)[1].strip()
+                    if tail and tail != "{":
+                        call_lines.insert(0, tail)
+                elif "{" in sig_ln:
+                    tail = sig_ln.split("{", 1)[1].strip()
+                    if tail:
+                        call_lines.insert(0, tail)
+                calls = _extract_calls_from_lines(call_lines)
+                _augment_js_semantic_calls(call_lines, calls, irf.tables, rel_path)
                 if lang in ("jsx", "tsx") and fname[0].isupper() and ("<" in "\n".join(body) and "/>" in "\n".join(body)):
                     irf.uis.append(IRUI(name=fname, props=fargs[:40], intent=doc, rel_path=rel_path))
                 irf.symbols.append(IRSymbol(
@@ -1482,6 +1563,7 @@ def _extract_js_ts(rel_path: str, text: str, lang: str) -> IRFile:
                     if tail:
                         call_lines.insert(0, tail)
                 calls = _extract_calls_from_lines(call_lines)
+                _augment_js_semantic_calls(call_lines, calls, irf.tables, rel_path)
                 irf.symbols.append(IRSymbol(
                     sym_id="",
                     local_key="%s.%s" % (cur_class, mname),

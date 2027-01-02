@@ -215,32 +215,42 @@ class TestMemIRv150HybridAST(unittest.TestCase):
 
     def test_02_express_routes_callers_no_ternary_bug_sql_tables_and_trace(self):
         self._build_fullstack_fixture()
-        callers = memir.find_callers(str(self.repo), "sanitizeSubmissionForStudent")
-        self.assertIn("POST /api/submissions", callers, callers)
-        self.assertIn("GET /api/submissions/:id", callers, callers)
-        self.assertIn("server/queue.cjs", callers, callers)
-        self.assertIn("tests/contest-policy.test.cjs", callers, callers)
-        self.assertNotIn("attr: sub.sanitizeSubmissionForStudent", callers, callers)
+        for disable_ts in ("0", "1"):
+            old = os.environ.get("MEMIR_DISABLE_TREESITTER")
+            os.environ["MEMIR_DISABLE_TREESITTER"] = disable_ts
+            memir.clear_parse_cache()
+            try:
+                callers = memir.find_callers(str(self.repo), "sanitizeSubmissionForStudent")
+                self.assertIn("POST /api/submissions", callers, f"disable_ts={disable_ts}\n{callers}")
+                self.assertIn("GET /api/submissions/:id", callers, f"disable_ts={disable_ts}\n{callers}")
+                self.assertIn("server/queue.cjs", callers, f"disable_ts={disable_ts}\n{callers}")
+                self.assertIn("tests/contest-policy.test.cjs", callers, f"disable_ts={disable_ts}\n{callers}")
+                self.assertNotIn("attr: sub.sanitizeSubmissionForStudent", callers, callers)
 
-        # Forward trace from UI handleSubmitCode should cross FE -> Express -> Adapter -> Repo -> SQL & Queue -> Judge
-        tr = memir.trace_flow(str(self.repo), "handleSubmitCode")
-        self.assertIn("POST /api/submissions", tr, tr)
-        self.assertIn("pgAdapter:PgAdapter.createSubmission", tr, tr)
-        self.assertIn("submissions:createSubmission", tr, tr)
-        self.assertIn("submissions", tr, tr)
-        self.assertIn("queue:SubmissionQueue.enqueue", tr, tr)
-        self.assertIn("judge:Judge.gradeSubmission", tr, tr)
+                # Forward trace from UI handleSubmitCode should cross FE -> Express -> Adapter -> Repo -> SQL & Queue -> Judge
+                tr = memir.trace_flow(str(self.repo), "handleSubmitCode")
+                self.assertIn("POST /api/submissions", tr, f"disable_ts={disable_ts}\n{tr}")
+                self.assertIn("pgAdapter:PgAdapter.createSubmission", tr, f"disable_ts={disable_ts}\n{tr}")
+                self.assertIn("submissions:createSubmission", tr, f"disable_ts={disable_ts}\n{tr}")
+                self.assertIn("submissions", tr, f"disable_ts={disable_ts}\n{tr}")
+                self.assertIn("queue:SubmissionQueue.enqueue", tr, f"disable_ts={disable_ts}\n{tr}")
+                self.assertIn("judge:Judge.gradeSubmission", tr, f"disable_ts={disable_ts}\n{tr}")
 
-        # Shortest path between UI submit and SQL table / repo
-        path_txt = memir.trace_flow(str(self.repo), "handleSubmitCode", "submissions:createSubmission")
-        self.assertIn("POST /api/submissions", path_txt, path_txt)
-        self.assertIn("pgAdapter:PgAdapter.createSubmission", path_txt, path_txt)
-        self.assertIn("submissions:createSubmission", path_txt, path_txt)
+                # Shortest path between UI submit and SQL table / repo
+                path_txt = memir.trace_flow(str(self.repo), "handleSubmitCode", "submissions:createSubmission")
+                self.assertIn("POST /api/submissions", path_txt, f"disable_ts={disable_ts}\n{path_txt}")
+                self.assertIn("pgAdapter:PgAdapter.createSubmission", path_txt, f"disable_ts={disable_ts}\n{path_txt}")
+                self.assertIn("submissions:createSubmission", path_txt, f"disable_ts={disable_ts}\n{path_txt}")
 
-        # Explain symbol
-        exp = memir.explain_symbol(str(self.repo), "sanitizeSubmissionForStudent")
-        self.assertIn("server/serializers.cjs", exp, exp)
-        self.assertIn("queue:SubmissionQueue.handleSubmission", exp, exp)
+                # Explain symbol
+                exp = memir.explain_symbol(str(self.repo), "sanitizeSubmissionForStudent")
+                self.assertIn("server/serializers.cjs", exp, f"disable_ts={disable_ts}\n{exp}")
+                self.assertIn("queue:SubmissionQueue.handleSubmission", exp, f"disable_ts={disable_ts}\n{exp}")
+            finally:
+                if old is None:
+                    os.environ.pop("MEMIR_DISABLE_TREESITTER", None)
+                else:
+                    os.environ["MEMIR_DISABLE_TREESITTER"] = old
 
     def test_03_bm25_multiterm_query_and_trap_unmatched_terms(self):
         self._build_fullstack_fixture()

@@ -355,6 +355,33 @@ class TestProducerGeneratedConfigAndHostPolicy(unittest.TestCase):
             self.assertIn(".memir-mcp", txt)
             self.assertTrue(os.path.isfile(os.path.join(codex_home, ".memir-mcp", "bin", host_policy.rust_binary_name())))
 
+    def test_07_posix_temp_subdirs_allowed_and_quoted_posix_paths(self):
+        from unittest import mock
+
+        # Quoted POSIX paths under /tmp and /var/folders (Linux/macOS temp runners) must extract cleanly
+        for sample in (
+            'inspect "/tmp/memir_ci/My Projects/Demo App/src/main.ts"',
+            'inspect "/var/folders/ab/cd/T/My Projects/Demo App/src/main.ts"',
+            'inspect "/private/tmp/work dir/app.py"',
+        ):
+            cands = host_policy.extract_candidate_paths(sample)
+            self.assertTrue(cands, "Expected candidate path extracted from: %s" % sample)
+            self.assertIn(" ", cands[0])
+
+        # Under POSIX rules, /tmp and /var roots are blocked exactly, while project subdirs under /tmp & /var/folders are allowed
+        import posixpath
+
+        with mock.patch.object(host_policy.os, "name", "posix"), \
+             mock.patch.object(host_policy.os, "path", posixpath), \
+             mock.patch.object(host_policy.os, "sep", "/"):
+            self.assertTrue(host_policy.is_non_project_dir("/tmp", home="/home/runner"))
+            self.assertTrue(host_policy.is_non_project_dir("/private/tmp", home="/Users/runner"))
+            self.assertTrue(host_policy.is_non_project_dir("/etc/nginx", home="/home/runner"))
+            self.assertTrue(host_policy.is_non_project_dir("/var/log/syslog", home="/home/runner"))
+            self.assertFalse(host_policy.is_non_project_dir("/tmp/tmp_demo_repo", home="/home/runner"))
+            self.assertFalse(host_policy.is_non_project_dir("/private/tmp/tmp_demo_repo", home="/Users/runner"))
+            self.assertFalse(host_policy.is_non_project_dir("/var/folders/xx/yy/T/tmp_demo_repo", home="/Users/runner"))
+
 
 if __name__ == "__main__":
     unittest.main()

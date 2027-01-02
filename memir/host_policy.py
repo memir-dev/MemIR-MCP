@@ -16,7 +16,7 @@ import shutil
 import time
 from urllib.parse import unquote
 
-DEFAULT_VERSION = "1.5.0"
+DEFAULT_VERSION = "1.5.1"
 
 PROJECT_MARKERS = (
     ".git",
@@ -32,11 +32,11 @@ PROJECT_MARKERS = (
 # Quote-first extractors capture Windows/POSIX paths containing spaces before unquoted fallback.
 _QUOTED_WIN_PATH_RE = re.compile(r"""["']([A-Za-z]:[\\/][^"'\r\n<>|*?]+)["']""")
 _QUOTED_POSIX_PATH_RE = re.compile(
-    r"""["'](/(?:Users|home|workspace|workspaces|projects|repos|srv|opt|mnt)/[^"'\r\n<>|*?]+)["']"""
+    r"""["'](/(?:Users|home|workspace|workspaces|projects|repos|srv|opt|mnt|tmp|private|var)/[^"'\r\n<>|*?]+)["']"""
 )
 _FILE_URI_RE = re.compile(r"""file:///([A-Za-z]:/[^\s"'`<>|*?]+|/[^\s"'`<>|*?]+)""")
 _UNQUOTED_ABS_PATH_RE = re.compile(
-    r"""(?:[A-Za-z]:[\\/][^\s"'`<>|*?]+|(?<![A-Za-z0-9_])/(?:Users|home|workspace|workspaces|projects|repos|srv|opt|var|mnt)/[^\s"'`<>|*?]+)"""
+    r"""(?:[A-Za-z]:[\\/][^\s"'`<>|*?]+|(?<![A-Za-z0-9_])/(?:Users|home|workspace|workspaces|projects|repos|srv|opt|var|tmp|private|mnt)/[^\s"'`<>|*?]+)"""
 )
 
 
@@ -114,9 +114,6 @@ def is_non_project_dir(path, home=None):
         os.environ.get("TEMP", ""),
         os.environ.get("TMP", ""),
     ]
-    for blk in exact_blocks:
-        if blk and norm == _norm(blk):
-            return True
     # Prefix blocks for OS/runtime/IDE internals
     prefix_blocks = [
         os.path.join(home_abs, ".gemini"),
@@ -134,7 +131,36 @@ def is_non_project_dir(path, home=None):
             ]
         )
     else:
-        prefix_blocks.extend(["/tmp", "/private/tmp", "/var", "/etc", "/usr", "/proc", "/sys"])
+        exact_blocks.extend(
+            [
+                "/tmp",
+                "/private/tmp",
+                "/var/tmp",
+                "/private/var/tmp",
+                "/var",
+                "/private/var",
+                os.environ.get("TMPDIR", ""),
+            ]
+        )
+        prefix_blocks.extend(
+            [
+                "/etc",
+                "/usr",
+                "/proc",
+                "/sys",
+                "/System",
+                "/Library",
+                "/bin",
+                "/sbin",
+                "/var/log",
+                "/var/run",
+                "/var/lib",
+                "/var/cache",
+            ]
+        )
+    for blk in exact_blocks:
+        if blk and norm == _norm(blk):
+            return True
     for pref in prefix_blocks:
         if not pref:
             continue
