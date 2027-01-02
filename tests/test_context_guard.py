@@ -722,8 +722,10 @@ class TestContextGuardAndCache(unittest.TestCase):
                     self.fail("server closed stdout: " + proc.stderr.read())
                 return json.loads(line)
 
+            from memir import host_policy as _hp
+
             init = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e"}})
-            self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.4")
+            self.assertEqual(init["result"]["serverInfo"]["version"], _hp.get_version())
 
             # E2E 3 consecutive cm_read(op="slices") >= 1500B: 1=FULL, 2=STUB, 3=FULL (2nd-hit auto-heal)
             s_args = {"op": "slices", "cwd": self.repo, "ranges": ["src/big_module.py:1-120"]}

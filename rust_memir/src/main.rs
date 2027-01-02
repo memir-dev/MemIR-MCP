@@ -3,6 +3,8 @@ mod extract;
 mod graph;
 mod mcp;
 mod ops;
+#[cfg(test)]
+mod props_tests;
 mod types;
 mod worker;
 
@@ -32,9 +34,10 @@ fn init_bounded_rayon() {
 fn main() {
     init_bounded_rayon();
     let args: Vec<String> = env::args().skip(1).collect();
-    // Parse global server flags (`--workspace-root`, `--sandbox`) before deciding MCP vs CLI subcommand
+    // Parse global server flags (`--workspace-root`, `--sandbox`, `--guard`, `--mode`) before deciding MCP vs CLI subcommand
     let mut i = 0usize;
     let mut positional: Vec<String> = Vec::new();
+    let mut explicit_mode: Option<ServerMode> = None;
     while i < args.len() {
         let a = &args[i];
         if a == "--workspace-root" && i + 1 < args.len() {
@@ -50,6 +53,34 @@ fn main() {
             if !v.is_empty() {
                 env::set_var("CODEMODE_WORKSPACE_ROOT", v);
             }
+            i += 1;
+            continue;
+        }
+        if a == "--mode" && i + 1 < args.len() {
+            match args[i + 1].trim().to_ascii_lowercase().as_str() {
+                "readonly" => explicit_mode = Some(ServerMode::ReadOnly),
+                "minimal" => explicit_mode = Some(ServerMode::Minimal),
+                "split" => explicit_mode = Some(ServerMode::Split),
+                _ => {}
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--mode=") {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "readonly" => explicit_mode = Some(ServerMode::ReadOnly),
+                "minimal" => explicit_mode = Some(ServerMode::Minimal),
+                "split" => explicit_mode = Some(ServerMode::Split),
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--guard" && i + 1 < args.len() {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--guard=") {
             i += 1;
             continue;
         }
@@ -74,100 +105,102 @@ fn main() {
     }
 
     if positional.is_empty() {
-        let mode = if args.iter().any(|a| a == "--readonly") {
-            ServerMode::ReadOnly
-        } else if args.iter().any(|a| a == "--minimal") {
-            ServerMode::Minimal
-        } else {
-            ServerMode::Split
-        };
+        let mode = explicit_mode.unwrap_or_else(|| {
+            if args.iter().any(|a| a == "--readonly") {
+                ServerMode::ReadOnly
+            } else if args.iter().any(|a| a == "--minimal") {
+                ServerMode::Minimal
+            } else {
+                ServerMode::Split
+            }
+        });
         std::process::exit(mcp::run_mcp_stdio(mode));
     }
 
     let mut cache = EngineCache::new();
-    match args[0].as_str() {
+    match positional[0].as_str() {
         "map" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let (query, cap) = match args.get(2) {
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let (query, cap) = match positional.get(2) {
                 Some(a2) if a2.parse::<usize>().is_ok() => (None, a2.parse().unwrap_or(DEFAULT_MAX_CHARS)),
                 Some(a2) => (
                     if a2.is_empty() { None } else { Some(a2.as_str()) },
-                    args.get(3).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_MAX_CHARS),
+                    positional.get(3).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_MAX_CHARS),
                 ),
                 None => (None, DEFAULT_MAX_CHARS),
             };
             print!("{}", map_cached(&mut cache, root, &[], query, false, cap));
         }
         "callers" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let tgt = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let tgt = positional.get(2).map(|s| s.as_str()).unwrap_or("");
             let doc = get_or_extract(&mut cache, root);
             print!("{}", find_callers_text(&doc, tgt, DEFAULT_MAX_CHARS));
         }
         "impact" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let tgt = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let tgt = positional.get(2).map(|s| s.as_str()).unwrap_or("");
             let doc = get_or_extract(&mut cache, root);
             print!("{}", find_impact_text(&doc, tgt, DEFAULT_MAX_CHARS));
         }
         "explain" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let tgt = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let tgt = positional.get(2).map(|s| s.as_str()).unwrap_or("");
             let doc = get_or_extract(&mut cache, root);
             print!("{}", explain_symbol(&doc, tgt, DEFAULT_MAX_CHARS));
         }
         "trace" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let start = args.get(2).map(|s| s.as_str()).unwrap_or("");
-            let end = args.get(3).map(|s| s.as_str());
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let start = positional.get(2).map(|s| s.as_str()).unwrap_or("");
+            let end = positional.get(3).map(|s| s.as_str());
             let doc = get_or_extract(&mut cache, root);
             print!("{}", trace_flow(&doc, start, end, 6));
         }
         "importers" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let tgt = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let tgt = positional.get(2).map(|s| s.as_str()).unwrap_or("");
             let doc = get_or_extract(&mut cache, root);
             print!("{}", find_importers_text(&doc, tgt, DEFAULT_MAX_CHARS));
         }
         "tests" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let tgt = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let tgt = positional.get(2).map(|s| s.as_str()).unwrap_or("");
             let doc = get_or_extract(&mut cache, root);
             print!("{}", find_tests_text(&doc, tgt, DEFAULT_MAX_CHARS));
         }
         "arch" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let focus = args.get(2).map(|s| s.as_str()).unwrap_or("all");
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let focus = positional.get(2).map(|s| s.as_str()).unwrap_or("all");
             let doc = get_or_extract(&mut cache, root);
             print!("{}", analyze_architecture(&doc, focus, DEFAULT_MAX_CHARS));
         }
         "search" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let pat = args.get(2).map(|s| s.as_str()).unwrap_or("def ");
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let pat = positional.get(2).map(|s| s.as_str()).unwrap_or("def ");
             print!("{}", batch_search(root, &[pat.to_string()], &[], 40, DEFAULT_MAX_CHARS));
         }
         "outline" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let paths = if args.len() > 2 { args[2..].to_vec() } else { Vec::new() };
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let paths = if positional.len() > 2 { positional[2..].to_vec() } else { Vec::new() };
             print!("{}", outline_files(root, &paths, DEFAULT_MAX_CHARS));
         }
         "slices" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            let specs = if args.len() > 2 { args[2..].to_vec() } else { Vec::new() };
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let specs = if positional.len() > 2 { positional[2..].to_vec() } else { Vec::new() };
             print!("{}", slice_targets(&mut cache, root, &specs, DEFAULT_MAX_CHARS));
         }
         "diff" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
             print!("{}", git_diff_summary(root, "HEAD", &[], false, false, DEFAULT_MAX_CHARS));
         }
         "dump-symbols" => {
-            let root = args.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let root = positional.get(1).map(|s| s.as_str()).unwrap_or(".");
             let doc = get_or_extract(&mut cache, root);
             print!("{}", dump_symbols_json(&doc));
         }
         "hook-tail" => {
-            let path = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let cap = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(262_144);
+            let path = positional.get(1).map(|s| s.as_str()).unwrap_or("");
+            let cap = positional.get(2).and_then(|s| s.parse().ok()).unwrap_or(262_144);
             print!("{}", run_hook_tail(path, cap));
         }
         _ => {
@@ -449,5 +482,151 @@ return RosterSkillService
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(!is_err);
         assert!(sliced.len() <= 9000, "Expected slices clamped <= 9000B, got {}B", sliced.len());
+    }
+
+    #[test]
+    fn test_per_slice_dedup_partial_and_subset_overlap() {
+        let tmp = std::env::temp_dir().join(format!("memir_slice_dedup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(tmp.join("src"));
+        let auth_body: String = (1..=80)
+            .map(|i| format!("export function authCheck_{i:02}(token: string) {{ return token.length > {i}; }}\n"))
+            .collect();
+        let mw_body: String = (1..=50)
+            .map(|i| format!("export const middlewareRule_{i:02} = 'rule_value_for_request_validation_{i:02}';\n"))
+            .collect();
+        let extra_body: String = (1..=45)
+            .map(|i| format!("export const extraConfig_{i:02} = 'extra_payload_line_content_{i:02}';\n"))
+            .collect();
+        std::fs::write(tmp.join("src/auth.ts"), &auth_body).unwrap();
+        std::fs::write(tmp.join("src/middleware.ts"), &mw_body).unwrap();
+        std::fs::write(tmp.join("src/extra.ts"), &extra_body).unwrap();
+
+        let mut cache = EngineCache::new();
+        let mut sess = mcp::McpSessionState::new();
+        let cwd = Some(tmp.to_string_lossy().to_string());
+
+        // 1. Read two slices together
+        let (r1, err1) = mcp::dispatch_cm_read_with_session(
+            mcp::CmReadArgs {
+                op: "slices".to_string(),
+                cwd: cwd.clone(),
+                ranges: Some(vec!["src/auth.ts:10-40".to_string(), "src/middleware.ts:1-35".to_string()]),
+                ..Default::default()
+            },
+            &mut cache,
+            &mut sess,
+        );
+        assert!(!err1);
+        assert!(r1.contains("authCheck_10") && r1.contains("middlewareRule_01"), "r1:\n{}", r1);
+
+        // 2. Re-request ONLY ONE slice from the earlier batch -> MUST dedup to compact stub!
+        let (r2, err2) = mcp::dispatch_cm_read_with_session(
+            mcp::CmReadArgs {
+                op: "slices".to_string(),
+                cwd: cwd.clone(),
+                ranges: Some(vec!["src/auth.ts:10-40".to_string()]),
+                ..Default::default()
+            },
+            &mut cache,
+            &mut sess,
+        );
+        assert!(!err2);
+        assert!(r2.contains("[cm_read unchanged | slice src/auth.ts:L10-L40"), "Expected per-slice dedup stub, got:\n{}", r2);
+        assert!(r2.len() < 220, "Expected tiny stub, got {}B", r2.len());
+
+        // 3. Immediate re-request of same slice -> auto-heals to full output
+        let (r3, err3) = mcp::dispatch_cm_read_with_session(
+            mcp::CmReadArgs {
+                op: "slices".to_string(),
+                cwd: cwd.clone(),
+                ranges: Some(vec!["src/auth.ts:10-40".to_string()]),
+                ..Default::default()
+            },
+            &mut cache,
+            &mut sess,
+        );
+        assert!(!err3);
+        assert!(r3.contains("authCheck_10") && !r3.contains("[cm_read unchanged"), "Expected auto-heal full output:\n{}", r3);
+
+        // 4. Subset range strictly inside already-read L10-L40 -> dedups to stub!
+        let (r4, err4) = mcp::dispatch_cm_read_with_session(
+            mcp::CmReadArgs {
+                op: "slices".to_string(),
+                cwd: cwd.clone(),
+                ranges: Some(vec!["src/auth.ts:15-35".to_string()]),
+                ..Default::default()
+            },
+            &mut cache,
+            &mut sess,
+        );
+        assert!(!err4);
+        assert!(r4.contains("[cm_read unchanged | slice src/auth.ts:L15-L35"), "Expected subset overlap dedup, got:\n{}", r4);
+
+        // 5. Mixed batch: unchanged slice stubbed + brand-new slice returned full
+        let (r5, err5) = mcp::dispatch_cm_read_with_session(
+            mcp::CmReadArgs {
+                op: "slices".to_string(),
+                cwd,
+                ranges: Some(vec!["src/auth.ts:10-40".to_string(), "src/extra.ts:1-30".to_string()]),
+                ..Default::default()
+            },
+            &mut cache,
+            &mut sess,
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(!err5);
+        assert!(r5.contains("[cm_read unchanged | slice src/auth.ts:L10-L40"), "Expected auth stub in mixed batch:\n{}", r5);
+        assert!(r5.contains("extraConfig_01"), "Expected new slice full in mixed batch:\n{}", r5);
+    }
+
+    #[test]
+    fn test_nextjs_app_router_hop2_no_cross_route_collision_and_search_hint() {
+        let tmp = std::env::temp_dir().join(format!("memir_next_hop2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src/lib")).unwrap();
+        std::fs::create_dir_all(tmp.join("src/app/api/events")).unwrap();
+        std::fs::create_dir_all(tmp.join("src/app/api/health")).unwrap();
+        std::fs::create_dir_all(tmp.join("tests")).unwrap();
+
+        std::fs::write(
+            tmp.join("src/lib/sse.ts"),
+            "export function createSseResponse(stream: unknown) {\n  return new Response(String(stream));\n}\n",
+        ).unwrap();
+        std::fs::write(
+            tmp.join("src/app/api/events/route.ts"),
+            "import { createSseResponse } from '@/lib/sse';\nexport async function GET() {\n  return createSseResponse('events');\n}\n",
+        ).unwrap();
+        std::fs::write(
+            tmp.join("src/app/api/health/route.ts"),
+            "export async function GET() {\n  return { ok: true };\n}\n",
+        ).unwrap();
+        std::fs::write(
+            tmp.join("tests/events.test.ts"),
+            "import { GET } from '@/app/api/events/route';\nexport async function testEvents() {\n  return await GET();\n}\n",
+        ).unwrap();
+        std::fs::write(
+            tmp.join("tests/health-and-schema.test.ts"),
+            "import { GET } from '@/app/api/health/route';\nexport async function testHealth() {\n  return await GET();\n}\n",
+        ).unwrap();
+
+        let mut cache = EngineCache::new();
+        let doc = graph::get_or_extract(&mut cache, &tmp.to_string_lossy());
+        let impact = find_impact_text(&doc, "createSseResponse", 8000);
+        assert!(impact.contains("src/app/api/events/route.ts"), "Expected events route in hop1:\n{}", impact);
+        assert!(impact.contains("tests/events.test.ts"), "Expected events test in hop2:\n{}", impact);
+        assert!(!impact.contains("health-and-schema.test.ts"), "Unrelated health test leaked into SSE hop2:\n{}", impact);
+        assert!(!impact.contains("api/health/route.ts"), "Unrelated health route leaked into SSE impact:\n{}", impact);
+
+        // Also verify batch_search appends compact slices next-step hint
+        let srch = ops::batch_search(
+            &tmp.to_string_lossy(),
+            &["text:createSseResponse".to_string()],
+            &[],
+            20,
+            8800,
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(srch.contains("# next: cm_read(op=\"slices\""), "Expected slices hint in search output:\n{}", srch);
     }
 }

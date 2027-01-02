@@ -403,6 +403,7 @@ def audit_transcript(transcript_path, ws_dir=None, top_n=10, now_ts=None):
     sum_out = 0
     total_tool_output_bytes = 0
     cold_misses = []
+    eviction_errors = 0
 
     try:
         with open(tp, "r", encoding="utf-8-sig", errors="replace") as fh:
@@ -418,6 +419,8 @@ def audit_transcript(transcript_path, ws_dir=None, top_n=10, now_ts=None):
                     continue
 
                 stype = str(obj.get("type") or "").upper()
+                if stype not in ("USER_INPUT", "USER") and "is not enabled for server code-mode" in raw_line:
+                    eviction_errors += 1
                 ts = context_guard._parse_iso_ts(obj.get("created_at") or obj.get("timestamp"))
                 m = context_guard._extract_model(obj) if hasattr(context_guard, "_extract_model") else str(obj.get("model") or "")
                 if m:
@@ -727,6 +730,7 @@ def audit_transcript(transcript_path, ws_dir=None, top_n=10, now_ts=None):
         "cold_cache_miss_count": len(cold_misses),
         "memir_calls": total_memir_calls,
         "raw_read_calls": total_raw_read_calls,
+        "eviction_errors": eviction_errors,
         "top_file_hogs": ranked_files[:top_n],
         "top_tool_hogs": ranked_tools[: min(top_n, 8)],
     }
@@ -875,39 +879,62 @@ def audit_workspace(ws_dir, top_n=10):
 
     def _inspect_shortlist(shortlist, is_source_group):
         out = []
+        demoted = []
         for sz, rel, fp, is_lock, _is_src in shortlist:
             lines, is_bin = _count_lines_fast(fp)
             if is_bin:
                 continue
             est_tok = _est_tokens_from_bytes(sz)
             truncates = lines > READ_FILE_LINE_LIMIT or sz > READ_FILE_BYTE_LIMIT
+            low_rel = rel.lower()
+            _, ext = os.path.splitext(low_rel)
+            avg_bpl = float(sz) / float(max(lines, 1))
+            is_minified = (
+                (sz > 50_000 and avg_bpl > 500.0)
+                or (".min." in low_rel)
+                or (".bundle." in low_rel)
+                or (ext in (".html", ".htm", ".svg") and sz > 100_000 and lines < 80)
+            )
             if is_lock:
                 rec_cmd = "skip raw read (lockfile); use cm_read(op='diff', stat_only=True)"
+                cat = "data"
+            elif is_minified:
+                rec_cmd = "skip outline/raw read (minified/embedded ~%d B/L); use cm_read(op='search')" % int(avg_bpl)
+                cat = "minified"
             elif not is_source_group:
                 rec_cmd = (
                     "cm_read(op='slices', ranges=['%s:1-80'])  # sample data" % rel
                     if truncates
                     else "cm_read(op='slices', ranges=['%s:1-80'])" % rel
                 )
+                cat = "data"
             elif lines >= 800:
                 rec_cmd = "cm_read(op='map', paths=['%s'])  # section map" % rel
+                cat = "source"
             else:
                 rec_cmd = "cm_read(op='outline', paths=['%s'])" % rel
-            out.append({
+                cat = "source"
+            item = {
                 "path": rel,
                 "bytes": sz,
                 "lines": lines,
                 "est_full_read_tokens": est_tok,
                 "exceeds_read_file_cap": truncates,
                 "is_lockfile": is_lock,
-                "category": "source" if is_source_group else "data",
+                "is_minified": is_minified,
+                "category": cat,
                 "recommended": rec_cmd,
-            })
-        return out
+            }
+            if is_source_group and is_minified:
+                demoted.append(item)
+            else:
+                out.append(item)
+        return out, demoted
 
-    heavy_source_files = _inspect_shortlist(source_shortlist, True)
+    heavy_source_files, demoted_minified = _inspect_shortlist(source_shortlist, True)
     heavy_source_files.sort(key=lambda r: -r["bytes"])
-    heavy_data_files = _inspect_shortlist(data_shortlist, False)
+    heavy_data_files, _ = _inspect_shortlist(data_shortlist, False)
+    heavy_data_files.extend(demoted_minified)
     heavy_data_files.sort(key=lambda r: (1 if r["is_lockfile"] else 0, -r["bytes"]))
 
     handoff_preview = context_guard.load_recent_handoff(real_ws)
@@ -925,6 +952,17 @@ def audit_workspace(ws_dir, top_n=10):
         "heavy_repo_files": heavy_source_files[:top_n],
         "heavy_data_files": heavy_data_files[:top_n],
     }
+
+
+def _detect_live_codemode_loading():
+    """Inspect live Antigravity `mcp_config.json` via shared host_policy (canonical schema + plugin pressure)."""
+    try:
+        from memir import host_policy as _hp
+
+        st = _hp.read_codemode_mcp_state()
+        return st["mode"], st["server_count"]
+    except Exception:
+        return "unknown", 0
 
 
 def _build_recommendations(sess, ws):
@@ -976,12 +1014,28 @@ def _build_recommendations(sess, ws):
                     if str(t.get("tool") or "").lower() in _RAW_READ_TOOLS
                 )
             if memir_calls == 0 and raw_read_calls >= 5:
-                recs.insert(
-                    0,
-                    "[CRITICAL] 0 MemIR calls (`cm_read`/`py_exec`) across %d steps (%d raw `read_file` calls) — "
-                    "likely eager-budget eviction (`tool cm_read is not enabled`). Run `python install_antigravity.py --doctor` and switch to `--auto` / `--lazy`."
-                    % (sess["model_steps"], raw_read_calls),
-                )
+                evict_errs = int(sess.get("eviction_errors") or 0)
+                live_mode, srv_count = _detect_live_codemode_loading()
+                if evict_errs > 0:
+                    recs.insert(
+                        0,
+                        "[CRITICAL] MCP eager-budget eviction confirmed (%dx `tool cm_read is not enabled`) across %d steps "
+                        "(%d raw `read_file` calls). Run `python install_antigravity.py --write --auto` to switch to `--lazy`."
+                        % (evict_errs, sess["model_steps"], raw_read_calls),
+                    )
+                elif live_mode == "eager" and srv_count >= 8:
+                    recs.insert(
+                        0,
+                        "[CRITICAL] 0 MemIR calls (`cm_read`/`py_exec`) across %d steps (%d raw `read_file` calls) while "
+                        "`mcp_config.json` uses `--eager` on %d MCP servers — likely eager-budget eviction. Run `python install_antigravity.py --write --auto`."
+                        % (sess["model_steps"], raw_read_calls, srv_count),
+                    )
+                else:
+                    recs.append(
+                        "[WARN] 0 MemIR calls (`cm_read`/`py_exec`) across %d steps (%d raw `read_file` calls) in `%s` mode "
+                        "(0 eviction errors — agent bypassed `call_mcp_tool` for built-in `read_file`)."
+                        % (sess["model_steps"], raw_read_calls, live_mode),
+                    )
             total_raw_reads = sum(int(f.get("raw_reads") or 0) for f in (sess.get("top_file_hogs") or []))
             repeat_raw_reads = sum(max(0, int(f.get("raw_reads") or 0) - 1) for f in (sess.get("top_file_hogs") or []))
             if total_raw_reads >= 10 and (repeat_raw_reads / float(total_raw_reads)) > 0.20:

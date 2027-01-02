@@ -2,12 +2,13 @@
 
 # MemIR-MCP
 
-MCP server chạy cục bộ 0 dependency, kết hợp bản đồ mã nguồn thuần ASCII chỉ đọc (`cm_read`) với phiên Python REPL sống (`py_exec`).
+MCP server chạy cục bộ kết hợp **engine Rust gốc (`Tree-sitter`)** cho bản đồ mã nguồn thuần ASCII chỉ đọc (`cm_read`) với phiên Python REPL sống 0 dependency (`py_exec`).
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
+[![Rust Engine](https://img.shields.io/badge/engine-Rust%20%2B%20Tree--sitter-DEA584?logo=rust&logoColor=white)](#engine-rust-gốc-và-cổng-kiểm-chứng)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#cài-đặt)
-[![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-2ea44f)](#các-tool-và-helper)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#bảo-mật-và-giới-hạn)
+[![Version 1.5.1](https://img.shields.io/badge/version-1.5.1-2ea44f)](CHANGELOG.md)
+[![Zero Python Deps](https://img.shields.io/badge/python%20deps-zero-38BDF8)](#bảo-mật-và-giới-hạn)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -19,12 +20,26 @@ MCP server chạy cục bộ 0 dependency, kết hợp bản đồ mã nguồn t
   <img src="docs/demo.svg" width="960" alt="Cách MemIR-MCP nén repo 306 file xuống bản đồ ASCII 8.6 KB, truy vết caller và vá code kèm chạy pytest trong 2 lượt gọi" />
 </p>
 
-`MemIR-MCP` (tên cũ là `CodeModeAgy`) là một [MCP](https://modelcontextprotocol.io/) server cục bộ viết hoàn toàn bằng thư viện chuẩn Python (`>= 3.8`, không cần `pip install`, không gửi telemetry). Toàn bộ bề mặt tool gồm đúng 3 schema phẳng (`2,866 B`, tương đương `749` token `o200k_base` thường trú trong ngữ cảnh):
+`MemIR-MCP` (tên cũ là `CodeModeAgy`) là một [MCP](https://modelcontextprotocol.io/) server cục bộ kết hợp **engine đọc thuần Rust (`memir-rust`)** (`rust_memir/`, Tree-sitter AST + tìm kiếm song song `rayon` + cache đĩa `bincode`, tự động fallback về `server.py` Python thư viện chuẩn `>= 3.8`, không cần `pip install`, không gửi telemetry). Toàn bộ bề mặt tool gồm đúng 3 schema phẳng (`2,866 B`, tương đương `749` token `o200k_base` thường trú trong ngữ cảnh):
 
-1. `cm_read` (`readOnlyHint: true`, không `exec`, không ghi đĩa): nén toàn repo thành bản đồ call-graph thuần ASCII (MemIR v2), truy vết caller 1-hop và bán kính ảnh hưởng 2-hop (`impact:`), gộp nhiều truy vấn tìm kiếm/cắt lát, và tóm tắt `git diff` lớn trong trần `8,800 B` UTF-8.
-2. `py_exec` + `py_reset`: phiên Python REPL sống nạp sẵn 27 helper cho sửa nhiều file nguyên tử (`apply_edits`, `undo_edits`), chạy kiểm tra song song tự nhận `.venv` (`run_checks`), và giữ biến tạm trong RAM. Thêm cờ `--readonly` để gỡ hẳn `py_exec` và `py_reset` khỏi `tools/list` (chỉ còn `348` token thường trú).
+1. `cm_read` (`readOnlyHint: true`, không `exec`, không ghi đĩa): nén toàn repo thành bản đồ call-graph thuần ASCII (MemIR v2), phân tích Tree-sitter AST (Python, JS/TS/TSX, Rust) cùng bộ quét token-stream toàn file cho Luau/Lua, truy vết caller 1-hop, bán kính ảnh hưởng 2-hop (`impact:`), luồng xuyên tầng (`trace:`), kiến trúc God Nodes/vòng lặp import (`arch`), `explain:`, `importers:`, `tests:`, gộp nhiều truy vấn tìm kiếm/cắt lát kèm **per-slice SHA-1 dedup ràng buộc kiểu (`IntactSliceReceipt`)**, và tóm tắt `git diff` lớn trong trần cứng `9,000 B` (`0` spill ra `output.txt`).
+2. `py_exec` + `py_reset`: phiên Python REPL sống khởi chạy lười (`worker.py`) nạp sẵn 27 helper cho sửa nhiều file nguyên tử (`apply_edits`, `undo_edits`), chạy kiểm tra song song tự nhận `.venv` (`run_checks`), và giữ biến tạm trong RAM. Thêm cờ `--readonly` để gỡ hẳn `py_exec` và `py_reset` khỏi `tools/list` (chỉ còn `348` token thường trú).
 
 Chạy qua stdio trên Claude Code, Cursor, Codex, Google Antigravity, Gemini CLI, Windsurf, OpenCode, VS Code, Claude Desktop và Roo Code, kèm chế độ Streamable HTTP tự host (`--http`) nếu cần nối từ xa.
+
+---
+
+## Engine Rust gốc và cổng kiểm chứng
+
+Từ `v1.5.x`, `install_antigravity.py --write` và `install_agents.py --write` tự động biên dịch và cài đặt bản sao `memir-rust` chống khóa file (`PLUGIN_DIR/memir-rust` hoặc `~/.memir-mcp/bin/memir-rust`, hỗ trợ hot-swap rename-on-lock trên Windows), và tự động rơi về `server.py` Python nếu máy chưa cài `cargo`.
+
+| Hạng mục | Python fallback (`server.py`) | **Rust gốc (`memir-rust` v1.5.1)** | Cải thiện |
+|---|---|---|---|
+| Bộ A/B 11 bước thực tế (tổng / phần engine ngoài git) | `7.86 s` / `1.42 s` | **`2.31 s` / `0.13 s`** | Nhanh gấp **`3.4×`** / **`10.8×`** |
+| `op="map"` ấm / `impact:` / `slices` | `59.2 ms` / `14.3 ms` / `8.2 ms` | **`0.2 ms` / `1.1 ms` / `0.8 ms`** | Nhanh gấp **`296×` / `13×` / `10×`** |
+| Đỉnh RAM (Peak RSS) trên monorepo bẩn đa ngôn ngữ | `480.3 MB` | **`35.7 MB`** | Giảm **`-92.6%` RAM** |
+| Trích xuất ngôn ngữ | Python `ast` + scanner regex | **Tree-sitter AST (Py/JS/TS/TSX/Rust) + Luau token-stream** | Đủ control-flow, nested closures, Rust `use` cycles |
+| Cổng phát hành (`python scripts/verify_release.py`) | — | **1 lệnh `<60s`** | Đồng bộ `VERSION` + 18 Rust unit/property tests + 109 test Python (`MEMIR_REQUIRE_RUST=1`) + Python `ast` oracle + `--doctor` chỉ đọc |
 
 ---
 
@@ -214,7 +229,7 @@ Nếu chỉ cần phần lõi, chạy thẳng `server.py` (hoặc `server.py --r
 
 | Nhóm | Thành phần | Mặc định | Trạng thái |
 |---|---|---|---|
-| Lõi | `cm_read` (MemIR v2 `map`, `callers:`, `impact:`, `handoff:`, search/outline/slices/diff theo lô, dedup theo phiên), `py_exec` + `py_reset` cùng 27 helper, chặn file bí mật, `--readonly`, `--workspace-root` | Bật (stdio) | Ổn định (CI chạy trên Windows, Ubuntu, macOS) |
+| Lõi | `memir-rust` gốc + fallback Python `cm_read` (`map`, `arch`, `callers:`, `impact:`, `explain:`, `trace:`, `importers:`, `tests:`, `handoff:`, section-map file lớn, search/outline/slices/diff theo lô, dedup từng slice `IntactSliceReceipt`), `py_exec` + `py_reset` cùng 27 helper, khóa `GitReadOnlyCmd` + `WorkspaceJail`, `--readonly`, `--workspace-root` | Bật (stdio) | Ổn định (CI Rust + Python trên Windows, Ubuntu, macOS) |
 | Tùy chọn | `--sandbox` / `--guard` (hàng rào audit hook trong CPython), `--http` Streamable HTTP, `memir/server.py` và `python -m memir` độc lập, `install_agents.py`, `claude_code_hook.py`, hook Antigravity `session_start.py` & `context_guard.py` | Tắt | Ổn định; đọc đánh đổi trong [SECURITY.md](SECURITY.md) |
 | Thử nghiệm | Bộ dịch khung code chọn lọc của MemIR (`ir_write(op="compile")`, `python -m memir compile`; adapter `data_api`, `scene_ci`) | Tắt | Có thể đổi API hoặc gỡ bỏ |
 
@@ -329,12 +344,12 @@ Xem chi tiết đầy đủ tại [PRIVACY.md](PRIVACY.md) và [SECURITY.md](SEC
 - `--split` (mặc định trên stdio): `cm_read` chỉ đọc tĩnh đi kèm `py_exec` ngang quyền user hệ điều hành (tương đương cấp shell cục bộ cho agent).
 
 **Bảo vệ file bí mật và phạm vi thư mục:**
-- File nhạy cảm bị chặn hoặc che mặc định trên `cm_read`, `ir_read`, `ir_write`, `apply_edits`, `grep`, `read_slices`, `git_diff_summary` và `git()`: `.env`/`.env.*` (vẫn đọc được file mẫu như `.env.example`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.kdbx`, `id_rsa`, `id_ed25519`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials.json`, `service-account*.json`, `client_secret*.json`, `secrets.{json,yaml,yml,toml,ini}`, và thư mục `.ssh`/`.aws`/`.gnupg`/`.kube` (kiểm tra xuyên symlink và Windows junction). Chỉ bật `CODEMODE_ALLOW_SECRETS=1` nếu chủ động muốn đọc cục bộ (bị bỏ qua trong `--sandbox`).
-- `--workspace-root <dir>` khóa toàn bộ thao tác đọc/ghi vào một thư mục gốc. Khi đổi giữa hai Git repo trên phiên `default`, RAM tự tách sang `repo_<tên>_<hash>`. Bộ kiểm tra đường dẫn chặn `.git`/`.GIT`/`.git.`, byte NUL và Windows ADS (`file:stream`).
+- File nhạy cảm bị chặn hoặc che mặc định trên `cm_read`, `ir_read`, `ir_write`, `apply_edits`, `grep`, `read_slices`, `git_diff_summary` và `git:`: `.env`/`.env.*` (vẫn đọc được file mẫu như `.env.example`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.kdbx`, `id_rsa`, `id_ed25519`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials.json`, `service-account*.json`, `client_secret*.json`, `secrets.{json,yaml,yml,toml,ini}`, và thư mục `.ssh`/`.aws`/`.gnupg`/`.kube` (kiểm tra xuyên symlink và Windows junction). Với truy vấn `git:` trong `cm_read`, `GitReadOnlyCmd` áp allowlist nghiêm cho `branch`, chặn toàn bộ cờ phá hoại/ghi file/tiêm config (`-D`, `-d`, `--output`, `-o`, `--ext-diff`, `-c`, `--git-dir`) cùng đường lách multi-colon (`:0:.env`) và Git pathspec magic (`:(top).env`, `:(icase).env`). Chỉ bật `CODEMODE_ALLOW_SECRETS=1` nếu chủ động muốn đọc cục bộ (bị bỏ qua trong `--sandbox`).
+- `--workspace-root <dir>` khóa toàn bộ thao tác đọc/ghi vào một thư mục gốc thông qua chuẩn hóa `..` và tiền tố `\\?\` trên Windows (`WorkspaceJail`). Khi đổi giữa hai Git repo trên phiên `default`, RAM tự tách sang `repo_<tên>_<hash>`. Bộ kiểm tra đường dẫn chặn `.git`/`.GIT`/`.git.`, byte NUL và Windows ADS (`file:stream`).
 
 **Giới hạn hiện tại:**
 - `apply_edits()` gom nhiều thay đổi vào một lượt gọi (có `undo_edits()` trong RAM), nên không hiện thẻ Accept/Reject từng hunk trên giao diện IDE. Dùng `--readonly` nếu quy trình bắt buộc duyệt từng hunk bằng `edit_file` gốc.
-- Ngoài Python (`ast`), các ngôn ngữ khác dùng bộ quét từ vựng nhiều dòng nhẹ thay vì compiler/LSP đầy đủ.
+- Engine Rust gốc `memir-rust` dùng Tree-sitter AST cho Python, JavaScript, TypeScript/TSX, Rust và bộ quét token-stream toàn file cho Luau/Lua; các ngôn ngữ khác dùng bộ quét nhẹ thay vì compiler/LSP đầy đủ.
 - `--http` nghe HTTP thuần và cần đặt sau reverse proxy HTTPS nếu mở ra ngoài `127.0.0.1`.
 
 <details>
@@ -392,19 +407,21 @@ Khi tổng MCP và skill vượt `customization_budget`, Antigravity loại bớ
 
 ## Kiểm thử
 
+Chạy 1 lệnh cổng kiểm chứng phát hành `<60s` (đồng bộ `VERSION`, chạy Rust unit & property tests, build `memir-rust`, chạy toàn bộ test Python với `MEMIR_REQUIRE_RUST=1` + Python `ast` oracle + `test_client.py`, và kiểm tra cài đặt sạch vào `HOME` giả lập + `--doctor` chỉ đọc):
+
 ```bash
-python -u test_client.py               # 43 nhóm test MCP JSON-RPC, Swarm, --sandbox, tự tách repo, .venv & CLI
-python -u tests/test_memir.py          # 11 nhóm test MemIR call-graph, cache, handoff, bộ dịch & quyền riêng tư
-python -u tests/test_memir_v2.py       # 11 nhóm test MemIR v2 (chữ ký nhiều dòng 5 ngôn ngữ, impact 2-hop, RAM cache)
-python -u tests/test_http_mcp.py       # Test Streamable HTTP, Bearer auth, DNS-rebinding & HTTP sandbox
-python -u tests/test_context_guard.py     # 10 nhóm test Context & Cache Guard + .memir/checkpoint.ir
-python -u tests/test_multi_agent.py       # 9 nhóm test bộ cài 10 agent, Codex TOML, JSONC & bộ hook Claude Code
-python -u tests/test_cold_cache_guard.py  # 9 nhóm test Cầu dao Cache Lạnh, TTL theo model, handoff lọc secret, cổng GUI & TTL watcher
-python -u tests/test_modes.py             # Test parse chế độ server và cờ dòng lệnh
-python -u tests/test_sandbox_posix.py     # Chỉ POSIX: test hồi quy symlink + '..' của --sandbox
+python -u scripts/verify_release.py
 ```
 
-GitHub Actions CI kiểm thử trên ma trận 5 môi trường (`ubuntu-latest` và `windows-latest` với Python `3.10` và `3.12`, cùng `macos-latest` với Python `3.12`).
+Hoặc chạy riêng từng bộ:
+
+```bash
+cargo test --manifest-path rust_memir/Cargo.toml                    # 18 Rust unit & seeded SplitMix64 property tests
+MEMIR_REQUIRE_RUST=1 python -u -m unittest discover -s tests -q     # 109 test Python (gồm Rust stdio contracts & AST oracle)
+python -u test_client.py                                            # 43 nhóm test MCP JSON-RPC, Swarm, --sandbox, .venv & CLI
+```
+
+GitHub Actions CI chạy Rust + toàn bộ test Python + `verify_release.py` trên ma trận 5 môi trường (`ubuntu-latest` và `windows-latest` với Python `3.10` và `3.12`, cùng `macos-latest` với Python `3.12`).
 
 ## Giấy phép
 

@@ -2,6 +2,7 @@ name: CI
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  MEMIR_REQUIRE_RUST: "1"
 
 on:
   push:
@@ -11,7 +12,7 @@ on:
 
 jobs:
   test:
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -31,36 +32,28 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run full MCP JSON-RPC & helper test suite
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust_memir
+
+      - name: Run Rust unit & seeded property test suite
+        run: cargo test --manifest-path rust_memir/Cargo.toml
+
+      - name: Build native Rust release binary
+        run: cargo build --release --manifest-path rust_memir/Cargo.toml
+
+      - name: Run full MCP JSON-RPC & helper test suite (Python engine)
         run: python -u test_client.py
 
-      - name: Run MemIR v1.1 unit, translator & MCP test suite
-        run: python -u tests/test_memir.py
+      - name: Run complete discovered test suite (including Rust stdio contracts & Python AST oracle)
+        run: python -u -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Run MemIR v2.0 & MemIR-MCP v1.3 ergonomics test suite
-        run: python -u tests/test_memir_v2.py
+      - name: Run unified release gate (VERSION sync + isolated install + read-only --doctor)
+        run: python -u scripts/verify_release.py --skip-rust-build --skip-tests
 
-      - name: Run Remote Streamable HTTP & Sandbox MCP test suite
-        run: python -u tests/test_http_mcp.py
-
-      - name: Run POSIX sandbox symlink traversal regression suite
-        if: runner.os != 'Windows'
-        run: python -u tests/test_sandbox_posix.py
-
-      - name: Run server mode / --guard flag parsing suite
-        run: python -u tests/test_modes.py
-
-      - name: Run Context & Cache Guard, cm_read dedup & auto-checkpoint suite
-        run: python -u tests/test_context_guard.py
-
-      - name: Run Multi-Agent installer & Claude Code hook suite
-        run: python -u tests/test_multi_agent.py
-
-      - name: Run Cold-Cache Circuit Breaker, local handoff, GUI gate & TTL watcher suite
-        run: python -u tests/test_cold_cache_guard.py
-
-      - name: Verify installer & doctor health check
-        run: |
-          python -u install_antigravity.py --write
-          python -u install_antigravity.py --doctor
-          python -u install_agents.py --detect
+      - name: Verify multi-agent detector
+        run: python -u install_agents.py --detect

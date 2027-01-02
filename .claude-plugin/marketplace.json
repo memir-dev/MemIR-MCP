@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Zero-dependency code intelligence, persistent Python execution, prompt-cache circuit breaker, and context window quota auditor for agent sessions.",
-    "version": "1.5.0"
+    "version": "1.5.1"
   },
   "plugins": [
     {
       "name": "memir-mcp",
       "description": "Zero-dependency code intelligence, persistent Python execution, prompt-cache circuit breaker, and context window quota auditor for agent sessions.",
-      "version": "1.5.0",
+      "version": "1.5.1",
       "source": "./"
     }
   ]

@@ -2,12 +2,13 @@
 
 # MemIR-MCP
 
-Local zero-dependency MCP server combining a read-only ASCII RepoMap (`cm_read`) with a persistent Python REPL (`py_exec`).
+Local MCP server combining a **native Rust (`Tree-sitter`)** read-only ASCII RepoMap (`cm_read`) with a persistent zero-dep Python REPL (`py_exec`).
 
 [![CI](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/memir-dev/MemIR-MCP/actions/workflows/ci.yml)
+[![Rust Engine](https://img.shields.io/badge/engine-Rust%20%2B%20Tree--sitter-DEA584?logo=rust&logoColor=white)](#native-rust-engine-and-verification)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](#install)
-[![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-2ea44f)](#tools-and-helpers)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-38BDF8)](#security-and-limits)
+[![Version 1.5.1](https://img.shields.io/badge/version-1.5.1-2ea44f)](CHANGELOG.md)
+[![Zero Python Deps](https://img.shields.io/badge/python%20deps-zero-38BDF8)](#security-and-limits)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20local%20%C2%B7%200%20telemetry-2ea44f)](PRIVACY.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -19,12 +20,26 @@ English | [Tiếng Việt](README.vi.md) | [Install](#install) | [Benchmarks](BE
   <img src="docs/demo.svg" width="960" alt="How MemIR-MCP compresses a 306-file repo into an 8.6 KB ASCII call graph, traces callers, and runs an atomic edit plus pytest in two tool calls" />
 </p>
 
-`MemIR-MCP` (formerly `CodeModeAgy`) is a local [MCP](https://modelcontextprotocol.io/) server written in standard-library Python (`>= 3.8`, zero `pip` packages, zero telemetry). It gives coding agents two things in 3 flat-schema tools (`2,866 B` / `749` `o200k_base` resident tokens):
+`MemIR-MCP` (formerly `CodeModeAgy`) is a local [MCP](https://modelcontextprotocol.io/) server combining a **native Rust `cm_read` engine** (`rust_memir/`, Tree-sitter AST + parallel `rayon` search + bincode disk cache, with automatic fallback to zero-dependency Python `server.py` `>= 3.8`, zero `pip` packages, zero telemetry). It gives coding agents two things in 3 flat-schema tools (`2,866 B` / `749` `o200k_base` resident tokens):
 
-1. `cm_read` (`readOnlyHint: true`, zero `exec`, zero disk writes): compresses a repo into a pure-ASCII call graph (MemIR v2), traces 1-hop callers and 2-hop blast radius (`impact:`), batches multi-pattern searches and slices, and summarizes large `git diff` trees under an `8,800 B` UTF-8 output cap.
-2. `py_exec` + `py_reset`: a persistent local Python REPL preloaded with 27 helpers for atomic multi-file edits (`apply_edits`, `undo_edits`), parallel `.venv`-aware checks (`run_checks`), and RAM-cached inspection. Pass `--readonly` to remove `py_exec` and `py_reset` from `tools/list` completely (`348` resident tokens).
+1. `cm_read` (`readOnlyHint: true`, zero `exec`, zero disk writes): compresses a repo into a pure-ASCII call graph (MemIR v2), runs Tree-sitter AST extraction (Python, JS/TS/TSX, Rust) plus a full-file Luau/Lua token-stream scanner, traces 1-hop callers, 2-hop blast radius (`impact:`), cross-layer flows (`trace:`), architecture God Nodes/cycles (`arch`), `explain:`, `importers:`, and `tests:`, batches multi-pattern searches and slices with **type-coupled per-slice canonical SHA-1 dedup (`IntactSliceReceipt`)**, and summarizes large `git diff` trees under a hard `9,000 B` inline cap (`0` host `output.txt` spills).
+2. `py_exec` + `py_reset`: a lazy persistent local Python REPL (`worker.py`) preloaded with 27 helpers for atomic multi-file edits (`apply_edits`, `undo_edits`), parallel `.venv`-aware checks (`run_checks`), and RAM-cached inspection. Pass `--readonly` to remove `py_exec` and `py_reset` from `tools/list` completely (`348` resident tokens).
 
 Works over stdio with Claude Code, Cursor, Codex, Google Antigravity, Gemini CLI, Windsurf, OpenCode, VS Code, Claude Desktop, and Roo Code, plus an optional self-hosted Streamable HTTP mode (`--http`).
+
+---
+
+## Native Rust Engine and Verification
+
+Since `v1.5.x`, `install_antigravity.py --write` and `install_agents.py --write` automatically build and install a lock-safe copy of `memir-rust` (`PLUGIN_DIR/memir-rust` or `~/.memir-mcp/bin/memir-rust`) with hot-swap rename-on-lock support on Windows, falling back seamlessly to stdlib Python `server.py` when `cargo` is unavailable.
+
+| Dimension | Python fallback (`server.py`) | **Native Rust (`memir-rust` v1.5.1)** | Improvement |
+|---|---|---|---|
+| 11-step real-repo A/B suite (end-to-end / non-git engine) | `7.86 s` / `1.42 s` | **`2.31 s` / `0.13 s`** | **`3.4×`** / **`10.8×` faster** |
+| Warm `op="map"` / `impact:` / `slices` | `59.2 ms` / `14.3 ms` / `8.2 ms` | **`0.2 ms` / `1.1 ms` / `0.8 ms`** | **`296×` / `13×` / `10×` faster** |
+| Peak RSS on dirty multi-language monorepo | `480.3 MB` | **`35.7 MB`** | **`-92.6%` RAM** |
+| Language extraction | Python `ast` + regex scanners | **Tree-sitter AST (Py/JS/TS/TSX/Rust) + Luau token-stream** | Full control-flow, nested closures, Rust `use` cycles |
+| Release gate (`python scripts/verify_release.py`) | — | **Single `<60s` gate** | `VERSION` sync + 18 Rust unit/property tests + 109 Python tests (`MEMIR_REQUIRE_RUST=1`) + Python `ast` differential oracle + isolated read-only `--doctor` |
 
 ---
 
@@ -214,7 +229,7 @@ If you only need the core server, run `server.py` (or `server.py --readonly`) an
 
 | Tier | Components | Default | Status |
 |---|---|---|---|
-| Core | `cm_read` (MemIR v2 `map`, `callers:`, `impact:`, `handoff:`, batched search/outline/slices/diff, session dedup), `py_exec` + `py_reset` with 27 helpers, secret-file guards, `--readonly`, `--workspace-root` | On (stdio) | Stable (CI on Windows, Ubuntu, macOS) |
+| Core | Native Rust `memir-rust` + Python fallback `cm_read` (`map`, `arch`, `callers:`, `impact:`, `explain:`, `trace:`, `importers:`, `tests:`, `handoff:`, single-file monolith promotion, batched search/outline/slices/diff, per-slice `IntactSliceReceipt` dedup), lazy `py_exec` + `py_reset` with 27 helpers, `GitReadOnlyCmd` + `WorkspaceJail` secret guards, `--readonly`, `--workspace-root` | On (stdio) | Stable (Rust + Python CI on Windows, Ubuntu, macOS) |
 | Optional | `--sandbox` / `--guard` (CPython audit-hook guardrail), `--http` Streamable HTTP transport, standalone `memir/server.py` and `python -m memir`, `install_agents.py`, `claude_code_hook.py`, Antigravity `session_start.py` & `context_guard.py` | Opt-in | Stable; see [SECURITY.md](SECURITY.md) |
 | Experimental | MemIR selective scaffold translators (`ir_write(op="compile")`, `python -m memir compile`; `data_api`, `scene_ci`) | Off until called | May change or be removed |
 
@@ -329,12 +344,12 @@ Full details are in [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md).
 - `--split` (default on stdio): static read-only `cm_read` plus host-privilege `py_exec` (same trust boundary as a local shell).
 
 **Built-in file and repo guards:**
-- Secret files are blocked or redacted by default across `cm_read`, `ir_read`, `ir_write`, `apply_edits`, `grep`, `read_slices`, `git_diff_summary`, and `git()`: `.env`/`.env.*` (templates like `.env.example` stay readable), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.kdbx`, `id_rsa`, `id_ed25519`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials.json`, `service-account*.json`, `client_secret*.json`, `secrets.{json,yaml,yml,toml,ini}`, and `.ssh`/`.aws`/`.gnupg`/`.kube` (resolved across symlinks and Windows junctions). Set `CODEMODE_ALLOW_SECRETS=1` only if you want local opt-in (ignored in `--sandbox`).
-- `--workspace-root <dir>` pins all read/write operations to one directory. Switching git repos on the `default` session isolates RAM into `repo_<name>_<hash>` automatically. Path checks block `.git`/`.GIT`/`.git.`, NUL bytes, and Windows ADS (`file:stream`).
+- Secret files are blocked or redacted by default across `cm_read`, `ir_read`, `ir_write`, `apply_edits`, `grep`, `read_slices`, `git_diff_summary`, and `git:`: `.env`/`.env.*` (templates like `.env.example` stay readable), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.kdbx`, `id_rsa`, `id_ed25519`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials.json`, `service-account*.json`, `client_secret*.json`, `secrets.{json,yaml,yml,toml,ini}`, and `.ssh`/`.aws`/`.gnupg`/`.kube` (resolved across symlinks and Windows junctions). In `cm_read` (`git:` queries), `GitReadOnlyCmd` enforces a strict `branch` allowlist and blocks destructive/write/config flags (`-D`, `-d`, `--output`, `-o`, `--ext-diff`, `-c`, `--git-dir`) as well as multi-colon index-stage (`:0:.env`) and Git pathspec-magic (`:(top).env`, `:(icase).env`) secret dumps. Set `CODEMODE_ALLOW_SECRETS=1` only if you want local opt-in (ignored in `--sandbox`).
+- `--workspace-root <dir>` pins all read/write operations to one directory via lexical `..` and Windows `\\?\` verbatim-prefix normalization (`WorkspaceJail`). Switching git repos on the `default` session isolates RAM into `repo_<name>_<hash>` automatically. Path checks block `.git`/`.GIT`/`.git.`, NUL bytes, and Windows ADS (`file:stream`).
 
 **Known limits:**
 - `apply_edits()` batches multi-file changes into one call (with in-RAM `undo_edits()`), so you do not get native per-hunk IDE accept/reject buttons. Use `--readonly` if your workflow requires per-hunk UI approval.
-- Outside Python (`ast`), language extractors use lightweight multi-line lexical scanners rather than a full compiler/LSP.
+- Native Rust `memir-rust` parses Python, JavaScript, TypeScript/TSX, and Rust via Tree-sitter AST and Luau/Lua via a full-file token-stream scanner; other languages use fast heuristic scanners rather than a full compiler/LSP.
 - `--http` speaks plain HTTP and requires an HTTPS reverse proxy outside `127.0.0.1`.
 
 <details>
@@ -392,19 +407,21 @@ When many installed MCP servers and skills exceed Antigravity's `customization_b
 
 ## Testing
 
+Run the single `<60s` release verification gate (syncs `VERSION`, runs Rust unit & seeded property tests, builds `memir-rust`, runs all discovered Python tests with `MEMIR_REQUIRE_RUST=1` + Python `ast` differential oracle + `test_client.py`, and verifies an isolated temp-`HOME` install + read-only `--doctor`):
+
 ```bash
-python -u test_client.py               # 43-group MCP JSON-RPC, Swarm, --sandbox, repo-isolation, .venv & CLI suite
-python -u tests/test_memir.py          # 11-group MemIR call-graph, cache, handoff, translator & privacy suite
-python -u tests/test_memir_v2.py       # 11-group MemIR v2 (5-lang multi-line sigs, 2-hop impact, RAM cache, 4kL map)
-python -u tests/test_http_mcp.py       # Streamable HTTP, Bearer auth, DNS-rebinding & HTTP sandbox suite
-python -u tests/test_context_guard.py     # 10-group Context & Cache Guard + .memir/checkpoint.ir suite
-python -u tests/test_multi_agent.py       # 9-group 10-host installer, Codex TOML, JSONC & Claude Code hooks
-python -u tests/test_cold_cache_guard.py  # 9-group Cold-Cache Breaker, model-aware TTL, secret-scrubbed handoff, GUI gate & TTL watcher
-python -u tests/test_modes.py             # Server mode & flag parsing
-python -u tests/test_sandbox_posix.py     # POSIX-only: --sandbox symlink + '..' traversal test
+python -u scripts/verify_release.py
 ```
 
-GitHub Actions CI runs on a 5-job matrix (`ubuntu-latest` and `windows-latest` with Python `3.10` and `3.12`, plus `macos-latest` with Python `3.12`).
+Or run suites individually:
+
+```bash
+cargo test --manifest-path rust_memir/Cargo.toml                    # 18 Rust unit & seeded SplitMix64 property tests
+MEMIR_REQUIRE_RUST=1 python -u -m unittest discover -s tests -q     # 109 Python tests (incl. Rust stdio contracts & AST oracle)
+python -u test_client.py                                            # 43-group MCP JSON-RPC, Swarm, --sandbox, .venv & CLI suite
+```
+
+GitHub Actions CI runs Rust + full Python discovery + `verify_release.py` on a 5-job matrix (`ubuntu-latest` and `windows-latest` with Python `3.10` and `3.12`, plus `macos-latest` with Python `3.12`).
 
 ## License
 

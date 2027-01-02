@@ -565,6 +565,12 @@ pub fn batch_search(
         let mut acc_lines: Vec<Vec<String>> = vec![Vec::new(); k];
         let mut acc_files: Vec<Vec<(String, usize)>> = vec![Vec::new(); k];
 
+        let skipped_oversize: Vec<String> = candidates
+            .iter()
+            .filter(|c| !c.is_explicit && c.size > MAX_FILE_BYTES)
+            .map(|c| c.rel.clone())
+            .collect();
+
         let wave1: Vec<&TieredCandidate> = candidates
             .iter()
             .filter(|c| c.is_explicit || c.tier <= 2)
@@ -655,6 +661,21 @@ pub fn batch_search(
             }
         }
 
+        let oversize_note = |base: &str| -> String {
+            if skipped_oversize.is_empty() {
+                format!("{}\n", base)
+            } else {
+                let sample: Vec<&str> = skipped_oversize.iter().take(2).map(|s| s.as_str()).collect();
+                format!(
+                    "{} (skipped {} file(s) >512KB [e.g. {}] — pass paths=[\"{}\"] to scan up to 8MB)\n",
+                    base,
+                    skipped_oversize.len(),
+                    sample.join(", "),
+                    sample[0]
+                )
+            }
+        };
+
         for (loc_i, &pat_idx) in content_indices.iter().enumerate() {
             let ParsedPattern::Content { mode, .. } = &parsed[pat_idx] else {
                 continue;
@@ -662,7 +683,7 @@ pub fn batch_search(
             if *mode == "files" || *mode == "count" {
                 let matched = &acc_files[loc_i];
                 if matched.is_empty() {
-                    results[pat_idx] = "(no matches)\n".to_string();
+                    results[pat_idx] = oversize_note("(no matches)");
                 } else {
                     let mut s = String::new();
                     for (rel, c) in matched.iter().take(60) {
@@ -677,7 +698,7 @@ pub fn batch_search(
             } else {
                 let total = acc_hits[loc_i];
                 if total == 0 {
-                    results[pat_idx] = "(no matches)\n".to_string();
+                    results[pat_idx] = oversize_note("(no matches)");
                 } else {
                     let show_lim = if per_pat_limit > 0 { per_pat_limit } else { 40 };
                     let mut s = String::with_capacity(2048);
@@ -695,6 +716,28 @@ pub fn batch_search(
                         } else {
                             s.push_str(&format!("# ... +{} more matches\n", total - shown));
                         }
+                    }
+                    // Compact next-step slices hint to cut Lazy-mode schema friction on large files
+                    let mut hint_ranges: Vec<String> = Vec::new();
+                    let mut seen_hint_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    for ln in &acc_lines[loc_i] {
+                        let Some((rp, rest)) = ln.split_once(':') else { continue };
+                        let Some((ln_str, _)) = rest.split_once(':') else { continue };
+                        let Ok(line_no) = ln_str.trim().parse::<usize>() else { continue };
+                        if seen_hint_files.insert(rp.to_string()) {
+                            let lo = line_no.saturating_sub(15).max(1);
+                            let hi = line_no + 35;
+                            hint_ranges.push(format!("\"{}:{}-{}\"", rp, lo, hi));
+                            if hint_ranges.len() >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if !hint_ranges.is_empty() && s.len() + 120 < max_chars {
+                        s.push_str(&format!(
+                            "# next: cm_read(op=\"slices\", ranges=[{}])\n",
+                            hint_ranges.join(", ")
+                        ));
                     }
                     results[pat_idx] = s;
                 }
@@ -805,15 +848,26 @@ pub fn outline_files(root_str: &str, rel_paths: &[String], max_chars: usize) -> 
     out
 }
 
-/// Slice either `file:start-end` line ranges OR `mod:Class.fn` symbol targets with waterfill `max_chars` cap!
-pub fn slice_targets(
+/// Resolved slice block with canonical file/range metadata for per-slice SHA-1 dedup.
+pub struct SliceBlock {
+    pub canonical_path: String,
+    pub display_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub file_len: u64,
+    pub mtime_ns: u128,
+    pub text: String,
+    pub dedupable: bool,
+}
+
+/// Resolve either `file:start-end` line ranges OR `mod:Class.fn` symbol targets into per-slice blocks.
+pub fn resolve_slice_blocks(
     cache: &mut EngineCache,
     root_str: &str,
     specs: &[String],
-    max_chars: usize,
-) -> String {
+) -> Vec<SliceBlock> {
     let root = Path::new(root_str);
-    let mut blocks: Vec<String> = Vec::new();
+    let mut blocks: Vec<SliceBlock> = Vec::new();
     let mut need_doc = false;
 
     for sp in specs {
@@ -830,7 +884,7 @@ pub fn slice_targets(
 
     for sp in specs.iter().take(25) {
         if let Some((rp, s_ln, e_ln)) = parse_line_range_spec(sp) {
-            blocks.push(read_line_slice(root, &rp, s_ln, e_ln));
+            blocks.push(read_line_slice_block(root, &rp, s_ln, e_ln));
             continue;
         }
         // Symbol-addressed slice (`mod:Class.fn` or `file.py:fn`)
@@ -861,33 +915,116 @@ pub fn slice_targets(
             if let Some((fi, si)) = found {
                 let f = &doc.files[fi];
                 let s = &f.symbols[si];
-                blocks.push(read_line_slice(root, &f.rel_path, s.start_line, s.end_line));
+                blocks.push(read_line_slice_block(root, &f.rel_path, s.start_line, s.end_line));
             } else {
-                blocks.push(format!("=== {} ===\n[symbol not found]\n", sp));
+                blocks.push(SliceBlock {
+                    canonical_path: String::new(),
+                    display_path: sp.clone(),
+                    start_line: 0,
+                    end_line: 0,
+                    file_len: 0,
+                    mtime_ns: 0,
+                    text: format!("=== {} ===\n[symbol not found]\n", sp),
+                    dedupable: false,
+                });
             }
         }
     }
+    blocks
+}
 
-    if blocks.is_empty() {
-        return "(no slices requested)\n".to_string();
+/// Metadata attached to a rendered slice so `layout_slice_blocks` can mint a receipt ONLY if emitted verbatim.
+pub struct SliceReceiptMeta {
+    pub canonical_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub file_len: u64,
+    pub mtime_ns: u128,
+    pub sha1: String,
+    pub last_was_stub: bool,
+}
+
+/// Input item for `layout_slice_blocks`.
+pub struct RenderedSliceItem {
+    pub text: String,
+    pub receipt_meta: Option<SliceReceiptMeta>,
+}
+
+/// Post-condition receipt unconstructible outside `ops::layout_slice_blocks`.
+/// Guarantees the corresponding slice text was emitted verbatim with zero truncation or dropping.
+pub struct IntactSliceReceipt {
+    meta: SliceReceiptMeta,
+}
+
+impl IntactSliceReceipt {
+    pub fn into_meta(self) -> SliceReceiptMeta {
+        self.meta
     }
-    // Fair waterfill budget across all blocks
-    let per_block = (max_chars / blocks.len()).max(400);
+}
+
+pub struct SliceLayoutResult {
+    pub text: String,
+    pub intact_receipts: Vec<IntactSliceReceipt>,
+}
+
+/// Apply fair waterfill `max_chars` budget across pre-rendered slice items,
+/// minting an `IntactSliceReceipt` ONLY for blocks emitted completely without truncation or dropping.
+pub fn layout_slice_blocks(items: Vec<RenderedSliceItem>, max_chars: usize) -> SliceLayoutResult {
+    if items.is_empty() {
+        return SliceLayoutResult {
+            text: "(no slices requested)\n".to_string(),
+            intact_receipts: Vec::new(),
+        };
+    }
+    let per_block = (max_chars / items.len()).max(400);
     let mut out = String::with_capacity(max_chars.min(16_384));
-    for blk in blocks {
+    let mut receipts = Vec::with_capacity(items.len());
+    for item in items {
         if out.len() >= max_chars {
             break;
         }
         let rem = max_chars.saturating_sub(out.len());
         let cap = per_block.min(rem);
-        if blk.len() <= cap {
-            out.push_str(&blk);
+        if item.text.len() <= cap {
+            out.push_str(&item.text);
+            if let Some(meta) = item.receipt_meta {
+                receipts.push(IntactSliceReceipt { meta });
+            }
         } else {
-            out.push_str(&truncate_str(&blk, cap.saturating_sub(32)));
+            out.push_str(&truncate_str(&item.text, cap.saturating_sub(32)));
             out.push_str("\n... [slice truncated]\n");
         }
     }
-    out
+    SliceLayoutResult {
+        text: out,
+        intact_receipts: receipts,
+    }
+}
+
+/// Apply fair waterfill `max_chars` budget across pre-rendered slice blocks.
+pub fn format_slice_blocks(blocks: Vec<String>, max_chars: usize) -> String {
+    let items = blocks
+        .into_iter()
+        .map(|text| RenderedSliceItem {
+            text,
+            receipt_meta: None,
+        })
+        .collect();
+    layout_slice_blocks(items, max_chars).text
+}
+
+/// Slice either `file:start-end` line ranges OR `mod:Class.fn` symbol targets with waterfill `max_chars` cap!
+pub fn slice_targets(
+    cache: &mut EngineCache,
+    root_str: &str,
+    specs: &[String],
+    max_chars: usize,
+) -> String {
+    let blocks = resolve_slice_blocks(cache, root_str, specs)
+        .into_iter()
+        .map(|b| b.text)
+        .collect();
+    format_slice_blocks(blocks, max_chars)
 }
 
 fn parse_line_range_spec(spec: &str) -> Option<(String, usize, usize)> {
@@ -902,17 +1039,39 @@ fn parse_line_range_spec(spec: &str) -> Option<(String, usize, usize)> {
     }
 }
 
-fn read_line_slice(root: &Path, rp: &str, s_ln: usize, e_ln: usize) -> String {
+fn read_line_slice_block(root: &Path, rp: &str, s_ln: usize, e_ln: usize) -> SliceBlock {
+    let err_blk = |msg: String| SliceBlock {
+        canonical_path: String::new(),
+        display_path: rp.to_string(),
+        start_line: 0,
+        end_line: 0,
+        file_len: 0,
+        mtime_ns: 0,
+        text: msg,
+        dedupable: false,
+    };
     let full = match safe_resolve_under_root(root, rp) {
         Ok(p) => p,
-        Err(msg) => return format!("=== {} ===\n{}\n", rp, msg),
+        Err(msg) => return err_blk(format!("=== {} ===\n{}\n", rp, msg)),
+    };
+    let (file_len, mtime_ns) = match fs::metadata(&full) {
+        Ok(m) => {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), mt)
+        }
+        Err(_) => (0, 0),
     };
     let Ok(text) = fs::read_to_string(&full) else {
-        return format!("=== {} ===\n[missing file]\n", rp);
+        return err_blk(format!("=== {} ===\n[missing file]\n", rp));
     };
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
-        return format!("=== {} (0L) ===\n", rp);
+        return err_blk(format!("=== {} (0L) ===\n", rp));
     }
     let lo = s_ln.max(1).min(lines.len());
     let hi = e_ln.max(lo).min(lines.len()).min(lo + 350);
@@ -920,7 +1079,27 @@ fn read_line_slice(root: &Path, rp: &str, s_ln: usize, e_ln: usize) -> String {
     for ln in lo..=hi {
         out.push_str(&format!("{}: {}\n", ln, lines[ln - 1]));
     }
-    out
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let disp = full
+        .strip_prefix(&root_canon)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| rp.replace('\\', "/"));
+    let canon = if cfg!(windows) {
+        disp.to_ascii_lowercase()
+    } else {
+        disp.clone()
+    };
+    SliceBlock {
+        canonical_path: canon,
+        display_path: disp,
+        start_line: lo,
+        end_line: hi,
+        file_len,
+        mtime_ns,
+        text: out,
+        dedupable: true,
+    }
 }
 
 /// Hardened read-only `git diff` (zero repo mutations, `--no-optional-locks`, `--no-ext-diff`).
@@ -1226,15 +1405,193 @@ pub fn git_diff_summary(
     truncate_str(&out, max_chars)
 }
 
+/// Quote-aware shell-like tokenizer for read-only `git:` queries (rejects unclosed quotes).
+fn split_git_args(subcmd: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = subcmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            cur.push(chars.next().unwrap());
+                            continue;
+                        }
+                    }
+                    cur.push(ch);
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        out.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("[blocked] unclosed quote in git query".to_string());
+    }
+    if in_token {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+fn git_arg_touches_sensitive_file(arg: &str) -> bool {
+    let check_part = |part: &str| -> bool {
+        let trimmed = part.trim();
+        let stripped = if let Some((_, after_paren)) = trimmed.rsplit_once(')') {
+            after_paren
+        } else {
+            trimmed
+        };
+        for cand in [trimmed, stripped] {
+            let p = cand.replace('\\', "/");
+            for seg in p.split('/') {
+                if !seg.is_empty() && (is_sensitive_name(seg) || is_blocked_path_segment(Path::new(seg))) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    if check_part(arg) {
+        return true;
+    }
+    // Check EVERY colon-delimited segment so Git index stages (`:0:.env`, `:1:id_rsa`) and
+    // ref-path specs (`HEAD:config/.env`) can never bypass sensitivity checks via a second `:`.
+    for part in arg.split(':') {
+        if !part.is_empty() && check_part(part) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validated read-only git subcommand arguments (blocks mutating flags, file writes, and secret dumps).
+pub struct GitReadOnlyCmd {
+    pub args: Vec<String>,
+}
+
+impl GitReadOnlyCmd {
+    pub fn parse(subcmd: &str) -> Result<Self, String> {
+        let parts = split_git_args(subcmd)?;
+        if parts.is_empty() {
+            return Err("[error] empty git query".to_string());
+        }
+        let sub = parts[0].as_str();
+        let allowed = matches!(sub, "status" | "log" | "diff" | "show" | "branch" | "rev-parse");
+        if !allowed {
+            return Err(format!("[blocked] read-only git subcommand required, got '{}'", sub));
+        }
+        let rest = &parts[1..];
+        for tok in rest {
+            let low = tok.to_ascii_lowercase();
+            // Globally block config injection, repo redirection, file-writing outputs, and external diff helpers
+            if low == "-c"
+                || low.starts_with("-c=")
+                || low == "--config-env"
+                || low.starts_with("--config-env=")
+                || low == "--git-dir"
+                || low.starts_with("--git-dir=")
+                || low == "--work-tree"
+                || low.starts_with("--work-tree=")
+                || low == "--exec-path"
+                || low.starts_with("--exec-path=")
+                || low == "--namespace"
+                || low.starts_with("--namespace=")
+                || low == "--output"
+                || low.starts_with("--output=")
+                || low == "-o"
+                || (low.starts_with("-o") && !low.starts_with("--"))
+                || low == "--ext-diff"
+                || low == "--textconv"
+                || low == "--no-index"
+            {
+                return Err(format!("[blocked] unsafe git flag '{}' in read-only mode", tok));
+            }
+            if tok.starts_with(":(") || tok.starts_with(":/") || tok.starts_with(":!") || tok.starts_with(":^") {
+                return Err(format!("[blocked] git pathspec magic '{}' denied in read-only mode", tok));
+            }
+            if matches!(sub, "show" | "log" | "diff") && !tok.starts_with('-') && git_arg_touches_sensitive_file(tok) {
+                return Err(format!("[blocked] sensitive path '{}' denied in read-only git query", tok));
+            }
+        }
+        if sub == "branch" {
+            // Strict allowlist for `git branch` — blocks -d/-D/-m/-M/-f/--delete/--move/--copy and branch creation!
+            let mut expect_value = false;
+            for tok in rest {
+                if expect_value {
+                    expect_value = false;
+                    continue;
+                }
+                let ok_flag = matches!(
+                    tok.as_str(),
+                    "--list"
+                        | "-l"
+                        | "-a"
+                        | "--all"
+                        | "-r"
+                        | "--remotes"
+                        | "-v"
+                        | "-vv"
+                        | "--verbose"
+                        | "--show-current"
+                        | "--no-color"
+                        | "--color"
+                        | "--merged"
+                        | "--no-merged"
+                        | "--contains"
+                        | "--no-contains"
+                        | "--points-at"
+                        | "--abbrev"
+                        | "--no-abbrev"
+                ) || tok.starts_with("--sort=")
+                    || tok.starts_with("--format=")
+                    || tok.starts_with("--abbrev=")
+                    || tok.starts_with("--color=")
+                    || tok.starts_with("--contains=")
+                    || tok.starts_with("--no-contains=")
+                    || tok.starts_with("--merged=")
+                    || tok.starts_with("--no-merged=")
+                    || tok.starts_with("--points-at=");
+                if !ok_flag {
+                    return Err(format!(
+                        "[blocked] git branch only permits read-only listing flags, got '{}'",
+                        tok
+                    ));
+                }
+                if matches!(tok.as_str(), "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--points-at") {
+                    expect_value = true;
+                }
+            }
+        }
+        Ok(Self { args: parts })
+    }
+}
+
 fn run_git_readonly(root: &Path, subcmd: &str, max_chars: usize) -> String {
-    let parts: Vec<&str> = subcmd.split_whitespace().collect();
-    if parts.is_empty() {
-        return "[error] empty git query\n".to_string();
-    }
-    let allowed = matches!(parts[0], "status" | "log" | "diff" | "show" | "branch" | "rev-parse");
-    if !allowed {
-        return format!("[blocked] read-only git subcommand required, got '{}'\n", parts[0]);
-    }
+    let parsed = match GitReadOnlyCmd::parse(subcmd) {
+        Ok(c) => c,
+        Err(msg) => return format!("{}\n", msg),
+    };
     let mut cmd = Command::new("git");
     cmd.current_dir(root)
         .args([
@@ -1247,10 +1604,24 @@ fn run_git_readonly(root: &Path, subcmd: &str, max_chars: usize) -> String {
             "gpg.program=false",
             "-c",
             "core.pager=cat",
+            "-c",
+            "diff.external=",
         ])
-        .args(&parts);
+        .args(&parsed.args);
     match cmd.output() {
-        Ok(o) => truncate_str(&String::from_utf8_lossy(&o.stdout), max_chars),
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            if !o.status.success() && stdout.trim().is_empty() {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                let err_line = stderr.trim();
+                let code = o.status.code().unwrap_or(-1);
+                if !err_line.is_empty() {
+                    return truncate_str(&format!("[git exit {}]: {}\n", code, err_line), max_chars);
+                }
+                return format!("[git exit {}]\n", code);
+            }
+            truncate_str(&stdout, max_chars)
+        }
         Err(e) => format!("[git error: {}]\n", e),
     }
 }

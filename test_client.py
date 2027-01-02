@@ -50,9 +50,12 @@ class TestCodeModeMCP(unittest.TestCase):
         S.send_raw, S.recv_raw, S.rpc = send_raw, recv_raw, rpc
 
         try:
+            from memir import host_policy as _hp
+
+            expected_ver = _hp.get_version()
             init = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test"}})
             print("initialize:", init["result"]["serverInfo"], "| protocol:", init["result"]["protocolVersion"])
-            assert init["result"]["serverInfo"]["version"] == "1.4.4", init
+            assert init["result"]["serverInfo"]["version"] == expected_ver, init
         except BaseException:
             cls._shutdown_proc(check=False)
             raise

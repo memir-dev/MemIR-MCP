@@ -313,7 +313,6 @@ pub fn build_ignore_walker(root: &Path) -> Walk {
 pub fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, usize, u64) {
     let mut out = Vec::with_capacity(256);
     let mut doc_cfg_count = 0usize;
-    let mut sig: u64 = 14_695_981_039_346_656_037u64;
 
     for entry in build_ignore_walker(root) {
         let Ok(ent) = entry else { continue };
@@ -347,9 +346,6 @@ pub fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, usize, u64) {
             .to_string_lossy()
             .replace('\\', "/");
 
-        sig = (sig ^ len).wrapping_mul(1_099_511_628_211u64);
-        sig = (sig ^ (mtime_ns as u64)).wrapping_mul(1_099_511_628_211u64);
-
         out.push(DiscoveredFile {
             full_path: ent.into_path(),
             rel_path: rel,
@@ -359,6 +355,16 @@ pub fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, usize, u64) {
         });
     }
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    // Compute deterministic signature AFTER sorting, including rel_path so renames (`git mv`) always bust cache.
+    let mut sig: u64 = 14_695_981_039_346_656_037u64;
+    for d in &out {
+        for &b in d.rel_path.as_bytes() {
+            sig = (sig ^ (b as u64)).wrapping_mul(1_099_511_628_211u64);
+        }
+        sig = (sig ^ 0xffu64).wrapping_mul(1_099_511_628_211u64);
+        sig = (sig ^ d.len).wrapping_mul(1_099_511_628_211u64);
+        sig = (sig ^ (d.mtime_ns as u64)).wrapping_mul(1_099_511_628_211u64);
+    }
     (out, doc_cfg_count, sig)
 }
 
@@ -1286,6 +1292,98 @@ fn extract_py_docstring(body: Node, src: &[u8]) -> String {
     String::new()
 }
 
+fn extract_py_imports(ch: Node, src: &[u8], irf: &mut FileIR) {
+    let mut seen: FxHashSet<String> = irf.imports.iter().cloned().collect();
+    let mut push_imp = |m: String, imps: &mut Vec<String>| {
+        if !m.is_empty() && seen.insert(m.clone()) {
+            imps.push(m);
+        }
+    };
+    if ch.kind() == "import_statement" {
+        let mut cur = ch.walk();
+        for item in ch.named_children(&mut cur) {
+            match item.kind() {
+                "dotted_name" => {
+                    let mod_name = node_text(item, src).trim().to_string();
+                    if !mod_name.is_empty() {
+                        let leaf = mod_name.rsplit('.').next().unwrap_or(&mod_name).to_string();
+                        irf.import_aliases.insert(leaf, mod_name.clone());
+                        push_imp(mod_name, &mut irf.imports);
+                    }
+                }
+                "aliased_import" => {
+                    let name_s = item
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, src).trim().to_string())
+                        .unwrap_or_default();
+                    let alias_s = item
+                        .child_by_field_name("alias")
+                        .map(|n| node_text(n, src).trim().to_string())
+                        .unwrap_or_default();
+                    if !name_s.is_empty() {
+                        if !alias_s.is_empty() {
+                            irf.import_aliases.insert(alias_s, name_s.clone());
+                        }
+                        push_imp(name_s, &mut irf.imports);
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if ch.kind() == "import_from_statement" {
+        let raw_mod = ch
+            .child_by_field_name("module_name")
+            .map(|n| node_text(n, src).trim().to_string())
+            .unwrap_or_default();
+        let mod_norm = if raw_mod.starts_with('.') {
+            let dots = raw_mod.bytes().take_while(|&b| b == b'.').count();
+            let rest = raw_mod[dots..].replace('.', "/");
+            let prefix = if dots <= 1 {
+                "./".to_string()
+            } else {
+                "../".repeat(dots - 1)
+            };
+            format!("{}{}", prefix, rest)
+        } else {
+            raw_mod.clone()
+        };
+        if !mod_norm.is_empty() {
+            push_imp(mod_norm.clone(), &mut irf.imports);
+        }
+        let mut cur = ch.walk();
+        let mut past_mod = false;
+        for item in ch.named_children(&mut cur) {
+            if !past_mod && ch.child_by_field_name("module_name").map(|m| m.id()) == Some(item.id()) {
+                past_mod = true;
+                continue;
+            }
+            match item.kind() {
+                "dotted_name" => {
+                    let sym = node_text(item, src).trim().to_string();
+                    if !sym.is_empty() && !mod_norm.is_empty() {
+                        irf.import_aliases.insert(sym, mod_norm.clone());
+                    }
+                }
+                "aliased_import" => {
+                    let orig = item
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, src).trim().to_string())
+                        .unwrap_or_default();
+                    let alias = item
+                        .child_by_field_name("alias")
+                        .map(|n| node_text(n, src).trim().to_string())
+                        .unwrap_or_default();
+                    let key = if !alias.is_empty() { alias } else { orig };
+                    if !key.is_empty() && !mod_norm.is_empty() {
+                        irf.import_aliases.insert(key, mod_norm.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn walk_py_node(
     node: Node,
     src: &[u8],
@@ -1297,8 +1395,7 @@ fn walk_py_node(
     let mut cur = node.walk();
     for ch in node.named_children(&mut cur) {
         if ch.kind() == "import_statement" || ch.kind() == "import_from_statement" {
-            let txt = node_text(ch, src).trim().to_string();
-            irf.imports.push(txt);
+            extract_py_imports(ch, src, irf);
             continue;
         }
         let target = if ch.kind() == "decorated_definition" {
@@ -1404,7 +1501,16 @@ fn walk_py_node(
                     scope.pop();
                 }
             }
-            "if_statement" | "try_statement" | "with_statement" | "block" => {
+            "if_statement"
+            | "elif_clause"
+            | "else_clause"
+            | "try_statement"
+            | "except_clause"
+            | "finally_clause"
+            | "with_statement"
+            | "match_statement"
+            | "case_clause"
+            | "block" => {
                 walk_py_node(target, src, rel_path, scope, irf, tables);
             }
             _ => {}
@@ -1473,6 +1579,130 @@ fn collect_rust_calls(node: Node, src: &[u8], seen: &mut FxHashSet<String>, out:
     }
 }
 
+fn collect_rust_use_leaves(
+    node: Node,
+    src: &[u8],
+    prefix: &[String],
+    out: &mut Vec<(Vec<String>, Option<String>)>,
+) {
+    match node.kind() {
+        "identifier" | "crate" | "self" | "super" => {
+            let mut segs = prefix.to_vec();
+            let t = node_text(node, src).trim().to_string();
+            if !t.is_empty() {
+                segs.push(t);
+            }
+            out.push((segs, None));
+        }
+        "scoped_identifier" => {
+            let raw = node_text(node, src);
+            let mut segs = prefix.to_vec();
+            for p in raw.split("::") {
+                let t = p.trim();
+                if !t.is_empty() {
+                    segs.push(t.to_string());
+                }
+            }
+            out.push((segs, None));
+        }
+        "use_as_clause" => {
+            let alias = node
+                .child_by_field_name("alias")
+                .map(|n| node_text(n, src).trim().to_string());
+            if let Some(path_n) = node.child_by_field_name("path") {
+                let mut tmp = Vec::new();
+                collect_rust_use_leaves(path_n, src, prefix, &mut tmp);
+                for (segs, _) in tmp {
+                    out.push((segs, alias.clone()));
+                }
+            }
+        }
+        "scoped_use_list" => {
+            let mut segs = prefix.to_vec();
+            if let Some(path_n) = node.child_by_field_name("path") {
+                for p in node_text(path_n, src).split("::") {
+                    let t = p.trim();
+                    if !t.is_empty() {
+                        segs.push(t.to_string());
+                    }
+                }
+            }
+            if let Some(list_n) = node.child_by_field_name("list") {
+                collect_rust_use_leaves(list_n, src, &segs, out);
+            }
+        }
+        "use_list" => {
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                collect_rust_use_leaves(ch, src, prefix, out);
+            }
+        }
+        "use_wildcard" => {
+            let mut segs = prefix.to_vec();
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                for p in node_text(ch, src).split("::") {
+                    let t = p.trim();
+                    if !t.is_empty() {
+                        segs.push(t.to_string());
+                    }
+                }
+            }
+            segs.push("*".to_string());
+            out.push((segs, None));
+        }
+        _ => {}
+    }
+}
+
+fn extract_rust_use(ch: Node, src: &[u8], irf: &mut FileIR) {
+    let Some(arg) = ch.child_by_field_name("argument") else {
+        return;
+    };
+    let mut leaves = Vec::new();
+    collect_rust_use_leaves(arg, src, &[], &mut leaves);
+    let mut seen: FxHashSet<String> = irf.imports.iter().cloned().collect();
+    for (segs, alias) in leaves {
+        if segs.is_empty() {
+            continue;
+        }
+        let is_local = matches!(segs[0].as_str(), "crate" | "super" | "self");
+        let clean: Vec<&str> = segs
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|s| !matches!(*s, "crate" | "super" | "self"))
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        let (mod_path, sym_name) = if clean.len() == 1 {
+            (clean[0].to_string(), clean[0].to_string())
+        } else {
+            let last = *clean.last().unwrap();
+            let mod_segs = &clean[..clean.len() - 1];
+            if last == "*" {
+                (mod_segs.join("/"), String::new())
+            } else {
+                (mod_segs.join("/"), last.to_string())
+            }
+        };
+        if is_local || !matches!(clean[0], "std" | "core" | "alloc") {
+            let imp_key = if is_local {
+                format!("./{}", mod_path)
+            } else {
+                mod_path.clone()
+            };
+            if seen.insert(imp_key.clone()) {
+                irf.imports.push(imp_key.clone());
+            }
+            let bind = alias.unwrap_or(sym_name);
+            if !bind.is_empty() && bind != "*" {
+                irf.import_aliases.insert(bind, imp_key);
+            }
+        }
+    }
+}
+
 fn walk_rust_node(
     node: Node,
     src: &[u8],
@@ -1484,6 +1714,9 @@ fn walk_rust_node(
     let mut cur = node.walk();
     for ch in node.named_children(&mut cur) {
         match ch.kind() {
+            "use_declaration" => {
+                extract_rust_use(ch, src, irf);
+            }
             "struct_item" | "enum_item" | "trait_item" => {
                 if let Some(n) = ch.child_by_field_name("name") {
                     let tname = node_text(n, src).to_string();
@@ -1994,209 +2227,250 @@ fn extract_other_lexical(
 }
 
 // ---------------------------------------------------------------------------
-// Dedicated Luau / Lua Extractor (Roblox services, type annotations, require, end-blocks)
+// Dedicated Luau / Lua Full-File Token-Stream Scanner (Roblox services, `[=*=[`, backticks, multiline `if`)
 // ---------------------------------------------------------------------------
-fn lua_regexes() -> &'static (Regex, Regex, Regex, Regex, Regex, Regex, Regex) {
-    static RES: OnceLock<(Regex, Regex, Regex, Regex, Regex, Regex, Regex)> = OnceLock::new();
-    RES.get_or_init(|| {
-        (
-            // 0: function Mod:Method(...) or local function foo(...)
-            Regex::new(r"^\s*(?:local\s+)?function\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)?)\s*(?:<[^>]*>)?\s*\(([^)]*)\)").unwrap(),
-            // 1: Mod.Method = function(...) or local foo = function(...)
-            Regex::new(r"^\s*(?:local\s+)?([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)?)\s*=\s*function\s*(?:<[^>]*>)?\s*\(([^)]*)\)").unwrap(),
-            // 2: local Foo = require(...)
-            Regex::new(r#"^\s*(?:local\s+)?([A-Za-z_]\w*)\s*=\s*require\(\s*([^\n]+)\)"#).unwrap(),
-            // 3: bare require(...) or Roblox pcall(require, ...) / requireShared("...")
-            Regex::new(r#"(?:pcall\(\s*require\s*,\s*|require(?:Shared|Service|Module)?\(\s*)([^\n]+)\)"#).unwrap(),
-            // 4: WaitForChild("Name") / FindFirstChild("Name")
-            Regex::new(r#"(?:WaitForChild|FindFirstChild)\(\s*["']([^"']+)["']\s*\)"#).unwrap(),
-            // 5: block keywords & expression delimiters for `end` depth matching
-            Regex::new(r"\b(?:function|if|elseif|then|else|for|while|do|repeat|until|end|return|and|or|not)\b|[=(),{}+*/;<>~]|\.\.").unwrap(),
-            // 6: call sites (`foo(`, `Mod.Func(`, `obj:Method(`)
-            Regex::new(r"\b([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*){0,2})\s*\(").unwrap(),
-        )
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LuaTokKind {
+    Ident,
+    Str,
+    Sym,
 }
 
-fn parse_lua_require_target(raw_expr: &str) -> String {
-    let expr = raw_expr.trim();
-    if expr.len() >= 2
-        && ((expr.starts_with('"') && expr.ends_with('"'))
-            || (expr.starts_with('\'') && expr.ends_with('\'')))
-    {
-        return expr[1..expr.len() - 1].trim().to_string();
-    }
-    let child_re = &lua_regexes().4;
-    let mut last_child: Option<String> = None;
-    for cap in child_re.captures_iter(expr) {
-        if let Some(m) = cap.get(1) {
-            last_child = Some(m.as_str().to_string());
-        }
-    }
-    if let Some(ch) = last_child {
-        return ch;
-    }
-    let cleaned: String = expr
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .trim_end_matches(')')
-        .to_string();
-    cleaned
-        .split(['.', ':', '/'])
-        .filter(|p| !p.is_empty() && !matches!(*p, "script" | "Parent" | "game"))
-        .last()
-        .unwrap_or(expr)
-        .to_string()
+struct LuaTok {
+    kind: LuaTokKind,
+    text: String,
+    line: usize,
 }
 
-fn strip_lua_line_code(raw: &str, mut in_long_comment: bool, mut in_long_str: bool) -> (String, bool, bool) {
-    let bytes = raw.as_bytes();
+/// Check for Lua long-bracket opener `[=*=[` at `bytes[pos..]`, returning `Some((eq_count, total_open_len))`.
+fn match_lua_long_open(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if pos >= bytes.len() || bytes[pos] != b'[' {
+        return None;
+    }
+    let mut j = pos + 1;
+    while j < bytes.len() && bytes[j] == b'=' {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'[' {
+        Some((j - pos - 1, j - pos + 1))
+    } else {
+        None
+    }
+}
+
+/// Advance past matching Lua long-bracket closer `]=*]` with `eq_count` equals signs, updating `line`.
+fn skip_lua_long_body(bytes: &[u8], mut i: usize, eq_count: usize, line: &mut usize) -> usize {
     let n = bytes.len();
-    let mut out = String::with_capacity(n);
+    while i < n {
+        if bytes[i] == b'\n' {
+            *line += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b']' {
+            let mut j = i + 1;
+            let mut eq = 0usize;
+            while j < n && bytes[j] == b'=' && eq < eq_count {
+                j += 1;
+                eq += 1;
+            }
+            if eq == eq_count && j < n && bytes[j] == b']' {
+                return j + 1;
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Continuous full-file Luau/Lua tokenizer: preserves `prev_tok` across newlines, strips `--[=*=[` comments,
+/// quoted strings, and Luau interpolated backtick strings `` `...{expr}...` `` accurately.
+fn tokenize_lua_full(text: &str) -> Vec<LuaTok> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut toks: Vec<LuaTok> = Vec::with_capacity((n / 8).min(8192));
     let mut i = 0usize;
-    let mut quote: u8 = 0;
+    let mut line = 1usize;
 
     while i < n {
-        if in_long_comment {
-            if let Some(rel) = raw[i..].find("]]") {
-                in_long_comment = false;
-                i += rel + 2;
-                out.push(' ');
-                continue;
-            } else {
-                return (out, true, false);
-            }
-        }
-        if in_long_str {
-            if let Some(rel) = raw[i..].find("]]") {
-                in_long_str = false;
-                i += rel + 2;
-                out.push(' ');
-                continue;
-            } else {
-                return (out, false, true);
-            }
-        }
         let b = bytes[i];
-        if quote != 0 {
-            if b == b'\\' && i + 1 < n {
-                i += 2;
-                continue;
-            }
-            if b == quote {
-                quote = 0;
-                out.push(' ');
-            }
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b == b' ' || b == b'\t' || b == b'\r' || b == 0x0c {
             i += 1;
             continue;
         }
         if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
-            if i + 3 < n && bytes[i + 2] == b'[' && bytes[i + 3] == b'[' {
-                in_long_comment = true;
-                i += 4;
+            i += 2;
+            if let Some((eqs, open_len)) = match_lua_long_open(bytes, i) {
+                i = skip_lua_long_body(bytes, i + open_len, eqs, &mut line);
+            } else {
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'[' {
+            if let Some((eqs, open_len)) = match_lua_long_open(bytes, i) {
+                let start_line = line;
+                i = skip_lua_long_body(bytes, i + open_len, eqs, &mut line);
+                toks.push(LuaTok {
+                    kind: LuaTokKind::Str,
+                    text: String::new(),
+                    line: start_line,
+                });
                 continue;
             }
-            break;
         }
-        if b == b'[' && i + 1 < n && bytes[i + 1] == b'[' {
-            in_long_str = true;
-            i += 2;
-            continue;
-        }
-        if b == b'"' || b == b'\'' || b == b'`' {
-            quote = b;
-            out.push(' ');
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let start_line = line;
             i += 1;
+            let body_start = i;
+            let mut has_escape = false;
+            while i < n {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < n {
+                    has_escape = true;
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == b'\n' {
+                    line += 1;
+                    i += 1;
+                    break;
+                }
+                if c == q {
+                    let body = if !has_escape && i.saturating_sub(body_start) <= 128 {
+                        String::from_utf8_lossy(&bytes[body_start..i]).into_owned()
+                    } else {
+                        String::new()
+                    };
+                    toks.push(LuaTok {
+                        kind: LuaTokKind::Str,
+                        text: body,
+                        line: start_line,
+                    });
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
             continue;
         }
-        // Safe UTF-8 char copy
-        if let Some(ch) = raw[i..].chars().next() {
-            out.push(ch);
+        if b == b'`' {
+            let start_line = line;
+            i += 1;
+            let mut interp_depth = 0usize;
+            while i < n {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < n {
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == b'\n' {
+                    line += 1;
+                    i += 1;
+                    continue;
+                }
+                if c == b'{' {
+                    interp_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if c == b'}' && interp_depth > 0 {
+                    interp_depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                if c == b'`' && interp_depth == 0 {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            toks.push(LuaTok {
+                kind: LuaTokKind::Str,
+                text: String::new(),
+                line: start_line,
+            });
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(LuaTok {
+                kind: LuaTokKind::Ident,
+                text: String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+                line,
+            });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            toks.push(LuaTok {
+                kind: LuaTokKind::Sym,
+                text: "0".to_string(),
+                line,
+            });
+            continue;
+        }
+        if i + 1 < n {
+            let pair = [b, bytes[i + 1]];
+            if matches!(
+                &pair,
+                b".." | b"->" | b"==" | b"~=" | b"<=" | b">=" | b"//" | b"::" | b"+=" | b"-=" | b"*=" | b"/="
+            ) {
+                toks.push(LuaTok {
+                    kind: LuaTokKind::Sym,
+                    text: String::from_utf8_lossy(&pair).into_owned(),
+                    line,
+                });
+                i += 2;
+                continue;
+            }
+        }
+        if b.is_ascii() {
+            toks.push(LuaTok {
+                kind: LuaTokKind::Sym,
+                text: (b as char).to_string(),
+                line,
+            });
+            i += 1;
+        } else if let Some(ch) = text[i..].chars().next() {
             i += ch.len_utf8();
         } else {
             break;
         }
     }
-    (out, in_long_comment, in_long_str)
+    toks
 }
 
-fn find_lua_func_end(lines: &[&str], start_idx: usize) -> usize {
-    let tok_re = &lua_regexes().5;
-    let mut depth: i32 = 0;
-    let mut in_lc = false;
-    let mut in_ls = false;
-    let n = lines.len();
-    let decl_indent = lines[start_idx]
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-
-    for j in start_idx..n {
-        let (clean, nlc, nls) = strip_lua_line_code(lines[j], in_lc, in_ls);
-        in_lc = nlc;
-        in_ls = nls;
-        let trimmed = clean.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let scan_txt = if j == start_idx {
-            if let Some(pos) = clean.find("function") {
-                &clean[pos..]
-            } else {
-                clean.as_str()
-            }
-        } else {
-            clean.as_str()
-        };
-        let mut prev_tok: Option<&str> = None;
-        for m in tok_re.find_iter(scan_txt) {
-            let tok = m.as_str();
-            match tok {
-                "function" | "do" | "repeat" => depth += 1,
-                "until" => depth = (depth - 1).max(0),
-                "if" => {
-                    let is_stmt_prev = prev_tok.is_none()
-                        || matches!(prev_tok, Some(";" | "do" | "then" | "else"));
-                    if is_stmt_prev {
-                        let s_l = scan_txt.trim_start();
-                        if prev_tok.is_some()
-                            || s_l.starts_with("if ")
-                            || s_l.starts_with("if(")
-                            || s_l == "if"
-                        {
-                            depth += 1;
-                        }
-                    }
-                }
-                "end" => {
-                    depth -= 1;
-                    if depth <= 0 {
-                        return j + 1;
-                    }
-                }
-                _ => {}
-            }
-            prev_tok = Some(tok);
-        }
-        if j > start_idx && depth == 1 {
-            if trimmed == "end"
-                || trimmed.starts_with("end ")
-                || trimmed.starts_with("end)")
-                || trimmed.starts_with("end,")
-                || trimmed.starts_with("end;")
-            {
-                let ind_j = lines[j]
-                    .bytes()
-                    .take_while(|&b| b == b' ' || b == b'\t')
-                    .count();
-                if ind_j <= decl_indent {
-                    return j + 1;
-                }
-            }
-        }
-    }
-    n.min(start_idx + 120)
+fn is_lua_value_expecting_prev(tok: Option<&LuaTok>) -> bool {
+    let Some(t) = tok else { return false };
+    matches!(
+        t.text.as_str(),
+        "=" | "+=" | "-=" | "*=" | "/=" | "return" | "(" | "[" | "{" | "," | "elseif" | "then"
+            | "else" | ":" | "->" | ".." | "+" | "-" | "*" | "/" | "//" | "%" | "^"
+            | "==" | "~=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "not"
+    )
 }
 
 fn is_lua_stdlib_call(raw_call: &str) -> bool {
@@ -2208,6 +2482,7 @@ fn is_lua_stdlib_call(raw_call: &str) -> bool {
                 | "CFrame" | "Color3" | "BrickColor" | "Instance" | "Random"
                 | "TweenInfo" | "NumberSequence" | "ColorSequence" | "NumberRange"
                 | "Rect" | "Region3" | "RaycastParams" | "OverlapParams" | "Enum" | "game"
+                | "workspace" | "DateTime" | "PhysicalProperties" | "Font" | "Content"
         ) {
             return true;
         }
@@ -2234,43 +2509,104 @@ fn is_lua_stdlib_call(raw_call: &str) -> bool {
     )
 }
 
-fn extract_lua_calls(lines: &[&str], start_idx: usize, end_line: usize) -> Vec<String> {
-    let call_re = &lua_regexes().6;
-    let mut out = Vec::new();
-    let mut seen = FxHashSet::default();
-    let hi = end_line.min(lines.len());
-    let mut in_lc = false;
-    let mut in_ls = false;
-
-    for i in start_idx..hi {
-        let (clean, nlc, nls) = strip_lua_line_code(lines[i], in_lc, in_ls);
-        in_lc = nlc;
-        in_ls = nls;
-        if clean.trim().is_empty() {
-            continue;
+fn parse_lua_require_tokens(toks: &[LuaTok], open_paren: usize) -> (String, usize) {
+    let mut depth = 0i32;
+    let mut end_idx = open_paren;
+    let mut last_child_str = String::new();
+    let mut first_str = String::new();
+    let mut last_ident = String::new();
+    let mut j = open_paren;
+    while j < toks.len() {
+        let t = &toks[j];
+        if t.text == "(" {
+            depth += 1;
+        } else if t.text == ")" {
+            depth -= 1;
+            end_idx = j;
+            if depth <= 0 {
+                break;
+            }
+        } else if t.kind == LuaTokKind::Str && !t.text.is_empty() {
+            if first_str.is_empty() {
+                first_str = t.text.clone();
+            }
+            if j >= 2
+                && toks[j - 1].text == "("
+                && matches!(toks[j - 2].text.as_str(), "WaitForChild" | "FindFirstChild")
+            {
+                last_child_str = t.text.clone();
+            }
+        } else if t.kind == LuaTokKind::Ident
+            && !matches!(
+                t.text.as_str(),
+                "script" | "Parent" | "game" | "require" | "WaitForChild" | "FindFirstChild" | "GetService"
+            )
+        {
+            last_ident = t.text.clone();
         }
-        for cap in call_re.captures_iter(&clean) {
-            let raw = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-            if raw.len() < 2 {
-                continue;
+        j += 1;
+    }
+    let target = if !last_child_str.is_empty() {
+        last_child_str
+    } else if !first_str.is_empty() {
+        first_str
+    } else {
+        last_ident
+    };
+    (target, end_idx)
+}
+
+fn skip_lua_parens(toks: &[LuaTok], open_paren: usize) -> (String, usize) {
+    let mut depth = 0i32;
+    let mut parts: Vec<&str> = Vec::new();
+    let mut j = open_paren;
+    while j < toks.len() {
+        let t = &toks[j];
+        if t.text == "(" {
+            depth += 1;
+            if depth > 1 {
+                parts.push("(");
             }
-            let norm = raw.replace(':', ".");
-            if is_lua_stdlib_call(&norm) {
-                continue;
+        } else if t.text == ")" {
+            depth -= 1;
+            if depth <= 0 {
+                return (clean_args(&parts.join(" ")), j);
             }
-            let leaf = norm.rsplit('.').next().unwrap_or(&norm);
-            if leaf.len() < 2 || is_keyword_call(leaf) {
-                continue;
-            }
-            if seen.insert(norm.clone()) {
-                out.push(norm);
-                if out.len() >= 64 {
-                    return out;
+            parts.push(")");
+        } else if depth >= 1 && parts.len() < 48 {
+            parts.push(&t.text);
+        }
+        j += 1;
+    }
+    (clean_args(&parts.join(" ")), toks.len().saturating_sub(1))
+}
+
+fn skip_lua_generics(toks: &[LuaTok], mut j: usize) -> usize {
+    if j < toks.len() && toks[j].text == "<" {
+        let mut depth = 0i32;
+        while j < toks.len() {
+            if toks[j].text == "<" {
+                depth += 1;
+            } else if toks[j].text == ">" {
+                depth -= 1;
+                j += 1;
+                if depth <= 0 {
+                    break;
                 }
+                continue;
             }
+            j += 1;
         }
     }
-    out
+    j
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LuaBlock {
+    Func(Option<usize>),
+    Control,
+    LoopPendingDo,
+    Repeat,
 }
 
 pub fn extract_lua_luau(
@@ -2296,113 +2632,210 @@ pub fn extract_lua_luau(
         tables: Vec::new(),
     };
 
-    let (fn_re, assign_fn_re, req_assign_re, req_re, _, _, _) = lua_regexes();
+    let toks = tokenize_lua_full(text);
+    let n = toks.len();
     let mut seen_imp: FxHashSet<String> = FxHashSet::default();
+    let mut block_stack: Vec<LuaBlock> = Vec::new();
+    let mut call_seen: Vec<FxHashSet<String>> = Vec::new();
+    let mut i = 0usize;
 
-    for ln in &lines {
-        if let Some(cap) = req_assign_re.captures(ln) {
-            let al = cap.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
-            let raw_req = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-            let mod_tok = parse_lua_require_target(raw_req);
-            if !mod_tok.is_empty() {
-                if !al.is_empty() {
-                    irf.import_aliases.insert(al, mod_tok.clone());
+    while i < n {
+        let tok = &toks[i];
+        let prev = if i > 0 { Some(&toks[i - 1]) } else { None };
+
+        if tok.kind == LuaTokKind::Ident
+            && matches!(tok.text.as_str(), "require" | "requireShared" | "requireService" | "requireModule")
+            && i + 1 < n
+            && toks[i + 1].text == "("
+        {
+            let alias = if i >= 2 && toks[i - 1].text == "=" && toks[i - 2].kind == LuaTokKind::Ident {
+                Some(toks[i - 2].text.clone())
+            } else {
+                None
+            };
+            let (target, end_j) = parse_lua_require_tokens(&toks, i + 1);
+            if !target.is_empty() {
+                if let Some(al) = alias {
+                    irf.import_aliases.insert(al, target.clone());
                 }
-                if seen_imp.insert(mod_tok.clone()) {
-                    irf.imports.push(mod_tok);
+                if seen_imp.insert(target.clone()) {
+                    irf.imports.push(target);
                 }
             }
-        }
-    }
-    for cap in req_re.captures_iter(text) {
-        let raw_req = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let mod_tok = parse_lua_require_target(raw_req);
-        if !mod_tok.is_empty() && seen_imp.insert(mod_tok.clone()) {
-            irf.imports.push(mod_tok);
-        }
-    }
-
-    // Collect function declarations (stripping comments/strings first so `"Goku SSJ (Self)"` is never touched)
-    let mut decls: Vec<(usize, usize, String, String)> = Vec::new();
-    let mut in_lc = false;
-    let mut in_ls = false;
-    let n = lines.len();
-    for idx in 0..n {
-        let (clean, nlc, nls) = strip_lua_line_code(lines[idx], in_lc, in_ls);
-        in_lc = nlc;
-        in_ls = nls;
-        if !clean.contains("function") || !clean.contains('(') {
+            i = end_j + 1;
             continue;
         }
-        let mut sig_end = idx;
-        let matched = fn_re.captures(&clean).or_else(|| assign_fn_re.captures(&clean));
-        if let Some(cap) = matched {
-            let rname = cap.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
-            let rargs = cap.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-            if !rname.is_empty() {
-                decls.push((idx, sig_end, rname, clean_args(&rargs)));
+        if tok.kind == LuaTokKind::Ident
+            && tok.text == "pcall"
+            && i + 3 < n
+            && toks[i + 1].text == "("
+            && toks[i + 2].text == "require"
+            && toks[i + 3].text == ","
+        {
+            let (target, end_j) = parse_lua_require_tokens(&toks, i + 1);
+            if !target.is_empty() && seen_imp.insert(target.clone()) {
+                irf.imports.push(target);
             }
-        } else {
-            // Multi-line Luau signature (e.g. annotated parameters across multiple lines)
-            let mut joined = clean.clone();
-            let mut j_lc = in_lc;
-            let mut j_ls = in_ls;
-            for k in (idx + 1)..n.min(idx + 12) {
-                let (ck, klc, kls) = strip_lua_line_code(lines[k], j_lc, j_ls);
-                j_lc = klc;
-                j_ls = kls;
-                joined.push(' ');
-                joined.push_str(ck.trim());
-                sig_end = k;
-                if ck.contains(')') {
-                    break;
-                }
-            }
-            if let Some(cap) = fn_re.captures(&joined).or_else(|| assign_fn_re.captures(&joined)) {
-                let rname = cap.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
-                let rargs = cap.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
-                if !rname.is_empty() {
-                    decls.push((idx, sig_end, rname, clean_args(&rargs)));
-                }
-            }
-        }
-    }
-
-    let mut active_fn_end: usize = 0;
-    for (idx, sig_end, raw_name, fargs) in decls {
-        let is_member = raw_name.contains(':') || raw_name.contains('.');
-        if idx < active_fn_end && !is_member {
+            i = end_j + 1;
             continue;
         }
-        let fend = find_lua_func_end(&lines, idx);
-        if fend > active_fn_end {
-            active_fn_end = fend;
+
+        if tok.kind == LuaTokKind::Ident {
+            match tok.text.as_str() {
+                "function" => {
+                    let mut raw_name: Option<String> = None;
+                    let mut j = i + 1;
+                    if j < n && toks[j].kind == LuaTokKind::Ident {
+                        let mut nm = toks[j].text.clone();
+                        j += 1;
+                        while j + 1 < n
+                            && (toks[j].text == "." || toks[j].text == ":")
+                            && toks[j + 1].kind == LuaTokKind::Ident
+                        {
+                            nm.push_str(&toks[j].text);
+                            nm.push_str(&toks[j + 1].text);
+                            j += 2;
+                        }
+                        raw_name = Some(nm);
+                    } else if i >= 2 && toks[i - 1].text == "=" && toks[i - 2].kind == LuaTokKind::Ident {
+                        let mut k = i - 2;
+                        let mut parts = vec![toks[k].text.as_str()];
+                        while k >= 2
+                            && (toks[k - 1].text == "." || toks[k - 1].text == ":")
+                            && toks[k - 2].kind == LuaTokKind::Ident
+                        {
+                            parts.push(toks[k - 1].text.as_str());
+                            parts.push(toks[k - 2].text.as_str());
+                            k -= 2;
+                        }
+                        parts.reverse();
+                        raw_name = Some(parts.concat());
+                    }
+                    j = skip_lua_generics(&toks, j);
+                    let (fargs, sig_end_idx) = if j < n && toks[j].text == "(" {
+                        skip_lua_parens(&toks, j)
+                    } else {
+                        (String::new(), j.saturating_sub(1))
+                    };
+                    if let Some(rn) = raw_name {
+                        let (cls_n, fn_n, local_k) = if let Some((c, f)) = rn.rsplit_once(':') {
+                            (c.to_string(), f.to_string(), format!("{}.{}", c, f))
+                        } else if let Some((c, f)) = rn.rsplit_once('.') {
+                            (c.to_string(), f.to_string(), format!("{}.{}", c, f))
+                        } else {
+                            (String::new(), rn.clone(), rn)
+                        };
+                        let sym_idx = irf.symbols.len();
+                        let start_line = tok.line;
+                        let lead_idx = start_line.saturating_sub(1);
+                        irf.symbols.push(Symbol {
+                            sym_id: String::new(),
+                            local_key: local_k,
+                            kind: "fn",
+                            name: fn_n,
+                            cls_name: cls_n,
+                            rel_path: rel_path.to_string(),
+                            start_line,
+                            end_line: start_line,
+                            args: fargs,
+                            summary: leading_comment(&lines, lead_idx),
+                            route_key: None,
+                            sql_ops: Vec::new(),
+                            raw_calls: Vec::new(),
+                            callers: Vec::new(),
+                            callees: Vec::new(),
+                        });
+                        call_seen.push(FxHashSet::default());
+                        block_stack.push(LuaBlock::Func(Some(sym_idx)));
+                    } else {
+                        block_stack.push(LuaBlock::Func(None));
+                    }
+                    i = sig_end_idx + 1;
+                    continue;
+                }
+                "if" => {
+                    if !is_lua_value_expecting_prev(prev) {
+                        block_stack.push(LuaBlock::Control);
+                    }
+                    i += 1;
+                    continue;
+                }
+                "for" | "while" => {
+                    block_stack.push(LuaBlock::LoopPendingDo);
+                    i += 1;
+                    continue;
+                }
+                "do" => {
+                    if block_stack.last() == Some(&LuaBlock::LoopPendingDo) {
+                        *block_stack.last_mut().unwrap() = LuaBlock::Control;
+                    } else {
+                        block_stack.push(LuaBlock::Control);
+                    }
+                    i += 1;
+                    continue;
+                }
+                "repeat" => {
+                    block_stack.push(LuaBlock::Repeat);
+                    i += 1;
+                    continue;
+                }
+                "until" => {
+                    if let Some(pos) = block_stack.iter().rposition(|b| *b == LuaBlock::Repeat) {
+                        block_stack.remove(pos);
+                    }
+                    i += 1;
+                    continue;
+                }
+                "end" => {
+                    if let Some(blk) = block_stack.pop() {
+                        if let LuaBlock::Func(Some(sym_idx)) = blk {
+                            irf.symbols[sym_idx].end_line = tok.line.max(irf.symbols[sym_idx].start_line);
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+
+            if let Some(LuaBlock::Func(Some(active_sym))) =
+                block_stack.iter().rev().find(|b| matches!(b, LuaBlock::Func(Some(_)))).copied()
+            {
+                if irf.symbols[active_sym].raw_calls.len() < 64 {
+                    let mut j = i;
+                    let mut chain = tok.text.clone();
+                    let mut hops = 0usize;
+                    while j + 2 < n
+                        && hops < 2
+                        && (toks[j + 1].text == "." || toks[j + 1].text == ":")
+                        && toks[j + 2].kind == LuaTokKind::Ident
+                    {
+                        chain.push('.');
+                        chain.push_str(&toks[j + 2].text);
+                        j += 2;
+                        hops += 1;
+                    }
+                    if j + 1 < n && toks[j + 1].text == "(" && chain.len() >= 2 && !is_lua_stdlib_call(&chain) {
+                        let leaf = chain.rsplit('.').next().unwrap_or(&chain);
+                        if leaf.len() >= 2 && !is_keyword_call(leaf) && call_seen[active_sym].insert(chain.clone()) {
+                            irf.symbols[active_sym].raw_calls.push(chain);
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
         }
-        let (cls_n, fn_n, local_k) = if let Some((c, f)) = raw_name.split_once(':') {
-            (c.to_string(), f.to_string(), format!("{}.{}", c, f))
-        } else if let Some((c, f)) = raw_name.split_once('.') {
-            (c.to_string(), f.to_string(), format!("{}.{}", c, f))
-        } else {
-            (String::new(), raw_name.clone(), raw_name)
-        };
-        let calls = extract_lua_calls(&lines, (sig_end + 1).min(fend), fend);
-        irf.symbols.push(Symbol {
-            sym_id: String::new(),
-            local_key: local_k,
-            kind: "fn",
-            name: fn_n,
-            cls_name: cls_n,
-            rel_path: rel_path.to_string(),
-            start_line: idx + 1,
-            end_line: fend,
-            args: fargs,
-            summary: leading_comment(&lines, idx),
-            route_key: None,
-            sql_ops: Vec::new(),
-            raw_calls: calls,
-            callers: Vec::new(),
-            callees: Vec::new(),
-        });
+        i += 1;
+    }
+
+    let eof_line = lines.len().max(1);
+    for blk in block_stack {
+        if let LuaBlock::Func(Some(sym_idx)) = blk {
+            if irf.symbols[sym_idx].end_line <= irf.symbols[sym_idx].start_line {
+                irf.symbols[sym_idx].end_line = eof_line;
+            }
+        }
     }
 
     irf

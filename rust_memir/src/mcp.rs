@@ -3,7 +3,10 @@ use crate::graph::{
     find_importers_text, find_tests_text, get_or_extract, lint_symbol_names, map_cached,
     pack_handoff, read_memir_memory, render_memir_delta, trace_flow,
 };
-use crate::ops::{batch_search, git_diff_summary, outline_files, slice_targets};
+use crate::ops::{
+    batch_search, format_slice_blocks, git_diff_summary, layout_slice_blocks, outline_files,
+    resolve_slice_blocks, IntactSliceReceipt, RenderedSliceItem, SliceBlock, SliceReceiptMeta,
+};
 use crate::types::{EngineCache, DEFAULT_MAX_CHARS, INLINE_HARD_CAP};
 use crate::worker::WorkerPool;
 use serde::{Deserialize, Deserializer};
@@ -76,40 +79,166 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn is_non_project_dir(p: &Path) -> bool {
-    let norm = fs::canonicalize(p)
-        .unwrap_or_else(|_| p.to_path_buf())
+const PROJECT_MARKERS: &[&str] = &[
+    ".git",
+    "package.json",
+    "Cargo.toml",
+    "pyproject.toml",
+    "go.mod",
+    "default.project.json",
+    "CMakeLists.txt",
+    "pom.xml",
+];
+
+/// Strip Windows verbatim `\\?\` prefix and collapse `.` / `..` lexically so jail checks cannot be bypassed.
+pub(crate) fn normalize_path_for_jail(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let raw = p.to_string_lossy();
+    let stripped = if cfg!(windows) {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", rest)
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            raw.into_owned()
+        }
+    } else {
+        raw.into_owned()
+    };
+    let mut out = PathBuf::new();
+    for comp in Path::new(&stripped).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if cfg!(windows) {
+        PathBuf::from(out.to_string_lossy().to_ascii_lowercase())
+    } else {
+        out
+    }
+}
+
+/// Resolve `req` against `ws_root` and verify it stays strictly inside `ws_root` (fail-closed on `..` escape).
+pub(crate) fn verify_within_workspace_jail(ws_root: &Path, req: &Path) -> Result<PathBuf, String> {
+    let ws_canon_raw = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+    let ws_norm = normalize_path_for_jail(&ws_canon_raw);
+    let candidate = if req.is_absolute() {
+        req.to_path_buf()
+    } else {
+        ws_canon_raw.join(req)
+    };
+    let resolved_raw = if let Ok(c) = fs::canonicalize(&candidate) {
+        c
+    } else {
+        let lex = normalize_path_for_jail(&candidate);
+        let mut anc = lex.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !anc.exists() {
+            if let Some(name) = anc.file_name() {
+                tail.push(name.to_os_string());
+            }
+            match anc.parent() {
+                Some(par) if par != anc => anc = par,
+                _ => break,
+            }
+        }
+        let mut base = fs::canonicalize(anc).unwrap_or_else(|_| anc.to_path_buf());
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        base
+    };
+    let req_norm = normalize_path_for_jail(&resolved_raw);
+    if !req_norm.starts_with(&ws_norm) {
+        return Err(format!(
+            "[blocked] cwd '{}' escapes CODEMODE_WORKSPACE_ROOT",
+            req.display()
+        ));
+    }
+    Ok(resolved_raw)
+}
+
+fn norm_lower_path(p: &Path) -> String {
+    normalize_path_for_jail(p)
         .to_string_lossy()
         .to_ascii_lowercase()
         .trim_end_matches(['\\', '/'])
-        .to_string();
+        .to_string()
+}
+
+fn is_non_project_dir(p: &Path) -> bool {
+    let raw_canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let norm = norm_lower_path(&raw_canon);
     if norm.is_empty() || norm == "/" || norm == "\\" || (norm.len() == 2 && norm.ends_with(':')) {
         return true;
     }
     if let Some(home) = user_home_dir() {
-        let h_norm = fs::canonicalize(&home)
-            .unwrap_or(home)
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .trim_end_matches(['\\', '/'])
-            .to_string();
+        let h_canon = fs::canonicalize(&home).unwrap_or(home);
+        let h_norm = norm_lower_path(&h_canon);
         if norm == h_norm {
             return true;
         }
-        let gemini = format!("{}\\.gemini", h_norm);
-        let gemini_posix = format!("{}/.gemini", h_norm);
-        if norm == gemini
-            || norm.starts_with(&format!("{}\\", gemini))
-            || norm == gemini_posix
-            || norm.starts_with(&format!("{}/", gemini_posix))
-        {
-            return true;
+        if let Some(hp) = h_canon.parent() {
+            let hp_norm = norm_lower_path(hp);
+            if !hp_norm.is_empty() && norm == hp_norm {
+                return true;
+            }
+        }
+        for exact_sub in [
+            "desktop",
+            "downloads",
+            "documents",
+            "pictures",
+            "videos",
+            "appdata",
+            "appdata\\local",
+            "appdata\\local\\temp",
+        ] {
+            let ex = norm_lower_path(&h_canon.join(exact_sub));
+            if norm == ex {
+                return true;
+            }
+        }
+        for pref_sub in [".gemini", ".memir-mcp", "appdata\\roaming", "appdata\\locallow"] {
+            let pref = norm_lower_path(&h_canon.join(pref_sub));
+            let sep = if cfg!(windows) { "\\" } else { "/" };
+            if norm == pref || norm.starts_with(&format!("{}{}", pref, sep)) {
+                return true;
+            }
         }
     }
-    if let Ok(sys) = env::var("SystemRoot") {
-        let s_norm = sys.to_ascii_lowercase().trim_end_matches(['\\', '/']).to_string();
-        if !s_norm.is_empty() && (norm == s_norm || norm.starts_with(&format!("{}\\", s_norm))) {
-            return true;
+    for env_exact in ["TEMP", "TMP"] {
+        if let Ok(v) = env::var(env_exact) {
+            if !v.trim().is_empty() {
+                let vn = norm_lower_path(Path::new(v.trim()));
+                if norm == vn {
+                    return true;
+                }
+            }
+        }
+    }
+    if cfg!(windows) {
+        for env_pref in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+            if let Ok(v) = env::var(env_pref) {
+                if !v.trim().is_empty() {
+                    let vn = norm_lower_path(Path::new(v.trim()));
+                    if !vn.is_empty() && (norm == vn || norm.starts_with(&format!("{}\\", vn))) {
+                        return true;
+                    }
+                }
+            }
+        }
+    } else {
+        for pref in ["/tmp", "/private/tmp", "/var", "/etc", "/usr", "/proc", "/sys"] {
+            if norm == pref || norm.starts_with(&format!("{}/", pref)) {
+                return true;
+            }
         }
     }
     false
@@ -190,12 +319,12 @@ fn infer_project_root_from_abs_arg(raw: &str) -> Option<String> {
         return None;
     };
     let fallback = cur.to_path_buf();
-    for _ in 0..8 {
-        if cur.join(".git").exists() {
-            if !is_non_project_dir(cur) {
-                return Some(cur.to_string_lossy().to_string());
-            }
+    for _ in 0..10 {
+        if is_non_project_dir(cur) {
             return None;
+        }
+        if PROJECT_MARKERS.iter().any(|m| cur.join(m).exists()) {
+            return Some(cur.to_string_lossy().to_string());
         }
         let Some(parent) = cur.parent() else { break };
         if parent == cur {
@@ -210,6 +339,10 @@ fn infer_project_root_from_abs_arg(raw: &str) -> Option<String> {
     }
 }
 
+const DEDUP_LRU_CAP: usize = 64;
+const DEDUP_SEQ_WINDOW: u64 = 30;
+const SLICE_DEDUP_MIN_BYTES: usize = 400;
+
 struct DedupEntry {
     key: String,
     sha1: String,
@@ -219,9 +352,23 @@ struct DedupEntry {
     last_was_stub: bool,
 }
 
+struct SliceDedupEntry {
+    work_dir: String,
+    canonical_path: String,
+    start_line: usize,
+    end_line: usize,
+    file_len: u64,
+    mtime_ns: u128,
+    sha1: String,
+    seq: u64,
+    epoch: u128,
+    last_was_stub: bool,
+}
+
 pub struct McpSessionState {
     pub last_workspace_cwd: Option<String>,
     dedup: VecDeque<DedupEntry>,
+    slice_dedup: VecDeque<SliceDedupEntry>,
     seq: u64,
 }
 
@@ -229,28 +376,27 @@ impl McpSessionState {
     pub fn new() -> Self {
         Self {
             last_workspace_cwd: None,
-            dedup: VecDeque::with_capacity(16),
+            dedup: VecDeque::with_capacity(DEDUP_LRU_CAP),
+            slice_dedup: VecDeque::with_capacity(DEDUP_LRU_CAP),
             seq: 0,
         }
     }
 
     pub fn invalidate_dedup(&mut self) {
         self.dedup.clear();
+        self.slice_dedup.clear();
     }
 
     fn resolve_cwd(&mut self, args: &CmReadArgs) -> Result<(String, Option<String>), String> {
         if let Ok(ws_root) = env::var("CODEMODE_WORKSPACE_ROOT") {
             let ws_t = ws_root.trim();
             if !ws_t.is_empty() {
-                let ws_canon = fs::canonicalize(ws_t).unwrap_or_else(|_| PathBuf::from(ws_t));
+                let ws_path = Path::new(ws_t);
                 if let Some(req_cwd) = args.cwd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    let req_p = Path::new(req_cwd);
-                    let req_canon = fs::canonicalize(req_p).unwrap_or_else(|_| req_p.to_path_buf());
-                    if !req_canon.starts_with(&ws_canon) {
-                        return Err(format!("[blocked] cwd '{}' escapes CODEMODE_WORKSPACE_ROOT", req_cwd));
-                    }
-                    return Ok((req_canon.to_string_lossy().to_string(), None));
+                    let verified = verify_within_workspace_jail(ws_path, Path::new(req_cwd))?;
+                    return Ok((verified.to_string_lossy().to_string(), None));
                 }
+                let ws_canon = fs::canonicalize(ws_path).unwrap_or_else(|_| ws_path.to_path_buf());
                 return Ok((ws_canon.to_string_lossy().to_string(), None));
             }
         }
@@ -350,7 +496,7 @@ impl McpSessionState {
         let sha1 = sha1_hex8(body.as_bytes());
         if let Some(pos) = self.dedup.iter().position(|e| e.key == key) {
             let ent = &mut self.dedup[pos];
-            let fresh = now_seq.saturating_sub(ent.seq) <= 12
+            let fresh = now_seq.saturating_sub(ent.seq) <= DEDUP_SEQ_WINDOW
                 && ent.epoch == epoch
                 && ent.fingerprint == fp
                 && ent.sha1 == sha1;
@@ -369,7 +515,7 @@ impl McpSessionState {
             ent.last_was_stub = false;
             return body;
         }
-        if self.dedup.len() >= 16 {
+        if self.dedup.len() >= DEDUP_LRU_CAP {
             self.dedup.pop_front();
         }
         self.dedup.push_back(DedupEntry {
@@ -381,6 +527,181 @@ impl McpSessionState {
             last_was_stub: false,
         });
         body
+    }
+
+    fn record_slice_receipt(
+        &mut self,
+        receipt: IntactSliceReceipt,
+        norm_wd: &str,
+        now_seq: u64,
+        epoch: u128,
+    ) {
+        let meta = receipt.into_meta();
+        if let Some(pos) = self.slice_dedup.iter().rposition(|e| {
+            e.work_dir == norm_wd
+                && e.canonical_path == meta.canonical_path
+                && e.start_line == meta.start_line
+                && e.end_line == meta.end_line
+        }) {
+            let ent = &mut self.slice_dedup[pos];
+            ent.file_len = meta.file_len;
+            ent.mtime_ns = meta.mtime_ns;
+            ent.sha1 = meta.sha1;
+            ent.seq = now_seq;
+            ent.epoch = epoch;
+            ent.last_was_stub = meta.last_was_stub;
+            return;
+        }
+        if self.slice_dedup.len() >= DEDUP_LRU_CAP {
+            self.slice_dedup.pop_front();
+        }
+        self.slice_dedup.push_back(SliceDedupEntry {
+            work_dir: norm_wd.to_string(),
+            canonical_path: meta.canonical_path,
+            start_line: meta.start_line,
+            end_line: meta.end_line,
+            file_len: meta.file_len,
+            mtime_ns: meta.mtime_ns,
+            sha1: meta.sha1,
+            seq: now_seq,
+            epoch,
+            last_was_stub: meta.last_was_stub,
+        });
+    }
+
+    pub(crate) fn apply_slice_dedup(
+        &mut self,
+        work_dir: &str,
+        blocks: Vec<SliceBlock>,
+        max_chars: usize,
+    ) -> String {
+        if blocks.is_empty() {
+            return "(no slices requested)\n".to_string();
+        }
+        let disabled = env::var("CODEMODE_DISABLE_DEDUP").ok().as_deref() == Some("1");
+        if disabled {
+            let raw: Vec<String> = blocks.into_iter().map(|b| b.text).collect();
+            return format_slice_blocks(raw, max_chars);
+        }
+        self.seq += 1;
+        let now_seq = self.seq;
+        let epoch = read_compact_epoch_mtime();
+        let norm_wd = if cfg!(windows) {
+            work_dir.to_ascii_lowercase()
+        } else {
+            work_dir.to_string()
+        };
+
+        let mut items: Vec<RenderedSliceItem> = Vec::with_capacity(blocks.len());
+        for blk in blocks {
+            if !blk.dedupable || blk.text.len() < SLICE_DEDUP_MIN_BYTES {
+                items.push(RenderedSliceItem {
+                    text: blk.text,
+                    receipt_meta: None,
+                });
+                continue;
+            }
+            let raw_bytes = blk.text.len();
+            let sha1 = sha1_hex8(blk.text.as_bytes());
+
+            // 1. Exact (work_dir, canonical_path, start, end) lookup (newest first)
+            let exact_match = self.slice_dedup.iter().rev().find(|e| {
+                e.work_dir == norm_wd
+                    && e.canonical_path == blk.canonical_path
+                    && e.start_line == blk.start_line
+                    && e.end_line == blk.end_line
+            });
+            if let Some(ent) = exact_match {
+                let fresh = now_seq.saturating_sub(ent.seq) <= DEDUP_SEQ_WINDOW
+                    && ent.epoch == epoch
+                    && ent.file_len == blk.file_len
+                    && ent.mtime_ns == blk.mtime_ns
+                    && ent.sha1 == sha1;
+                if fresh && !ent.last_was_stub {
+                    items.push(RenderedSliceItem {
+                        text: format!(
+                            "[cm_read unchanged | slice {}:L{}-L{} | sha1={} | {}B | same slice already in context; call once more to force full output]\n",
+                            blk.display_path, blk.start_line, blk.end_line, sha1, raw_bytes
+                        ),
+                        receipt_meta: Some(SliceReceiptMeta {
+                            canonical_path: blk.canonical_path,
+                            start_line: blk.start_line,
+                            end_line: blk.end_line,
+                            file_len: blk.file_len,
+                            mtime_ns: blk.mtime_ns,
+                            sha1,
+                            last_was_stub: true,
+                        }),
+                    });
+                    continue;
+                }
+                items.push(RenderedSliceItem {
+                    text: blk.text,
+                    receipt_meta: Some(SliceReceiptMeta {
+                        canonical_path: blk.canonical_path,
+                        start_line: blk.start_line,
+                        end_line: blk.end_line,
+                        file_len: blk.file_len,
+                        mtime_ns: blk.mtime_ns,
+                        sha1,
+                        last_was_stub: false,
+                    }),
+                });
+                continue;
+            }
+
+            // 2. Covering superset range lookup (e.g. previously read L100-L200, now asking L145-L175)
+            let superset_hit = self.slice_dedup.iter().rev().any(|e| {
+                e.work_dir == norm_wd
+                    && e.canonical_path == blk.canonical_path
+                    && e.start_line <= blk.start_line
+                    && e.end_line >= blk.end_line
+                    && e.file_len == blk.file_len
+                    && e.mtime_ns == blk.mtime_ns
+                    && e.epoch == epoch
+                    && now_seq.saturating_sub(e.seq) <= DEDUP_SEQ_WINDOW
+                    && !e.last_was_stub
+            });
+            if superset_hit {
+                items.push(RenderedSliceItem {
+                    text: format!(
+                        "[cm_read unchanged | slice {}:L{}-L{} | sha1={} | {}B | already covered by prior slice in context; call once more to force full output]\n",
+                        blk.display_path, blk.start_line, blk.end_line, sha1, raw_bytes
+                    ),
+                    receipt_meta: Some(SliceReceiptMeta {
+                        canonical_path: blk.canonical_path,
+                        start_line: blk.start_line,
+                        end_line: blk.end_line,
+                        file_len: blk.file_len,
+                        mtime_ns: blk.mtime_ns,
+                        sha1,
+                        last_was_stub: true,
+                    }),
+                });
+                continue;
+            }
+
+            // 3. Fresh miss: emit full block; receipt is minted ONLY if layout_slice_blocks emits it verbatim.
+            items.push(RenderedSliceItem {
+                text: blk.text,
+                receipt_meta: Some(SliceReceiptMeta {
+                    canonical_path: blk.canonical_path,
+                    start_line: blk.start_line,
+                    end_line: blk.end_line,
+                    file_len: blk.file_len,
+                    mtime_ns: blk.mtime_ns,
+                    sha1,
+                    last_was_stub: false,
+                }),
+            });
+        }
+
+        // Post-condition commit: ONLY blocks actually emitted intact receive an IntactSliceReceipt!
+        let layout = layout_slice_blocks(items, max_chars);
+        for receipt in layout.intact_receipts {
+            self.record_slice_receipt(receipt, &norm_wd, now_seq, epoch);
+        }
+        layout.text
     }
 }
 
@@ -478,6 +799,7 @@ pub struct PyResetArgs {
     pub session: Option<String>,
 }
 
+#[allow(dead_code)]
 pub fn dispatch_cm_read(args: CmReadArgs, cache: &mut EngineCache) -> (String, bool) {
     let mut sess = McpSessionState::new();
     dispatch_cm_read_with_session(args, cache, &mut sess)
@@ -638,11 +960,17 @@ pub fn dispatch_cm_read_with_session(
             }
             if specs.is_empty() {
                 return (
-                    "op='slices' requires 'ranges' or 'paths'.".to_string(),
+                    "op='slices' requires 'ranges' or 'paths' (e.g. ranges=[\"src/auth.ts:1-60\"]).".to_string(),
                     true,
                 );
             }
-            (slice_targets(cache, &work_dir, &specs, cap), false)
+            let blocks = resolve_slice_blocks(cache, &work_dir, &specs);
+            let body = sess.apply_slice_dedup(&work_dir, blocks, cap);
+            let with_note = match inferred_note {
+                Some(note) => format!("{}{}", note, body),
+                None => body,
+            };
+            return (with_note, false);
         }
         "diff" => {
             let rev = args.rev.as_deref().unwrap_or("HEAD");
@@ -796,9 +1124,9 @@ pub fn run_mcp_stdio(mode: ServerMode) -> i32 {
                     "result": {
                         "protocolVersion": req_proto,
                         "capabilities": { "tools": { "listChanged": false } },
-                        "serverInfo": { "name": "code-mode", "version": "1.5.0-rust" },
+                        "serverInfo": { "name": "code-mode", "version": "1.5.1-rust" },
                         "instructions": format!(
-                            "MemIR-MCP v1.5.0-rust ({} mode): cm_read runs 100% native Rust (Tree-sitter AST, cross-layer flow, BM25, arch, disk cache); py_exec/py_reset lazily bridge Python worker.py for apply_edits + run_checks.",
+                            "MemIR-MCP v1.5.1-rust ({} mode): cm_read runs 100% native Rust (Tree-sitter AST, cross-layer flow, BM25, arch, disk cache); py_exec/py_reset lazily bridge Python worker.py for apply_edits + run_checks.",
                             mode.label()
                         )
                     }

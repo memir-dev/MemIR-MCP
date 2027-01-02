@@ -1,6 +1,6 @@
 # MemIR Code Mode (`code-mode`)
 
-Zero-dependency code intelligence, persistent Python execution, prompt-cache circuit breaker, and context window quota auditor for Google Antigravity.
+Native Rust (`Tree-sitter`) code intelligence, lazy persistent Python execution, prompt-cache circuit breaker, and context window quota auditor for Google Antigravity (`v1.5.1`).
 
 ## Quick Actions (Slash Commands & Starter Prompts)
 

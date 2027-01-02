@@ -4,7 +4,7 @@ description: Package zero-loss session handoffs before Warm /compact or New Chat
 license: MIT
 metadata:
   author: memir-dev
-  version: "1.5.0"
+  version: "1.5.1"
 ---
 
 # codemode-handoff

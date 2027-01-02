@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "memir-mcp",
-      "version": "1.5.0",
+      "version": "1.5.1",
       "description": "Zero-dependency code intelligence, persistent Python execution, prompt-cache circuit breaker, and context window quota auditor for agent sessions.",
       "source": {
         "source": "local",

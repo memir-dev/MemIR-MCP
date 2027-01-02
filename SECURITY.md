@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `1.4.x` | Yes |
-| `< 1.4.0` | No (upgrade to latest `1.4.x` for symlink/junction, secret-file, and `--workspace-root` hardening) |
+| `1.5.x` | Yes (current — native Rust `GitReadOnlyCmd`, `WorkspaceJail`, and `IntactSliceReceipt` hardening) |
+| `< 1.5.0` | No (upgrade to `1.5.1` for `--readonly` Git flag/pathspec-magic, Windows `\\?\`/`..` jail, and symlink/junction hardening) |
 
 ---
 
@@ -17,7 +17,8 @@ MemIR-MCP uses an explicit **split-privilege architecture** so MCP hosts (Claude
    - Annotated with `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`.
    - Zero `exec()` / `eval()`, zero disk writes, zero network calls.
    - Enforces workspace root containment, symlink and Windows NTFS directory junction resolution (including dangling junctions via `os.path.lexists()` + `os.path.realpath()`), `.git` blocking (case-folded for macOS `.GIT` and Windows trailing-dot `.git.`), NUL byte & Windows Alternate Data Stream (`file:stream`) rejection, and default blocking of sensitive secret files (`.env`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`).
-   - Read-only `git()` uses a strict subcommand/flag allowlist, blocks secret-file git specs (e.g., `HEAD:.env`), and disables git hooks/locks (`GIT_OPTIONAL_LOCKS=0`, `-c core.fsmonitor=false`).
+   - Read-only `git:` (`GitReadOnlyCmd` in Rust and `git()` in Python) uses quote-aware parsing, a strict `branch` listing allowlist (blocking `-D`, `-d`, `-m`, `-M`, `-f`, and branch creation), blocks file-writing/config/external-diff flags (`--output`, `-o`, `--ext-diff`, `--no-index`, `-c`, `--git-dir`, `--work-tree`), blocks secret-file git specs across all `:` segments and Git pathspec magic (`HEAD:.env`, `:0:.env`, `:(top).env`, `:(icase).env`, `:/.env`), and disables git hooks/locks (`--no-optional-locks`, `-c core.fsmonitor=false`, `-c diff.external=`).
+   - `WorkspaceJail` in Rust normalizes `..` lexically and strips Windows `\\?\` verbatim prefixes before enforcing `CODEMODE_WORKSPACE_ROOT`, resolving relative `cwd` arguments strictly inside the jail root.
 
 2. **Execution Surface (`py_exec`, `py_reset`):**
    - Annotated with `readOnlyHint: false, destructiveHint: true, openWorldHint: true` (or `openWorldHint: false` when `--sandbox` is active).

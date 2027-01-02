@@ -40,10 +40,16 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+from memir import host_policy as _host_policy  # noqa: E402
+
 SERVER_PY = os.path.join(BASE, "server.py")
+WORKER_PY = os.path.join(BASE, "worker.py")
+RUST_BIN = _host_policy.target_rust_binary(BASE)
 CLAUDE_HOOK_PY = os.path.join(BASE, "claude_code_hook.py")
 ANTIGRAVITY_INSTALLER = os.path.join(BASE, "install_antigravity.py")
-VERSION = "1.4.4"
+VERSION = _host_policy.get_version(BASE)
 
 ALL_AGENTS = (
     "antigravity",
@@ -285,15 +291,19 @@ def _toml_basic_str(s):
     return "".join(out)
 
 
-def build_codex_toml_block(python_cmd, server_args):
+def build_codex_toml_block(python_cmd, server_args, env=None):
     args_toml = ", ".join(_toml_basic_str(a) for a in server_args)
     lines = [
         TOML_BEGIN,
         "[mcp_servers.code-mode]",
         "command = %s" % _toml_basic_str(python_cmd),
         "args = [%s]" % args_toml,
-        TOML_END,
     ]
+    if isinstance(env, dict) and env:
+        lines.append("[mcp_servers.code-mode.env]")
+        for k in sorted(env.keys()):
+            lines.append("%s = %s" % (k, _toml_basic_str(str(env[k]))))
+    lines.append(TOML_END)
     return "\n".join(lines)
 
 
@@ -898,15 +908,46 @@ def install_agent(
             % py_cmd
         )
 
-    server_args = build_server_args(mode=eff_mode, workspace_root=ws_root)
+    use_rust = (python_cmd is None) and os.path.isfile(RUST_BIN) and (os.environ.get("CODEMODE_FORCE_PYTHON") != "1")
+    if use_rust:
+        rust_args = ["--mcp"]
+        if eff_mode == "readonly":
+            rust_args.append("--readonly")
+        elif eff_mode == "sandbox":
+            rust_args.append("--sandbox")
+        elif eff_mode == "minimal":
+            rust_args.append("--minimal")
+        if ws_root:
+            rust_args.extend(["--workspace-root", ws_root])
+        # Install a lock-safe copy under ~/.memir-mcp/bin/ so live non-Antigravity agents never lock target/release
+        installed_bin = os.path.join(home, ".memir-mcp", "bin", _host_policy.rust_binary_name())
+        if write_mode:
+            ok_cp, swapped, cp_err = _host_policy.copy_binary_lock_safe(RUST_BIN, installed_bin)
+            if ok_cp:
+                server_cmd = installed_bin
+                if swapped:
+                    logs.append("[ACTION] Hot-swapped live memir-rust binary -> reload MCP client: %s" % installed_bin)
+            else:
+                logs.append("[WARN] Could not copy memir-rust to %s (%s); using repo binary" % (installed_bin, cp_err))
+                server_cmd = RUST_BIN
+        else:
+            server_cmd = installed_bin if os.path.isfile(installed_bin) else RUST_BIN
+        server_args = rust_args
+    else:
+        server_cmd = py_cmd
+        server_args = build_server_args(mode=eff_mode, workspace_root=ws_root)
     guard_env = {}
+    if use_rust:
+        guard_env["MEMIR_PYTHON"] = py_cmd
+        guard_env["MEMIR_WORKER_PATH"] = WORKER_PY
+        guard_env["MEMIR_THREADS"] = "2"
     if cache_ttl is not None:
         guard_env["CODEMODE_CACHE_TTL_SECONDS"] = str(int(cache_ttl))
     if no_cold_breaker:
         guard_env["CODEMODE_COLD_BREAKER_TOKENS"] = "0"
     if no_toast:
         guard_env["CODEMODE_TTL_TOAST"] = "0"
-    std_entry = {"command": py_cmd, "args": server_args}
+    std_entry = {"command": server_cmd, "args": server_args}
     if guard_env:
         std_entry["env"] = dict(guard_env)
     rules_block = build_rules_block(agent, mode=eff_mode, scope=scope, workspace_root=ws_root)
@@ -1017,7 +1058,7 @@ def install_agent(
             )
             ok = False
         else:
-            toml_block = build_codex_toml_block(py_cmd, server_args)
+            toml_block = build_codex_toml_block(server_cmd, server_args, env=guard_env)
             base_toml, _ = _strip_marked_block(existing, LEGACY_TOML_BEGIN, LEGACY_TOML_END)
             updated_toml = upsert_marked_block(base_toml, TOML_BEGIN, TOML_END, toml_block)
             if not write_mode:

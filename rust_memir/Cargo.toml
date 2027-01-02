@@ -1,6 +1,6 @@
 [package]
 name = "memir-rust"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2021"
 description = "Pure Rust native MemIR-MCP v1.5 engine (Tree-sitter AST, cross-layer callgraph, BM25, MCP stdio)"
 

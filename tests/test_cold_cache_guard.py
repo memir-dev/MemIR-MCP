@@ -972,10 +972,13 @@ class TestColdCacheGuardV141(unittest.TestCase):
         self.assertNotIn("STALE_REPO_MEMIR_HANDOFF", loaded_newest)
 
         # --- Audit #2 & #6: Docs & Badge sync verification ---
+        from memir import host_policy as _hp
+
+        expected_badge = "version-%s-2ea44f" % _hp.get_version(BASE)
         for rfn in ("README.md", "README.vi.md"):
             with open(os.path.join(BASE, rfn), "r", encoding="utf-8") as fh:
                 rtxt = fh.read()
-            self.assertIn("version-1.5.0-2ea44f", rtxt)
+            self.assertIn(expected_badge, rtxt)
             self.assertIn("CODEMODE_NO_CLIPBOARD", rtxt)
             self.assertIn("5.5 KB", rtxt)
         with open(os.path.join(BASE, "PRIVACY.md"), "r", encoding="utf-8") as fh:

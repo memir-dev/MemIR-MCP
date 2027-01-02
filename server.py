@@ -27,6 +27,16 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 import cm_helpers  # noqa: E402
+try:
+    from memir import host_policy as _host_policy  # noqa: E402
+
+    _RESOLVED_VERSION = _host_policy.get_version(BASE)
+except Exception:
+    _ver_path = os.path.join(BASE, "VERSION")
+    try:
+        _RESOLVED_VERSION = open(_ver_path, "r", encoding="utf-8").read().strip() or "1.5.0"
+    except OSError:
+        _RESOLVED_VERSION = "1.5.0"
 
 WORKER_PATH = os.path.join(BASE, "worker.py")
 PYTHON = sys.executable
@@ -36,7 +46,7 @@ SLICE_MAX_CHARS = 24000
 MAX_SESSIONS = 16
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 SERVER_NAME = "MemIR-MCP"
-SERVER_VERSION = "1.4.4"
+SERVER_VERSION = _RESOLVED_VERSION
 DEFAULT_PROTOCOL = "2025-06-18"
 VALID_SERVER_MODES = ("split", "readonly", "minimal")
 
@@ -1480,10 +1490,10 @@ def handle_request(req, default_session=None):
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
-                    "MemIR-MCP v1.4.4 (%s%s mode): use cm_read (static read-only, zero exec) for map/search/outline/slices/diff "
+                    "MemIR-MCP v%s (%s%s mode): use cm_read (static read-only, zero exec) for map/search/outline/slices/diff "
                     "and Plan Mode; use py_exec for multi-file apply_edits + verify, .venv run_checks, and stateful RAM analysis "
                     "(keep 1-2 small <=800-line reads on built-in read_file). Output enforces a shared 8800B inline cap."
-                    % (SERVER_MODE, "+sandbox" if SANDBOX_MODE else "")
+                    % (SERVER_VERSION, SERVER_MODE, "+sandbox" if SANDBOX_MODE else "")
                 ),
             },
         }

@@ -26,9 +26,13 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+from memir import host_policy as _host_policy  # noqa: E402
+
 PYTHON = sys.executable
 SERVER = os.path.join(BASE, "server.py")
-RUST_BIN = os.path.join(BASE, "rust_memir", "target", "release", "memir-rust.exe" if os.name == "nt" else "memir-rust")
+RUST_BIN = _host_policy.target_rust_binary(BASE)
 WORKER = os.path.join(BASE, "worker.py")
 HELPERS = os.path.join(BASE, "cm_helpers.py")
 SESSION_START = os.path.join(BASE, "session_start.py")
@@ -165,8 +169,55 @@ def build_guard_env(guard_opts=None):
     return env
 
 
+def _installed_rust_bin():
+    return _host_policy.installed_rust_binary(PLUGIN_DIR)
+
+
+def ensure_rust_binary_built():
+    """Auto-build release memir-rust binary on --write when cargo is installed and source is newer."""
+    if (os.environ.get("CODEMODE_SKIP_CARGO_BUILD") or "").strip() == "1":
+        return os.path.isfile(RUST_BIN)
+    manifest = os.path.join(BASE, "rust_memir", "Cargo.toml")
+    if not os.path.isfile(manifest) or not shutil.which("cargo"):
+        return os.path.isfile(RUST_BIN)
+    fresh = _host_policy.rust_binary_freshness(BASE)
+    if fresh["target_exists"] and fresh["target_fresh"]:
+        return True
+    print("Building native Rust engine (cargo build --release)...")
+    try:
+        cp = subprocess.run(
+            ["cargo", "build", "--release", "--manifest-path", manifest],
+            cwd=BASE,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+        )
+        if cp.returncode == 0 and os.path.isfile(RUST_BIN):
+            print("Built Rust engine:", RUST_BIN)
+            return True
+        print("Warning: cargo build --release failed (falling back to existing binary/Python):", (cp.stderr or cp.stdout)[-300:])
+    except Exception as exc:
+        print("Warning: cargo build skipped:", exc)
+    return os.path.isfile(RUST_BIN)
+
+
 def build_entry(effective_mode="eager", server_mode="split", guard_opts=None, force_python=False):
-    use_rust = (not force_python) and os.path.isfile(RUST_BIN)
+    inst_rust = _installed_rust_bin()
+    inst_worker = os.path.join(PLUGIN_DIR, "worker.py")
+    if (not force_python) and os.path.isfile(inst_rust):
+        chosen_rust = inst_rust
+        chosen_worker = inst_worker if os.path.isfile(inst_worker) else WORKER
+        use_rust = True
+    elif (not force_python) and os.path.isfile(RUST_BIN):
+        chosen_rust = RUST_BIN
+        chosen_worker = WORKER
+        use_rust = True
+    else:
+        chosen_rust = ""
+        chosen_worker = WORKER
+        use_rust = False
     guard_env = build_guard_env(guard_opts)
     if use_rust:
         args = ["--mcp"]
@@ -176,12 +227,12 @@ def build_entry(effective_mode="eager", server_mode="split", guard_opts=None, fo
             args.append("--minimal")
         env = {
             "MEMIR_PYTHON": PYTHON,
-            "MEMIR_WORKER_PATH": WORKER,
+            "MEMIR_WORKER_PATH": chosen_worker,
             "MEMIR_THREADS": "2",
         }
         env.update(guard_env)
         entry = {
-            "command": RUST_BIN,
+            "command": chosen_rust,
             "args": args,
             "env": env,
         }
@@ -557,6 +608,17 @@ def install_plugin(pref_mode="auto", effective_mode="eager", server_mode="split"
         shutil.copy2(AUDIT_APP_SERVER, plugin_audit_app)
     if os.path.isdir(memir_src):
         shutil.copytree(memir_src, plugin_memir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # Install native Rust binary right next to PLUGIN_DIR/worker.py so Windows cargo builds never hit LNK1104 locks
+    if os.path.isfile(RUST_BIN):
+        inst_rust = _installed_rust_bin()
+        ok_bin, swapped, bin_err = _host_policy.copy_binary_lock_safe(RUST_BIN, inst_rust)
+        if ok_bin:
+            if swapped:
+                print("[ACTION] Hot-swapped live memir-rust binary -> reload MCP in Antigravity:", inst_rust)
+            else:
+                print("Installed Rust binary:", inst_rust)
+        else:
+            print("Warning: could not copy memir-rust to plugin dir:", bin_err)
     # Also sync the 3 skills directly to ~/.gemini/config/skills/ (and ~/.gemini/antigravity/skills/ when present)
     # so top-level `/codemode-audit` (without `code-mode:` prefix) and `... -> Customizations -> Skills` show up on all IDE/App/CLI surfaces.
     src_skills_root = os.path.join(PLUGIN_SRC, "skills")
@@ -770,14 +832,20 @@ def do_doctor():
         args = entry.get("args") or []
         real_server = os.path.normcase(os.path.realpath(SERVER))
         real_rust = os.path.normcase(os.path.realpath(RUST_BIN))
+        inst_rust_path = _installed_rust_bin()
+        real_inst_rust = os.path.normcase(os.path.realpath(inst_rust_path))
+        real_cmd = os.path.normcase(os.path.realpath(cmd_str)) if cmd_str else ""
         points_py = any(os.path.normcase(os.path.realpath(str(a))) == real_server for a in args)
-        points_rust = os.path.isfile(RUST_BIN) and os.path.normcase(os.path.realpath(cmd_str)) == real_rust
+        points_rust = (
+            (os.path.isfile(RUST_BIN) and real_cmd == real_rust)
+            or (os.path.isfile(inst_rust_path) and real_cmd == real_inst_rust)
+        )
         points_here = points_py or points_rust
         active_uses_rust = points_rust
         check(
             points_here,
             "MCP config points to this engine",
-            ("memir-rust.exe (native Rust + lazy worker.py)" if points_rust else str(args)),
+            ("memir-rust (native Rust + lazy worker.py)" if points_rust else str(args)),
         )
 
         active_mode = infer_entry_tool_loading(entry) or "lazy"
@@ -890,18 +958,51 @@ def do_doctor():
         "ColdCacheBreaker=%s (>=180K, %s), SessionHandoff=enabled (<=4200B / <=5500B startup, 24h), GUIGate=enabled (>=120K, 300s debounce), TTLToast=%s, AlwaysHUD=%s"
         % ("enabled" if cb_on else "disabled", ttl_desc, "enabled" if toast_on else "disabled", "enabled" if hud_on else "disabled (pass --hud to show on every turn)"),
     )
-    srv_synced = False
-    if os.path.isfile(plugin_srv) and os.path.isfile(SERVER):
-        try:
-            with open(SERVER, "rb") as f1, open(plugin_srv, "rb") as f2:
-                srv_synced = f1.read() == f2.read()
-        except OSError:
-            srv_synced = False
+    # Full SHA-256 sync check across ALL bundled plugin scripts, rules, and shared host_policy
+    sync_pairs = [
+        ("server.py", SERVER, plugin_srv),
+        ("worker.py", WORKER, os.path.join(PLUGIN_DIR, "worker.py")),
+        ("cm_helpers.py", HELPERS, plugin_cli),
+        ("session_start.py", SESSION_START, os.path.join(PLUGIN_DIR, "session_start.py")),
+        ("context_guard.py", CONTEXT_GUARD, os.path.join(PLUGIN_DIR, "context_guard.py")),
+        ("context_audit.py", CONTEXT_AUDIT, os.path.join(PLUGIN_DIR, "context_audit.py")),
+        ("audit_app_server.py", AUDIT_APP_SERVER, os.path.join(PLUGIN_DIR, "audit_app_server.py")),
+        ("rules/AGENTS.md", os.path.join(PLUGIN_SRC, "rules", "AGENTS.md"), os.path.join(PLUGIN_DIR, "rules", "AGENTS.md")),
+        ("memir/host_policy.py", os.path.join(BASE, "memir", "host_policy.py"), os.path.join(PLUGIN_DIR, "memir", "host_policy.py")),
+    ]
+    drifted_files = []
+    for label, src_p, dst_p in sync_pairs:
+        if os.path.isfile(src_p):
+            s_sha = _host_policy.sha256_file(src_p)
+            d_sha = _host_policy.sha256_file(dst_p)
+            if not s_sha or s_sha != d_sha:
+                drifted_files.append(label)
     check(
-        srv_synced,
-        "Bundled server.py synced with repo",
-        plugin_srv if srv_synced else "stale or missing — run --write to sync",
+        len(drifted_files) == 0,
+        "Bundled plugin files SHA-256 synced with repo (%d/%d)" % (len(sync_pairs) - len(drifted_files), len(sync_pairs)),
+        "all synced" if not drifted_files else "drifted/missing: %s — run --write to sync" % ", ".join(drifted_files),
     )
+
+    # 3-way Rust binary freshness check (source mtime <= target release == installed plugin binary)
+    inst_rust = _installed_rust_bin()
+    if active_uses_rust or os.path.isfile(RUST_BIN) or os.path.isfile(inst_rust):
+        fresh = _host_policy.rust_binary_freshness(BASE, installed_bin=inst_rust)
+        check(
+            fresh["target_exists"] and fresh["target_fresh"],
+            "Rust release binary up to date with rust_memir/src/*.rs",
+            fresh["target_bin"] if (fresh["target_exists"] and fresh["target_fresh"]) else (
+                "stale vs %s — run: cargo build --release --manifest-path rust_memir/Cargo.toml && python install_antigravity.py --write"
+                % (os.path.basename(fresh["newest_src_file"] or "src/*.rs"),)
+            ),
+        )
+        if active_uses_rust:
+            active_cmd = str((mcp_installed[0][1].get("command") if mcp_installed else "") or "")
+            if os.path.normcase(os.path.abspath(active_cmd)) == os.path.normcase(os.path.abspath(inst_rust)):
+                check(
+                    fresh["installed_synced"],
+                    "Installed PLUGIN_DIR memir-rust SHA-256 matches target/release",
+                    inst_rust if fresh["installed_synced"] else "stale — run: python install_antigravity.py --write",
+                )
     cli_ok = False
     cli_detail = "missing — run --write to bundle sandbox CLI"
     if os.path.isfile(plugin_cli):
@@ -934,49 +1035,77 @@ def do_doctor():
             "saved toolLoading='eager' conflicts with heavy host (%s) — run: python install_antigravity.py --write --auto"
             % "; ".join(assessment["reasons"]),
         )
+    if assessment["server_count"] >= 8 and mcp_installed:
+        cfg_data = _read_json_safe(mcp_installed[0][0]) or {}
+        srv_names = sorted((cfg_data.get("mcpServers") or {}).keys())
+        if srv_names:
+            print(
+                "[INFO] Host MCP slots (%d >= 8 -> Lazy mode): %s — disable unused servers below 8 to unlock safe Eager mode"
+                % (assessment["server_count"], ", ".join(srv_names))
+            )
 
-    # Live SessionStart hook smoke test
+    # Read-only handoff state hygiene check (ZERO mutation inside --doctor!)
+    try:
+        import context_guard as _cg
+
+        hdir = _cg._handoff_fallback_dir()
+        rem = sum(1 for fn in os.listdir(hdir) if fn.endswith(".ir")) if os.path.isdir(hdir) else 0
+        check(
+            rem <= _cg.HANDOFF_MAX_FILES,
+            "Local handoff state hygiene (~/.memir-mcp/handoffs, read-only)",
+            "%d active .ir file(s)" % rem if rem <= _cg.HANDOFF_MAX_FILES else "%d .ir files (>%d limit — will auto-prune on next Stop hook)" % (rem, _cg.HANDOFF_MAX_FILES),
+        )
+    except Exception:
+        pass
+
+    # Live SessionStart hook smoke test (zero-mutation CODEMODE_DOCTOR_PROBE=1, prefers installed script)
+    probe_env = os.environ.copy()
+    probe_env["CODEMODE_DOCTOR_PROBE"] = "1"
+    probe_ss = os.path.join(PLUGIN_DIR, "session_start.py") if os.path.isfile(os.path.join(PLUGIN_DIR, "session_start.py")) else SESSION_START
+    probe_cg = os.path.join(PLUGIN_DIR, "context_guard.py") if os.path.isfile(os.path.join(PLUGIN_DIR, "context_guard.py")) else CONTEXT_GUARD
     hook_ok = False
     hook_detail = ""
     try:
         t0 = time.perf_counter()
         hp = subprocess.run(
-            [PYTHON, "-u", SESSION_START],
+            [PYTHON, "-u", probe_ss],
             input=json.dumps({"workspaceDir": BASE}),
             capture_output=True,
             text=True,
             encoding="utf-8",
+            env=probe_env,
             timeout=5,
         )
         ms = (time.perf_counter() - t0) * 1000.0
         hdata = json.loads(hp.stdout.strip() or "{}")
         msg = ((hdata.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
         hook_ok = hp.returncode == 0 and "[code-mode startup snapshot]" in msg and len(msg.encode("utf-8")) <= 5500
-        hook_detail = "%.0fms | %dB" % (ms, len(msg.encode("utf-8")))
+        hook_detail = "%.0fms | %dB | %s" % (ms, len(msg.encode("utf-8")), "installed" if probe_ss != SESSION_START else "repo")
     except Exception as exc:
         hook_detail = str(exc)
-    check(hook_ok, "Live SessionStart snapshot hook", hook_detail)
+    check(hook_ok, "Live SessionStart snapshot hook (read-only probe)", hook_detail)
 
-    # Live ContextGuard hook smoke test (fail-open + zero-exec latency check)
+    # Live ContextGuard hook smoke test (zero-mutation CODEMODE_DOCTOR_PROBE=1, fail-open + latency check)
     guard_ok = False
     guard_detail = ""
     try:
         t0 = time.perf_counter()
         gp = subprocess.run(
-            [PYTHON, "-u", CONTEXT_GUARD, "--event", "PreInvocation"],
+            [PYTHON, "-u", probe_cg, "--event", "PreInvocation"],
             input=json.dumps({"hookEventName": "PreInvocation", "workspacePaths": [BASE]}),
             capture_output=True,
             text=True,
             encoding="utf-8",
+            env=probe_env,
             timeout=5,
         )
         ms = (time.perf_counter() - t0) * 1000.0
         gdata = json.loads(gp.stdout.strip() or "{}")
         guard_ok = gp.returncode == 0 and isinstance(gdata, dict)
-        guard_detail = "%.0fms | mode=%s" % (ms, active_server_mode)
+        guard_detail = "%.0fms | mode=%s | %s" % (ms, active_server_mode, "installed" if probe_cg != CONTEXT_GUARD else "repo")
     except Exception as exc:
         guard_detail = str(exc)
-    check(guard_ok, "Live ContextGuard PreInvocation hook", guard_detail)
+    check(guard_ok, "Live ContextGuard PreInvocation hook (read-only probe)", guard_detail)
 
     # Live JSON-RPC smoke test against active server (Rust native or Python server.py)
     live_ok = False
@@ -1159,6 +1288,14 @@ def main():
             print(" -", PLUGIN_DIR)
         return 0
 
+    if not force_python:
+        ensure_rust_binary_built()
+
+    if not no_plugin:
+        install_plugin(pref_mode=pref_mode, effective_mode=effective_mode, server_mode=server_mode, guard_opts=guard_opts)
+    else:
+        save_tool_loading(pref_mode, effective_mode, server_mode=server_mode, guard_opts=guard_opts)
+
     targets = found if found else [default_gemini_cfg]
     entry = build_entry(effective_mode, server_mode=server_mode, guard_opts=guard_opts, force_python=force_python)
     for path in targets:
@@ -1188,11 +1325,6 @@ def main():
             json.dump(data, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
         print("Updated MCP config (%s):" % loading_detail, path)
-
-    if not no_plugin:
-        install_plugin(pref_mode=pref_mode, effective_mode=effective_mode, server_mode=server_mode, guard_opts=guard_opts)
-    else:
-        save_tool_loading(pref_mode, effective_mode, server_mode=server_mode, guard_opts=guard_opts)
 
     print("\nDone. Restart Antigravity (or open a New Chat) to load the updated MCP tools and rules.")
     print(CONFIG_WRITE_NOTE)

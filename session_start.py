@@ -104,6 +104,13 @@ def _is_non_project_dir(path):
         return True
     if _is_home_or_system_root(path) or _is_plugin_dir(path):
         return True
+    try:
+        from memir import host_policy as _hp
+
+        if _hp.is_non_project_dir(path):
+            return True
+    except Exception:
+        pass
     n = _norm(path).rstrip("\\/")
     home = _norm(os.path.expanduser("~")).rstrip("\\/")
     gemini_dir = os.path.join(home, ".gemini")
@@ -257,15 +264,50 @@ def resolve_workspace(payload):
             explicit.append(os.path.abspath(p))
 
     non_home = [p for p in explicit if not _is_non_project_dir(p)]
-    if non_home:
-        return non_home[0]
+    ide_ws = non_home[0] if non_home else None
+    if not ide_ws:
+        cwd = payload.get("cwd") if isinstance(payload, dict) else None
+        if isinstance(cwd, str) and cwd.strip():
+            p = os.path.abspath(os.path.expanduser(cwd.strip()))
+            if os.path.isdir(p) and not _is_non_project_dir(p):
+                ide_ws = p
 
-    cwd = payload.get("cwd") if isinstance(payload, dict) else None
-    if isinstance(cwd, str) and cwd.strip():
-        p = os.path.abspath(os.path.expanduser(cwd.strip()))
-        if os.path.isdir(p) and not _is_non_project_dir(p):
-            return p
-    return None
+    # Cross-workspace isolation: if the user's Turn-0 prompt explicitly targets another git/project repo,
+    # prefer that target repo over the IDE's open workspace window.
+    try:
+        import context_guard as _cg
+
+        prompt_txt = _cg._extract_prompt_text(payload) if isinstance(payload, dict) else ""
+        if not prompt_txt:
+            tp = _resolve_transcript_path_from_payload(payload)
+            if tp and os.path.isfile(tp):
+                with open(tp, "r", encoding="utf-8-sig", errors="replace") as fh:
+                    head_lines = []
+                    for _ in range(8):
+                        ln = fh.readline()
+                        if not ln:
+                            break
+                        head_lines.append(ln)
+                for raw_ln in head_lines:
+                    try:
+                        obj = json.loads(raw_ln)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and str(obj.get("source") or "").upper() == "USER_EXPLICIT":
+                        prompt_txt = str(obj.get("content") or "")
+                        break
+        if prompt_txt:
+            target_ws = _cg._detect_target_workspace_from_text(prompt_txt)
+            if target_ws and not _is_non_project_dir(target_ws):
+                if ide_ws:
+                    ide_r = os.path.normcase(os.path.realpath(ide_ws)).rstrip("\\/")
+                    tgt_r = os.path.normcase(os.path.realpath(target_ws)).rstrip("\\/")
+                    if tgt_r == ide_r or tgt_r.startswith(ide_r + os.sep):
+                        return ide_ws
+                return target_ws
+    except Exception:
+        pass
+    return ide_ws
 
 
 def _git_summary(ws_dir):
@@ -554,13 +596,32 @@ def _record_last_workspace(ws_dir):
         pass
 
 
-def _load_handoff_section(ws_dir, now_ts=None):
+def _load_handoff_section(ws_dir, now_ts=None, consume_pending=True):
     try:
         import context_guard
 
-        ho = context_guard.load_recent_handoff(ws_dir, now_ts=now_ts, consume_pending=True)
+        ho = context_guard.load_recent_handoff(ws_dir, now_ts=now_ts, consume_pending=consume_pending)
         if ho:
             return "[prior-session handoff]\n" + ho
+    except Exception:
+        pass
+    return None
+
+
+def _detect_dev_repo_staleness(ws_dir):
+    """When opening the MemIR-MCP source repo itself, warn if local rust_memir is newer than installed plugin."""
+    try:
+        if not (os.path.isfile(os.path.join(ws_dir, "install_antigravity.py")) and os.path.isfile(os.path.join(ws_dir, "rust_memir", "Cargo.toml"))):
+            return None
+        from memir import host_policy as _hp
+
+        plugin_dir = os.path.join(os.path.expanduser("~"), ".gemini", "config", "plugins", "code-mode")
+        inst_bin = _hp.installed_rust_binary(plugin_dir)
+        fresh = _hp.rust_binary_freshness(ws_dir, installed_bin=inst_bin if os.path.isfile(inst_bin) else None)
+        if not fresh["target_fresh"]:
+            return "[WARN] local rust_memir/src newer than compiled binary — run: python install_antigravity.py --write"
+        if fresh["installed_exists"] and not fresh["installed_synced"]:
+            return "[WARN] compiled memir-rust differs from installed plugin — run: python install_antigravity.py --write"
     except Exception:
         pass
     return None
@@ -569,6 +630,7 @@ def _load_handoff_section(ws_dir, now_ts=None):
 def build_snapshot(ws_dir, max_bytes=None, include_handoff=True, now_ts=None, record_workspace=True):
     if not ws_dir or not os.path.isdir(ws_dir) or _is_non_project_dir(ws_dir):
         return None
+    is_doctor_probe = (os.environ.get("CODEMODE_DOCTOR_PROBE") or "").strip() == "1"
     try:
         with os.scandir(ws_dir) as it:
             top_entries = sorted(
@@ -587,17 +649,25 @@ def build_snapshot(ws_dir, max_bytes=None, include_handoff=True, now_ts=None, re
         _detect_oversized_rules(ws_dir),
     ]
     project_sections = [s for s in project_sections if s]
-    handoff_sec = _load_handoff_section(ws_dir, now_ts=now_ts) if include_handoff else None
+    handoff_sec = (
+        _load_handoff_section(ws_dir, now_ts=now_ts, consume_pending=(not is_doctor_probe))
+        if include_handoff
+        else None
+    )
     if not project_sections and not handoff_sec:
         return None
 
-    if record_workspace:
+    if record_workspace and not is_doctor_probe:
         _record_last_workspace(ws_dir)
 
-    sections = ["[code-mode startup snapshot] Workspace: %s" % ws_dir] + project_sections
+    header_and_alerts = ["[code-mode startup snapshot] Workspace: %s" % ws_dir]
     eager_warn = _detect_eager_eviction_risk()
     if eager_warn:
-        sections.append(eager_warn)
+        header_and_alerts.append(eager_warn)
+    stale_warn = _detect_dev_repo_staleness(ws_dir)
+    if stale_warn:
+        header_and_alerts.append(stale_warn)
+    sections = header_and_alerts + project_sections
 
     eff_cap = max_bytes if max_bytes is not None else (
         MAX_SNAPSHOT_WITH_HANDOFF_BYTES if handoff_sec else MAX_SNAPSHOT_BYTES
@@ -670,7 +740,8 @@ def main():
             sys.stdout.write("{}\n")
             return 0
         tp = _resolve_transcript_path_from_payload(payload)
-        if tp:
+        is_doctor_probe = (os.environ.get("CODEMODE_DOCTOR_PROBE") or "").strip() == "1"
+        if tp and not is_doctor_probe:
             try:
                 import context_guard
 

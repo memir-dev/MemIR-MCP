@@ -1007,8 +1007,8 @@ def build_svg() -> str:
   <circle cx="58" cy="22" r="5.5" fill="#27c93f"/>
   {txt(78, 26, "MemIR-MCP", cls="sans", size=13.5, fill="#f0f6fc", weight="700")}
   {box(170, 12, 48, 20, "#1c2430", "#30363d", rx=10, sw=1.0)}
-  {txt(194, 25.5, "v1.4.4", cls="mono", size=9.6, fill="#79c0ff", weight="600", anchor="middle")}
-  {txt(229, 26, "Split-Privilege MCP · 749 tok", cls="sans", size=11.0, fill="#8b949e", weight="500")}
+  {txt(194, 25.5, "v1.5.1", cls="mono", size=9.6, fill="#79c0ff", weight="600", anchor="middle")}
+  {txt(229, 26, "Native Rust + Python · 749 tok", cls="sans", size=11.0, fill="#8b949e", weight="500")}
 
   <!-- 4-Step Segmented Stepper with Sliding Glass Indicator -->
   {box(416, 8, 528, 28, "#0c1017", "#262c36", rx=14, sw=1.1)}

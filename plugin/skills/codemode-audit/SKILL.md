@@ -4,7 +4,7 @@ description: Audit context window usage, token quota, prompt-cache hit rate, rem
 license: MIT
 metadata:
   author: memir-dev
-  version: "1.5.0"
+  version: "1.5.1"
 ---
 
 # codemode-audit

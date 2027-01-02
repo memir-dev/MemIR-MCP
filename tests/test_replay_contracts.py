@@ -387,7 +387,8 @@ class TestReplayContractsV15(unittest.TestCase):
             # 2) Immediate repeat returns compact SHA-1 dedup stub
             r2 = rpc("tools/call", {"name": "cm_read", "arguments": {"op": "slices", "ranges": ["src/big_module.py:1-120"]}})
             t2 = r2["result"]["content"][0]["text"]
-            self.assertIn("[cm_read unchanged | sha1=", t2)
+            self.assertIn("[cm_read unchanged |", t2)
+            self.assertIn("| sha1=", t2)
             # 3) 2nd consecutive hit auto-heals and returns FULL content again!
             r3 = rpc("tools/call", {"name": "cm_read", "arguments": {"op": "slices", "ranges": ["src/big_module.py:1-120"]}})
             t3 = r3["result"]["content"][0]["text"]
@@ -521,10 +522,41 @@ class TestReplayContractsV15(unittest.TestCase):
                     "tool_calls": tcs,
                 }
             )
-        _write_jsonl(tp, rows)
+        # 6a. Real eviction error in transcript -> MUST raise [CRITICAL]
+        rows_evict = list(rows) + [
+            {
+                "step_index": 26,
+                "source": "SYSTEM",
+                "type": "GENERIC",
+                "created_at": _iso(now - 10),
+                "content": "Error: tool cm_read is not enabled for server code-mode",
+            }
+        ]
+        _write_jsonl(tp, rows_evict)
         sess = context_audit.audit_transcript(tp, ws_dir=self.repo, now_ts=now)
+        self.assertEqual(sess["eviction_errors"], 1)
         recs = context_audit._build_recommendations(sess, None)
-        self.assertTrue(any("[CRITICAL] 0 MemIR calls" in r for r in recs), recs)
+        self.assertTrue(any("[CRITICAL] MCP eager-budget eviction confirmed" in r for r in recs), recs)
+
+        # 6b. Lazy mode with 0 eviction errors -> MUST NOT false-alarm [CRITICAL] eviction!
+        tp_lazy = os.path.join(self.tmp, "lazy_bypass_no_evict.jsonl")
+        _write_jsonl(tp_lazy, rows)
+        lazy_cfg = os.path.join(self.tmp, "lazy_mcp_config.json")
+        with open(lazy_cfg, "w", encoding="utf-8") as fh:
+            json.dump({"mcpServers": {"code-mode": {"command": "memir-rust.exe", "args": ["--mcp"]}}}, fh)
+        old_cfg = os.environ.get("CODEMODE_MCP_CONFIG")
+        os.environ["CODEMODE_MCP_CONFIG"] = lazy_cfg
+        try:
+            sess_lazy = context_audit.audit_transcript(tp_lazy, ws_dir=self.repo, now_ts=now)
+            self.assertEqual(sess_lazy["eviction_errors"], 0)
+            recs_lazy = context_audit._build_recommendations(sess_lazy, None)
+            self.assertFalse(any("[CRITICAL]" in r and "eviction" in r for r in recs_lazy), recs_lazy)
+            self.assertTrue(any("[WARN] 0 MemIR calls" in r and "lazy" in r for r in recs_lazy), recs_lazy)
+        finally:
+            if old_cfg is None:
+                os.environ.pop("CODEMODE_MCP_CONFIG", None)
+            else:
+                os.environ["CODEMODE_MCP_CONFIG"] = old_cfg
 
         # Regression: when cm_read is called but falls outside truncated --top N, never false-alarm 0 MemIR calls
         tp_ok = os.path.join(self.tmp, "active_memir_low_topn.jsonl")
@@ -557,7 +589,154 @@ class TestReplayContractsV15(unittest.TestCase):
         sess_ok = context_audit.audit_transcript(tp_ok, ws_dir=self.repo, top_n=2, now_ts=now)
         self.assertEqual(sess_ok["memir_calls"], 1)
         recs_ok = context_audit._build_recommendations(sess_ok, None)
-        self.assertFalse(any("[CRITICAL] 0 MemIR calls" in r for r in recs_ok), recs_ok)
+        self.assertFalse(any("0 MemIR calls" in r for r in recs_ok), recs_ok)
+
+    # 7. Cross-workspace isolation: IDE open on Repo A while user works on Repo B
+    def test_07_cross_workspace_isolation_turn0_and_stop(self):
+        repo_ide = os.path.join(self.tmp, "ide_game_repo")
+        repo_target = os.path.join(self.tmp, "target_web_repo")
+        os.makedirs(os.path.join(repo_ide, ".git"), exist_ok=True)
+        os.makedirs(os.path.join(repo_ide, ".memir"), exist_ok=True)
+        os.makedirs(os.path.join(repo_target, ".git"), exist_ok=True)
+        os.makedirs(os.path.join(repo_target, "src"), exist_ok=True)
+        os.makedirs(os.path.join(repo_target, ".memir"), exist_ok=True)
+
+        with open(os.path.join(repo_ide, ".git", "HEAD"), "w", encoding="utf-8") as fh:
+            fh.write("ref: refs/heads/game-branch\n")
+        with open(os.path.join(repo_target, ".git", "HEAD"), "w", encoding="utf-8") as fh:
+            fh.write("ref: refs/heads/web-branch\n")
+        with open(os.path.join(repo_ide, ".memir", "checkpoint.ir"), "w", encoding="utf-8") as fh:
+            fh.write("@ckpt ts=2027-01-01T00:00:00Z branch=game-branch\n@tasks .memir/tasks/game_vfx_spec.md\n")
+        orig_ide_ho = "@handoff ts=2027-01-01T00:00:00Z ctx=50.0K branch=game-branch sid=aaaaaaaa\n@last_outcome\nOriginal game session\n"
+        ide_ho_path = os.path.join(repo_ide, ".memir", "session_handoff.ir")
+        with open(ide_ho_path, "w", encoding="utf-8") as fh:
+            fh.write(orig_ide_ho)
+        target_file = os.path.join(repo_target, "src", "auth.ts")
+        with open(target_file, "w", encoding="utf-8") as fh:
+            fh.write("export const ok = true;\n")
+
+        # Turn-0 resolve_workspace must pick repo_target from prompt, never repo_ide
+        now = time.time()
+        tp = os.path.join(self.tmp, "cross_ws_main.jsonl")
+        _write_jsonl(
+            tp,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": _iso(now - 30),
+                    "content": "Review authentication flow in %s please" % repo_target,
+                }
+            ],
+        )
+        ws_t0 = session_start.resolve_workspace(
+            {"workspaceDir": repo_ide, "transcriptPath": tp}
+        )
+        self.assertEqual(os.path.normcase(os.path.realpath(ws_t0)), os.path.normcase(os.path.realpath(repo_target)))
+
+        # Regression: Windows path with spaces (`C:\Program Files\nodejs\node.exe`) and markerless external dirs
+        # MUST NOT hijack workspaceDir to `C:\` or markerless folders!
+        markerless_dir = os.path.join(self.tmp, "plain_downloads")
+        os.makedirs(markerless_dir, exist_ok=True)
+        markerless_file = os.path.join(markerless_dir, "screenshot.png")
+        with open(markerless_file, "wb") as fh:
+            fh.write(b"PNG")
+        for tricky_prompt in (
+            r"Error: spawn C:\Program Files\nodejs\node.exe ENOENT",
+            "Look at %s for the UI bug" % markerless_file,
+            "file:///C:/Program%20Files/nodejs/node.exe failed",
+        ):
+            ws_safe = context_guard._resolve_effective_workspace(
+                {"workspaceDir": repo_ide, "prompt": tricky_prompt},
+                parsed={"recent_files": [], "user_prompts": [tricky_prompt]},
+            )
+            self.assertEqual(
+                os.path.normcase(os.path.realpath(ws_safe)),
+                os.path.normcase(os.path.realpath(repo_ide)),
+                "Prompt hijacked workspace: %r -> %r" % (tricky_prompt, ws_safe),
+            )
+
+        # Stop hook with tool touches inside repo_target must write to repo_target and NEVER overwrite repo_ide handoff
+        _write_jsonl(
+            tp,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": _iso(now - 30),
+                    "content": "Review authentication flow in %s please" % repo_target,
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso(now - 10),
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 4000,
+                    "cache_read_tokens": 40000,
+                    "output_tokens": 120,
+                    "content": "Reviewed auth.ts in target_web_repo successfully.",
+                    "tool_calls": [{"name": "read_file", "args": {"Path": target_file}}],
+                },
+            ],
+        )
+        context_guard.handle_stop(
+            {"hookEventName": "Stop", "workspaceDir": repo_ide, "transcriptPath": tp},
+            now_ts=now,
+        )
+        # IDE repo handoff MUST remain untouched!
+        with open(ide_ho_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), orig_ide_ho)
+        # Target repo handoff MUST exist and contain ZERO game_vfx_spec.md leakage!
+        target_ho_path = os.path.join(repo_target, ".memir", "session_handoff.ir")
+        self.assertTrue(os.path.isfile(target_ho_path))
+        with open(target_ho_path, "r", encoding="utf-8") as fh:
+            t_ho = fh.read()
+        self.assertIn("branch=web-branch", t_ho)
+        self.assertNotIn("game_vfx_spec.md", t_ho)
+
+    # 8. Minified HTML demotion in context_audit + handoff TTL pruning
+    def test_08_audit_minified_html_and_handoff_ttl_prune(self):
+        repo_m = os.path.join(self.tmp, "minified_repo")
+        os.makedirs(os.path.join(repo_m, "src"), exist_ok=True)
+        # Normal source file
+        with open(os.path.join(repo_m, "src", "app.ts"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join("export const line_%d = %d;" % (i, i) for i in range(120)) + "\n")
+        # 250KB minified 10-line HTML gallery (must NOT land in heavy_repo_files or recommend outline!)
+        with open(os.path.join(repo_m, "gallery.html"), "w", encoding="utf-8") as fh:
+            fh.write("<html><body>\n" + ("<div>" + ("A" * 30000) + "</div>\n") * 8 + "</body></html>\n")
+
+        ws = context_audit.audit_workspace(repo_m, top_n=10)
+        src_paths = [x["path"] for x in ws["heavy_repo_files"]]
+        data_items = {x["path"]: x for x in ws["heavy_data_files"]}
+        self.assertIn("src/app.ts", src_paths)
+        self.assertNotIn("gallery.html", src_paths)
+        self.assertIn("gallery.html", data_items)
+        self.assertNotIn("op='outline'", data_items["gallery.html"]["recommended"])
+
+        # Handoff TTL pruning: 10 expired (>7d) + 30 fresh -> cap 25 => 15 removed, 25 kept
+        hdir = os.path.join(self.tmp, "handoffs_ttl")
+        os.makedirs(hdir, exist_ok=True)
+        now = time.time()
+        for i in range(10):
+            fp = os.path.join(hdir, "old_%02d.ir" % i)
+            with open(fp, "w", encoding="utf-8") as fh:
+                fh.write("@handoff\n")
+            os.utime(fp, (now - 14 * 86400, now - 14 * 86400))
+        for i in range(30):
+            fp = os.path.join(hdir, "new_%02d.ir" % i)
+            with open(fp, "w", encoding="utf-8") as fh:
+                fh.write("@handoff\n")
+            os.utime(fp, (now - (30 - i) * 60, now - (30 - i) * 60))
+
+        removed = context_guard.prune_stale_handoffs(hdir, max_age_sec=7 * 86400, max_files=25, now_ts=now)
+        remaining = sorted(os.listdir(hdir))
+        self.assertEqual(removed, 15)
+        self.assertEqual(len(remaining), 25)
+        self.assertNotIn("old_00.ir", remaining)
+        self.assertIn("new_29.ir", remaining)
 
 
 if __name__ == "__main__":

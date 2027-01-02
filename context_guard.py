@@ -1742,6 +1742,188 @@ def _bump_compact_epoch(now_ts):
     _atomic_write_text(ep_path, "%.6f\n" % float(now_ts))
 
 
+_PROJECT_MARKERS = (
+    ".git",
+    "package.json",
+    "Cargo.toml",
+    "pyproject.toml",
+    "go.mod",
+    "default.project.json",
+    "CMakeLists.txt",
+    "pom.xml",
+)
+_ABS_PATH_RE = re.compile(
+    r"""(?:[A-Za-z]:[\\/][^\s"'`<>|*?]+|(?<![A-Za-z0-9_])/(?:Users|home|workspace|workspaces|projects|repos|srv|opt|var|mnt)/[^\s"'`<>|*?]+)"""
+)
+
+
+def _is_non_project_workspace_dir(path):
+    if not path:
+        return True
+    try:
+        from memir import host_policy as _hp
+
+        return _hp.is_non_project_dir(path)
+    except Exception:
+        pass
+    try:
+        abs_p = os.path.abspath(path)
+        if os.path.dirname(abs_p) == abs_p:
+            return True
+        norm = os.path.normcase(abs_p).rstrip("\\/")
+        home = os.path.normcase(os.path.abspath(os.path.expanduser("~"))).rstrip("\\/")
+        if not norm or norm == home:
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _find_project_root_for_path(raw_path, require_marker=True):
+    """Walk up from an existing absolute file/dir path to its nearest marked project/git root."""
+    if not raw_path or not isinstance(raw_path, str):
+        return None
+    clean = raw_path.strip().strip("\"'`()[]{}<>,;")
+    if not clean:
+        return None
+    if clean.startswith("file:///"):
+        clean = urllib.parse.unquote(clean[8:] if os.name == "nt" else clean[7:])
+    if len(clean) >= 3 and clean[1] == ":" and clean[2] in ("\\", "/"):
+        tail = clean[2:]
+        if ":" in tail:
+            clean = clean[:2] + tail.rsplit(":", 1)[0]
+    elif ":" in clean and not os.path.exists(clean):
+        clean = clean.rsplit(":", 1)[0]
+    clean = os.path.expanduser(clean)
+    if not os.path.isabs(clean):
+        return None
+    # Never step up from a non-existent truncated token (e.g. `C:\Program` from `C:\Program Files\...`)
+    if os.path.isfile(clean):
+        cur = os.path.dirname(clean)
+    elif os.path.isdir(clean):
+        cur = clean
+    else:
+        return None
+    cur = os.path.abspath(cur)
+    if _is_non_project_workspace_dir(cur):
+        return None
+    probe = cur
+    for _ in range(7):
+        if _is_non_project_workspace_dir(probe):
+            break
+        if os.path.exists(os.path.join(probe, ".git")):
+            return probe
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    probe = cur
+    for _ in range(5):
+        if _is_non_project_workspace_dir(probe):
+            break
+        if any(os.path.exists(os.path.join(probe, m)) for m in _PROJECT_MARKERS[1:]):
+            return probe
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if not require_marker and os.path.isdir(cur) and not _is_non_project_workspace_dir(cur):
+        return cur
+    return None
+
+
+def _detect_target_workspace_from_text(text):
+    """Extract an explicitly targeted project root from a user prompt (cross-workspace isolation, space-path safe)."""
+    if not text or not isinstance(text, str):
+        return None
+    sample = text[:8192]
+    try:
+        from memir import host_policy as _hp
+
+        candidates = _hp.extract_candidate_paths(sample)
+    except Exception:
+        candidates = [m.group(0) for m in _ABS_PATH_RE.finditer(sample)]
+    counts = {}
+    first_seen = {}
+    for idx, cand in enumerate(candidates):
+        root = _find_project_root_for_path(cand)
+        if not root:
+            continue
+        key = os.path.normcase(os.path.realpath(root))
+        counts[key] = counts.get(key, 0) + 1
+        first_seen.setdefault(key, (idx, root))
+    if not counts:
+        return None
+    best_key = max(counts.keys(), key=lambda k: (counts[k], -first_seen[k][0]))
+    return first_seen[best_key][1]
+
+
+def _extract_prompt_text(payload):
+    """Extract raw user prompt string from a hook payload dict (best-effort across host schemas)."""
+    if not isinstance(payload, dict):
+        return ""
+    for k in ("prompt", "userPrompt", "user_prompt", "message", "text", "input"):
+        v = payload.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+def _resolve_effective_workspace(payload, parsed=None, fallback_ws=None):
+    """Resolve the ACTUAL working repository, preventing IDE-window cross-workspace contamination."""
+    ide_ws = _resolve_workspace_from_payload(payload) or fallback_ws
+    ide_real = os.path.normcase(os.path.realpath(ide_ws)).rstrip("\\/") if (ide_ws and os.path.isdir(ide_ws)) else ""
+
+    def _is_inside_ide(path_str):
+        if not ide_real or not path_str:
+            return False
+        try:
+            p_real = os.path.normcase(os.path.realpath(path_str)).rstrip("\\/")
+            return p_real == ide_real or p_real.startswith(ide_real + os.sep)
+        except OSError:
+            return False
+
+    if isinstance(parsed, dict):
+        recent = parsed.get("recent_files") or []
+        votes = {}
+        root_by_key = {}
+        for rf in recent:
+            if not isinstance(rf, str) or not os.path.isabs(rf):
+                continue
+            if _is_inside_ide(rf):
+                votes[ide_real] = votes.get(ide_real, 0) + 1
+                root_by_key.setdefault(ide_real, ide_ws)
+                continue
+            r = _find_project_root_for_path(rf)
+            if not r:
+                continue
+            k = os.path.normcase(os.path.realpath(r)).rstrip("\\/")
+            votes[k] = votes.get(k, 0) + 1
+            root_by_key.setdefault(k, r)
+        total_votes = sum(votes.values())
+        if total_votes >= 1:
+            best_k, best_n = max(votes.items(), key=lambda kv: kv[1])
+            ide_n = votes.get(ide_real, 0)
+            if best_k != ide_real and best_n >= 1 and (best_n / float(total_votes)) >= 0.60 and best_n > ide_n:
+                return root_by_key[best_k]
+
+    prompt_texts = []
+    p_txt = _extract_prompt_text(payload) if isinstance(payload, dict) else ""
+    if p_txt:
+        prompt_texts.append(p_txt)
+    if isinstance(parsed, dict):
+        ups = parsed.get("user_prompts") or []
+        if ups:
+            prompt_texts.append("\n".join(str(u) for u in ups[-3:]))
+    for txt in prompt_texts:
+        target = _detect_target_workspace_from_text(txt)
+        if target and not _is_inside_ide(target):
+            return target
+        if target:
+            break
+    return ide_ws
+
+
 def _resolve_workspace_from_payload(payload):
     if not isinstance(payload, dict):
         return None
@@ -1991,11 +2173,58 @@ def _fmt_k(tokens):
 # Item A: 0-Token Local Session Handoff (`session_handoff.ir`)
 # ---------------------------------------------------------------------------
 
+HANDOFF_TTL_SEC = 7 * 86400
+HANDOFF_MAX_FILES = 30
+
+
 def _handoff_fallback_dir():
     override = (os.environ.get("CODEMODE_HANDOFF_DIR") or "").strip()
     if override:
         return os.path.abspath(os.path.expanduser(override))
     return os.path.join(os.path.expanduser("~"), ".memir-mcp", "handoffs")
+
+
+def prune_stale_handoffs(handoff_dir=None, max_age_sec=HANDOFF_TTL_SEC, max_files=HANDOFF_MAX_FILES, now_ts=None):
+    """Prune old `*.ir` files in `~/.memir-mcp/handoffs` (TTL + count cap) to stop state bloat."""
+    hdir = handoff_dir or _handoff_fallback_dir()
+    if not hdir or not os.path.isdir(hdir):
+        return 0
+    now = float(now_ts) if now_ts is not None else time.time()
+    entries = []
+    try:
+        with os.scandir(hdir) as it:
+            for ent in it:
+                if not ent.is_file(follow_symlinks=False) or not ent.name.endswith(".ir"):
+                    continue
+                try:
+                    mt = ent.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                entries.append((mt, ent.path))
+    except OSError:
+        return 0
+
+    removed = 0
+    kept = []
+    for mt, fp in entries:
+        if max_age_sec > 0 and (now - mt) > float(max_age_sec):
+            try:
+                os.unlink(fp)
+                removed += 1
+            except OSError:
+                kept.append((mt, fp))
+        else:
+            kept.append((mt, fp))
+
+    if max_files > 0 and len(kept) > int(max_files):
+        kept.sort(key=lambda x: x[0], reverse=True)
+        for _mt, fp in kept[int(max_files):]:
+            try:
+                os.unlink(fp)
+                removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def _handoff_fallback_path(ws_dir):
@@ -2263,7 +2492,25 @@ def build_session_handoff(
             lines.append(clean_outcome)
 
     state_lines = []
-    if ws_dir and os.path.isdir(ws_dir):
+    allow_ws_state = bool(ws_dir and os.path.isdir(ws_dir))
+    if allow_ws_state:
+        abs_recent = [p for p in ((parsed or {}).get("recent_files") or []) if isinstance(p, str) and os.path.isabs(p)]
+        if abs_recent:
+            real_ws_norm = os.path.normcase(os.path.realpath(ws_dir)).rstrip("\\/")
+            inside_cnt = 0
+            outside_proj_cnt = 0
+            for ap in abs_recent:
+                try:
+                    ap_norm = os.path.normcase(os.path.realpath(ap))
+                    if ap_norm == real_ws_norm or ap_norm.startswith(real_ws_norm + os.sep):
+                        inside_cnt += 1
+                    elif not _is_non_project_workspace_dir(os.path.dirname(ap)):
+                        outside_proj_cnt += 1
+                except OSError:
+                    pass
+            if inside_cnt == 0 and outside_proj_cnt > 0:
+                allow_ws_state = False
+    if allow_ws_state:
         ckpt_txt = _safe_read_ws_file(ws_dir, os.path.join(".memir", "checkpoint.ir"), cap=6144)
         if ckpt_txt:
             ckpt_stale = _is_checkpoint_stale(ws_dir, ckpt_txt, now_ts=now)
@@ -2916,6 +3163,8 @@ def handle_pre_invocation(payload, now_ts=None):
     """Process Antigravity `PreInvocation` hook strictly obeying the Zero Double-Cache-Bust invariant."""
     if not isinstance(payload, dict):
         return {}
+    if (os.environ.get("CODEMODE_DOCTOR_PROBE") or "").strip() == "1":
+        return {}
     tp = payload.get("transcriptPath")
     if not tp or not isinstance(tp, str) or not os.path.isfile(tp):
         return {}
@@ -2952,7 +3201,7 @@ def handle_pre_invocation(payload, now_ts=None):
                 }
             return {}
         # Turn-0 2-phase Subagent Gate / Main Chat Startup Fallback (zero cache-bust because len(steps) == 0)
-        ws_dir = _resolve_workspace_from_payload(payload)
+        ws_dir = _resolve_effective_workspace(payload, parsed=parsed)
         try:
             import session_start as _ss
 
@@ -3013,7 +3262,7 @@ def handle_pre_invocation(payload, now_ts=None):
         and st.get("compact_restored_from_high_step") != last_step_idx
     )
 
-    ws_dir = _resolve_workspace_from_payload(payload)
+    ws_dir = _resolve_effective_workspace(payload, parsed=parsed, fallback_ws=st.get("workspace_dir"))
     readonly = _is_readonly_mode()
 
     if drop_detected or marker_detected:
@@ -3462,6 +3711,8 @@ def handle_stop(payload, now_ts=None):
     """Process Antigravity `Stop` hook: finalize `session_handoff.ir` and arm Warm-Compact TTL watcher."""
     if not isinstance(payload, dict):
         return {"decision": "allow"}
+    if (os.environ.get("CODEMODE_DOCTOR_PROBE") or "").strip() == "1":
+        return {"decision": "allow"}
     if str(payload.get("terminationReason") or "").strip().upper() == "TERMINAL_CUSTOM_HOOK":
         return {"decision": "allow"}
     tp = payload.get("transcriptPath") or payload.get("transcript_path")
@@ -3472,13 +3723,10 @@ def handle_stop(payload, now_ts=None):
     parsed = read_transcript_tail(tp)
     steps = parsed["steps"]
     eff = int(steps[-1]["effective_context"]) if steps else 0
-    ws_dir = _resolve_workspace_from_payload(payload)
-    readonly = _is_readonly_mode()
-
     state_path = _state_file_path(payload, tp)
     st = _load_state(state_path)
-    if not ws_dir and st.get("workspace_dir"):
-        ws_dir = st.get("workspace_dir")
+    ws_dir = _resolve_effective_workspace(payload, parsed=parsed, fallback_ws=st.get("workspace_dir"))
+    readonly = _is_readonly_mode()
 
     is_side_turn = _is_side_or_btw_turn(payload, tp, parsed, st=st)
     if (
@@ -3509,6 +3757,7 @@ def handle_stop(payload, now_ts=None):
             _ensure_ttl_watcher(state_path, st, now, model=last_model)
 
     prune_stale_guard_state(os.path.dirname(state_path), now_ts=now)
+    prune_stale_handoffs(now_ts=now)
     return {"decision": "allow"}
 
 

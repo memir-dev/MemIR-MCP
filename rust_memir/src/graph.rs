@@ -105,8 +105,11 @@ pub fn get_or_extract(cache: &mut EngineCache, root_str: &str) -> Arc<ProjectIR>
         .map(|d| (d.full_path.clone(), d.len, d.mtime_ns))
         .collect();
     let prev_cached_len = cache.file_cache.len();
+    let live_paths: FxHashSet<&str> = discovered.iter().map(|d| d.rel_path.as_str()).collect();
+    cache.file_cache.retain(|k, _| live_paths.contains(k.as_str()));
+    let pruned = cache.file_cache.len() != prev_cached_len;
     let (files, dirty) = extract_files_adaptive(&discovered, &mut cache.file_cache);
-    if dirty || files.len() != prev_cached_len {
+    if dirty || pruned || files.len() != prev_cached_len {
         save_disk_cache(root_str, &files);
     }
     let mut doc = ProjectIR {
@@ -147,6 +150,21 @@ pub fn map_cached(
     {
         return cache.cached_map_text.clone();
     }
+    // Single-file promotion: when caller asks for `op="map", paths=["<single_file>"]` (even >512KB monoliths),
+    // return a full section map (all symbols with line ranges) instead of LOD-0's 4-symbol preview!
+    if !files_only
+        && query.map(|q| q.trim().is_empty()).unwrap_or(true)
+        && paths.len() == 1
+    {
+        let raw_p = paths[0].trim();
+        let cand = Path::new(root_str).join(raw_p);
+        if cand.is_file() {
+            let section_map = crate::ops::outline_files(root_str, paths, max_chars);
+            if !section_map.trim().is_empty() {
+                return section_map;
+            }
+        }
+    }
     let doc = get_or_extract(cache, root_str);
     let rendered = if let Some(q) = query.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         render_bm25_query(&doc, paths, q, max_chars)
@@ -160,14 +178,137 @@ pub fn map_cached(
     rendered
 }
 
+fn is_convention_file_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "__init__"
+            | "index"
+            | "route"
+            | "page"
+            | "layout"
+            | "loading"
+            | "error"
+            | "not-found"
+            | "template"
+            | "default"
+            | "middleware"
+            | "mod"
+    )
+}
+
+fn strip_code_ext(path: &str) -> &str {
+    for ext in [
+        ".d.ts", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".py", ".luau", ".lua", ".rs",
+        ".go", ".rb", ".php", ".cs", ".java", ".kt", ".swift", ".c", ".cc", ".cpp", ".h", ".hpp",
+    ] {
+        if let Some(base) = path.strip_suffix(ext) {
+            return base;
+        }
+    }
+    path
+}
+
+fn normalize_rel_segments(base_dir: &str, imp: &str) -> String {
+    let base_norm = base_dir.replace('\\', "/");
+    let mut stack: Vec<&str> = Vec::new();
+    if !base_norm.is_empty() && base_norm != "." {
+        for seg in base_norm.split('/') {
+            if !seg.is_empty() && seg != "." {
+                stack.push(seg);
+            }
+        }
+    }
+    for seg in imp.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    stack.join("/")
+}
+
+/// Resolve an explicit import specifier (`./...`, `../...`, `@/...`, `~/...`, or path-qualified)
+/// to an exact unique file index in `doc.files` in O(1) via pre-indexed normalized paths.
+fn resolve_import_to_file(
+    doc: &ProjectIR,
+    exact_path_map: &FxHashMap<String, Option<usize>>,
+    norm_paths: &[String],
+    caller_fi: usize,
+    imp_path: &str,
+) -> Option<usize> {
+    let norm_raw = imp_path.trim().replace('\\', "/");
+    if norm_raw.is_empty() {
+        return None;
+    }
+    let is_rel = norm_raw.starts_with("./") || norm_raw.starts_with("../");
+    let is_alias = norm_raw.starts_with("@/") || norm_raw.starts_with("~/");
+    let has_slash = norm_raw.contains('/');
+    if !is_rel && !is_alias && !has_slash {
+        return None;
+    }
+    let resolved_no_ext = if is_rel {
+        let base_dir = parent_dir_of(&doc.files[caller_fi].rel_path);
+        let joined = normalize_rel_segments(base_dir, &norm_raw);
+        strip_code_ext(&joined).to_ascii_lowercase()
+    } else {
+        let stripped = norm_raw
+            .trim_start_matches("@/")
+            .trim_start_matches("~/")
+            .trim_start_matches('/');
+        strip_code_ext(stripped).to_ascii_lowercase()
+    };
+    if resolved_no_ext.is_empty() {
+        return None;
+    }
+
+    if let Some(&hit) = exact_path_map.get(&resolved_no_ext) {
+        return hit;
+    }
+    let idx_key = format!("{}/index", resolved_no_ext);
+    if let Some(&hit) = exact_path_map.get(&idx_key) {
+        return hit;
+    }
+
+    if !is_rel {
+        let suf = format!("/{}", resolved_no_ext);
+        let suf_idx = format!("/{}/index", resolved_no_ext);
+        let mut suffix_hit: Option<usize> = None;
+        let mut suffix_count = 0usize;
+        for (fi, rp_no_ext) in norm_paths.iter().enumerate() {
+            if rp_no_ext.ends_with(&suf) || rp_no_ext.ends_with(&suf_idx) {
+                suffix_hit = Some(fi);
+                suffix_count += 1;
+                if suffix_count > 1 {
+                    return None;
+                }
+            }
+        }
+        if suffix_count == 1 {
+            return suffix_hit;
+        }
+    }
+    None
+}
+
 pub fn build_callgraph(doc: &mut ProjectIR) {
-    // 1. Deterministic module keys (`index.cjs` / `__init__.py` -> parent dir name)
+    // 1. Deterministic module keys (`index.cjs` / `__init__.py` / Next.js `route.ts` -> path-qualified)
     let mut stem_counts: FxHashMap<String, usize> = FxHashMap::default();
+    let mut raw_stem_counts: FxHashMap<String, usize> = FxHashMap::default();
     for f in &doc.files {
         let st = stem_of(&f.rel_path);
-        let base_k = if matches!(st.as_str(), "__init__" | "index") {
+        *raw_stem_counts.entry(st.to_ascii_lowercase()).or_insert(0) += 1;
+        let base_k = if is_convention_file_stem(&st.to_ascii_lowercase()) {
             let par = parent_dir_of(&f.rel_path);
-            if par == "." { st } else { stem_of(par) }
+            if par == "." {
+                st
+            } else if matches!(st.as_str(), "__init__" | "index") {
+                stem_of(par)
+            } else {
+                format!("{}/{}", stem_of(par), st)
+            }
         } else {
             st
         };
@@ -177,9 +318,14 @@ pub fn build_callgraph(doc: &mut ProjectIR) {
     let mut used: FxHashMap<String, usize> = FxHashMap::default();
     for f in &mut doc.files {
         let st = stem_of(&f.rel_path);
+        let st_low = st.to_ascii_lowercase();
         let par = parent_dir_of(&f.rel_path);
-        let base_k = if matches!(st.as_str(), "__init__" | "index") && par != "." {
-            stem_of(par)
+        let base_k = if is_convention_file_stem(&st_low) && par != "." {
+            if matches!(st_low.as_str(), "__init__" | "index") {
+                stem_of(par)
+            } else {
+                format!("{}/{}", stem_of(par), st)
+            }
         } else {
             st.clone()
         };
@@ -187,13 +333,15 @@ pub fn build_callgraph(doc: &mut ProjectIR) {
             base_k
         } else if par == "." {
             base_k
-        } else {
-            let plast = stem_of(par);
-            if matches!(st.as_str(), "__init__" | "index") {
+        } else if is_convention_file_stem(&st_low) {
+            if matches!(st_low.as_str(), "__init__" | "index") {
                 par.to_string()
             } else {
-                format!("{}/{}", plast, st)
+                format!("{}/{}", par, st)
             }
+        } else {
+            let plast = stem_of(par);
+            format!("{}/{}", plast, st)
         };
         let u = used.entry(cand.clone()).or_insert(0);
         let mkey = if *u == 0 {
@@ -214,18 +362,30 @@ pub fn build_callgraph(doc: &mut ProjectIR) {
     let mut by_id: FxHashMap<String, (usize, usize)> = FxHashMap::default();
     let mut route_index: FxHashMap<String, Vec<(usize, usize)>> = FxHashMap::default();
     let mut mod_stem_to_files: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+    let mut exact_path_map: FxHashMap<String, Option<usize>> = FxHashMap::default();
+    let mut norm_paths: Vec<String> = Vec::with_capacity(doc.files.len());
     let mut total_syms = 0usize;
 
     for (fi, f) in doc.files.iter().enumerate() {
+        let rp_no_ext = strip_code_ext(&f.rel_path.replace('\\', "/")).to_ascii_lowercase();
+        exact_path_map
+            .entry(rp_no_ext.clone())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(fi));
+        norm_paths.push(rp_no_ext);
         let stem = stem_of(&f.rel_path).to_ascii_lowercase();
         let mlow = f.mod_key.to_ascii_lowercase();
+        let unique_stem = raw_stem_counts.get(&stem).copied().unwrap_or(0) == 1
+            && !is_convention_file_stem(&stem);
         mod_stem_to_files.entry(stem.clone()).or_default().push(fi);
         mod_stem_to_files.entry(mlow.clone()).or_default().push(fi);
         for (si, s) in f.symbols.iter().enumerate() {
             total_syms += 1;
             by_id.insert(s.sym_id.clone(), (fi, si));
             by_mod_name.insert((mlow.clone(), s.name.clone()), (fi, si));
-            by_mod_name.insert((stem.clone(), s.name.clone()), (fi, si));
+            if unique_stem {
+                by_mod_name.insert((stem.clone(), s.name.clone()), (fi, si));
+            }
             if !f.namespace_name.is_empty() {
                 by_mod_name.insert((f.namespace_name.to_ascii_lowercase(), s.name.clone()), (fi, si));
             }
@@ -275,12 +435,24 @@ pub fn build_callgraph(doc: &mut ProjectIR) {
                         }
                     }
 
-                    // 3b. Import alias resolution (`db.getProblem` where `db = require('./db.cjs')`)
+                    // 3b. Import alias resolution (`db.getProblem` where `db = require('./db.cjs')`,
+                    //     or `healthRoute.GET` where `healthRoute = import('../api/health/route')`)
                     if target_opt.is_none() {
                         if let Some(imp_path) = f.import_aliases.get(prefix).or_else(|| f.import_aliases.get(prefix.rsplit('.').next().unwrap_or(prefix))) {
-                            let imp_stem = stem_of(imp_path).to_ascii_lowercase();
-                            if let Some(hit) = by_mod_name.get(&(imp_stem, leaf.to_string())).copied() {
-                                target_opt = Some(hit);
+                            if let Some(tfi) = resolve_import_to_file(doc, &exact_path_map, &norm_paths, fi, imp_path) {
+                                for (tsi, ts) in doc.files[tfi].symbols.iter().enumerate() {
+                                    if ts.name == leaf {
+                                        target_opt = Some((tfi, tsi));
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let imp_stem = stem_of(imp_path).to_ascii_lowercase();
+                                if !is_convention_file_stem(&imp_stem) {
+                                    if let Some(hit) = by_mod_name.get(&(imp_stem, leaf.to_string())).copied() {
+                                        target_opt = Some(hit);
+                                    }
+                                }
                             }
                         }
                     }
@@ -330,14 +502,27 @@ pub fn build_callgraph(doc: &mut ProjectIR) {
                         }
                     }
                 } else {
-                    // Bare call (`apiFetch(...)`, `sendCachedJson(...)`)
+                    // Bare call (`apiFetch(...)`, `sendCachedJson(...)`, `GET(...)`)
+                    let mut had_explicit_import = false;
                     if let Some(imp_path) = f.import_aliases.get(raw_c) {
-                        let imp_stem = stem_of(imp_path).to_ascii_lowercase();
-                        if let Some(hit) = by_mod_name.get(&(imp_stem, raw_c.clone())).copied() {
-                            target_opt = Some(hit);
+                        had_explicit_import = true;
+                        if let Some(tfi) = resolve_import_to_file(doc, &exact_path_map, &norm_paths, fi, imp_path) {
+                            for (tsi, ts) in doc.files[tfi].symbols.iter().enumerate() {
+                                if ts.name == *raw_c {
+                                    target_opt = Some((tfi, tsi));
+                                    break;
+                                }
+                            }
+                        } else {
+                            let imp_stem = stem_of(imp_path).to_ascii_lowercase();
+                            if !is_convention_file_stem(&imp_stem) {
+                                if let Some(hit) = by_mod_name.get(&(imp_stem, raw_c.clone())).copied() {
+                                    target_opt = Some(hit);
+                                }
+                            }
                         }
                     }
-                    if target_opt.is_none() {
+                    if target_opt.is_none() && !had_explicit_import {
                         if let Some(cands) = by_name.get(raw_c) {
                             let mut best = None;
                             let mut matches = 0usize;
@@ -397,7 +582,14 @@ fn matches_path_filters(rel_path: &str, filters: &[String]) -> bool {
         if fl.is_empty() || fl == "." {
             return true;
         }
-        if norm == fl || norm.starts_with(&format!("{}/", fl)) || norm.contains(&fl) {
+        if norm == fl || norm.starts_with(&format!("{}/", fl)) {
+            return true;
+        }
+        // Only allow suffix/substring match when filter is not an explicit file path with extension
+        if !fl.contains('.') && norm.contains(&fl) {
+            return true;
+        }
+        if fl.contains('.') && norm.ends_with(&format!("/{}", fl)) {
             return true;
         }
     }
@@ -1226,14 +1418,18 @@ pub fn analyze_architecture(doc: &ProjectIR, focus: &str, max_chars: usize) -> S
     let n_files = doc.files.len();
     let mut stem_to_fi: FxHashMap<String, Vec<usize>> = FxHashMap::default();
     for (fi, f) in doc.files.iter().enumerate() {
-        stem_to_fi
-            .entry(stem_of(&f.rel_path).to_ascii_lowercase())
-            .or_default()
-            .push(fi);
-        stem_to_fi
-            .entry(f.mod_key.to_ascii_lowercase())
-            .or_default()
-            .push(fi);
+        let st = stem_of(&f.rel_path).to_ascii_lowercase();
+        let mk = f.mod_key.to_ascii_lowercase();
+        let e1 = stem_to_fi.entry(st.clone()).or_default();
+        if !e1.contains(&fi) {
+            e1.push(fi);
+        }
+        if mk != st {
+            let e2 = stem_to_fi.entry(mk).or_default();
+            if !e2.contains(&fi) {
+                e2.push(fi);
+            }
+        }
     }
 
     let mut imp_adj: Vec<Vec<usize>> = vec![Vec::new(); n_files];

@@ -5,6 +5,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Note: pre-`1.0.0` internal prototypes were tagged `v3.x` in early commit messages. Public versioning restarted at `1.0.0`.
 
+## [1.5.1] - 2027-01-02
+
+Reliability, security, and verification architecture hardening across the native Rust engine, shared Python control plane, multi-agent installers, and CI.
+
+### Security & Type-Coupled Invariants (`rust_memir/src/{ops,mcp,main}.rs`)
+- **`GitReadOnlyCmd` Hardening:** Replaced naive `split_whitespace()` in `run_git_readonly` with quote-aware tokenization, a strict allowlist for `git branch` (blocking `-D`, `-d`, `-m`, `-M`, `-f`, branch creation), global blocking of `--output`/`-o`/`--ext-diff`/`--no-index`/`-c`/`--git-dir`/`--work-tree`, multi-colon index-stage (`:0:.env`, `:1:id_rsa`) & Git pathspec-magic (`:(top).env`, `:(icase).env`, `:/.env`) secret-dump rejection, and surfaced `git stderr` on failures.
+- **`WorkspaceJail` & CLI Dispatch:** Added lexical `..` collapse and Windows `\\?\` verbatim-prefix normalization for `CODEMODE_WORKSPACE_ROOT` (resolving relative `cwd` against the jail root rather than process CWD). Fixed `main.rs` CLI dispatch to match `positional[0]` and consume Python-compatible `--guard`/`--mode` flags cleanly.
+- **Type-Coupled Per-Slice Dedup (`IntactSliceReceipt`):** Upgraded `cm_read(op="slices")` from whole-array hashing to per-slice canonical `(path, start, end)` dedup supporting partial subsets and covering supersets (`DEDUP_LRU_CAP = 64`), and coupled `ops::layout_slice_blocks` -> `IntactSliceReceipt` -> `mcp::record_slice_receipt` so truncated or dropped tail blocks can never poison dedup state.
+
+### Polyglot Extractors, Graph Precision & UX (`rust_memir/src/{extract,graph,ops}.rs`)
+- **Python & Rust AST Fixes:** Fixed Rust Python-AST traversal to recurse into `elif_clause`, `else_clause`, `except_clause`, `finally_clause`, `match_statement`, and `case_clause`, and extract structured Python `imports`/`import_aliases`. Added `use_declaration` extraction for Rust files and fixed duplicate `stem_to_fi` entries that previously suppressed `IMPORT CYCLES` across all languages.
+- **Luau Full-File Token-Stream Scanner:** Replaced the line-regex Luau parser with a continuous full-file token-stream scanner handling arbitrary-level `--[=*=[` long comments/strings, brace-aware backtick interpolation, and multiline `if ... then ... else ...` value expressions without swallowing subsequent `local function` definitions.
+- **Next.js App Router Hop-2 Precision & Monolith UX:** Qualified convention stems (`route`, `page`, `layout`, `index`, `mod`, `__init__`) with O(1) exact path resolution to eliminate cross-route `GET` collisions in `impact:`. Auto-promoted single-file `op="map"` (including `>512 KB` monoliths) to full section maps, and surfaced skipped `>512 KB` files in `batch_search` diagnostics. Added `rel_path` to `discover_files` cache signatures (fixing `git mv` staleness) and pruned deleted files from `file_cache`.
+
+### Shared Control Plane, Lock-Safe Deploy & Automated Verification (`VERSION`, `memir/host_policy.py`, `scripts/verify_release.py`, `.github/workflows/ci.yml`)
+- **Single Source of Truth (`VERSION` + `memir/host_policy.py`):** Unified version lookup, canonical Antigravity `entry["tools"][tool]["eager"]` + deduplicated plugin server counting (fixing `context_audit.py` false lazy/eviction classification and demoting minified `.html` galleries from source rankings), quote-first Windows/POSIX space-path cross-workspace isolation, and `~/.memir-mcp/handoffs/` TTL pruning (`7d` / `30` files).
+- **Windows Lock-Safe Deploy & Zero-Mutation `--doctor`:** `install_antigravity.py --write` auto-builds `memir-rust` when source is newer and hot-swaps it into `PLUGIN_DIR/memir-rust[.exe]` (with rollback on failure) so `cargo build --release` never hits Windows `LNK1104` locks; `install_agents.py` now defaults to lock-safe `~/.memir-mcp/bin/memir-rust[.exe]` and serializes `[mcp_servers.code-mode.env]` for Codex. `--doctor` runs strictly read-only (`CODEMODE_DOCTOR_PROBE=1`, zero `.last_workspace`/`@pending_prompt`/handoff mutation) with 9-file SHA-256 sync and 3-way binary freshness verification.
+- **Zero Whack-a-Mole Safety Net:** Added zero-dep `SplitMix64` Rust property tests (`rust_memir/src/props_tests.rs`, 18 Rust tests), checked-in polyglot torture corpus (`tests/corpus/`), black-box Rust-stdio contract tests (`tests/test_mcp_contracts.py` with `MEMIR_REQUIRE_RUST=1` hard-fail and producer-generated fixtures), Python stdlib `ast` vs Rust differential oracle (`tests/test_py_ast_parity.py`), unified `<60s` `scripts/verify_release.py` gate, and full Rust + Python discovery in `.github/workflows/ci.yml`.
+
 ## [1.5.0] - 2026-12-31
 
 Native Rust `cm_read` engine (`v1.5.0-rust`) with lazy Python `worker.py` bridge, full security/dedup parity, multi-host plugin/skill manifests (`agentskills.io`), and production reliability hardening from real multi-session telemetry.
@@ -234,6 +253,12 @@ A live 1,385-step transcript showed turn-start full cache misses on Gemini risin
 ### Added
 - First public release: split-privilege `cm_read` (static, zero-exec) + persistent `py_exec` REPL, `--readonly`/`--minimal` modes, mega-diff top dirs, Python/Luau outline signatures, `files:`/`count:` search, Swarm worktree isolation with a 16-session LRU pool, and the self-contained plugin sandbox CLI.
 
+[1.5.1]: https://github.com/memir-dev/MemIR-MCP/compare/v1.4.4...v1.5.1
+[1.5.0]: https://github.com/memir-dev/MemIR-MCP/compare/v1.4.4...4a87b26
+[1.4.4]: https://github.com/memir-dev/MemIR-MCP/compare/v1.4.3...v1.4.4
+[1.4.3]: https://github.com/memir-dev/MemIR-MCP/compare/v1.4.2...v1.4.3
+[1.4.2]: https://github.com/memir-dev/MemIR-MCP/compare/v1.4.1...v1.4.2
+[1.4.1]: https://github.com/memir-dev/MemIR-MCP/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/memir-dev/MemIR-MCP/compare/v1.3.3...v1.4.0
 [1.3.3]: https://github.com/memir-dev/MemIR-MCP/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/memir-dev/MemIR-MCP/compare/v1.3.1...v1.3.2
