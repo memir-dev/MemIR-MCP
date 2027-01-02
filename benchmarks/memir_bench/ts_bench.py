@@ -49,7 +49,11 @@ def index_ts_repo(root: Path, files: List[str], ts_module: Optional[str] = None)
     cmd = ["node", str(paths.PKG / "ts_symbols.mjs"), "--root", str(root)]
     if ts_module:
         cmd += ["--ts", ts_module]
-    p = subprocess.run(cmd, input=json.dumps(ts_files), capture_output=True, text=True, encoding="utf-8", check=True)
+    p = subprocess.run(cmd, input=json.dumps(ts_files), capture_output=True, text=True, encoding="utf-8")
+    if p.returncode != 0:
+        raise RuntimeError(
+            f"ts_symbols.mjs failed (exit={p.returncode}): {(p.stderr or p.stdout or '').strip()}"
+        )
     data = json.loads(p.stdout)
     return str(data.get("ts_version", "")), data.get("symbols", {})
 

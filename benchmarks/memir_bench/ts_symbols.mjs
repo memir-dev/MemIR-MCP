@@ -31,8 +31,8 @@ function loadTypeScript(explicitPath) {
     }
   }
   throw new Error(
-    "TypeScript compiler package not found. Install into benchmarks/memir_bench/.cache/ts-tools: " +
-      "npm install --prefix benchmarks/memir_bench/.cache/ts-tools typescript"
+    "TypeScript 5.x compiler package not found. Install into benchmarks/memir_bench/.cache/ts-tools: " +
+      "npm install --prefix benchmarks/memir_bench/.cache/ts-tools typescript@5.8.3"
   );
 }
 

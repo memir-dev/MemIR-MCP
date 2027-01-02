@@ -32,7 +32,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r benchmarks/memir_bench/requirements.txt
-          npm install --no-audit --no-fund --prefix benchmarks/memir_bench/.cache/ts-tools typescript
+          npm install --no-audit --no-fund --prefix benchmarks/memir_bench/.cache/ts-tools typescript@5.8.3
 
       - name: Run harness unit tests
         run: python -m benchmarks.memir_bench test
