@@ -213,7 +213,7 @@ fn is_non_project_dir(p: &Path) -> bool {
             }
         }
     }
-    for env_exact in ["TEMP", "TMP"] {
+    for env_exact in ["TEMP", "TMP", "TMPDIR"] {
         if let Ok(v) = env::var(env_exact) {
             if !v.trim().is_empty() {
                 let vn = norm_lower_path(Path::new(v.trim()));
@@ -235,7 +235,15 @@ fn is_non_project_dir(p: &Path) -> bool {
             }
         }
     } else {
-        for pref in ["/tmp", "/private/tmp", "/var", "/etc", "/usr", "/proc", "/sys"] {
+        for exact in ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var", "/private/var"] {
+            if norm == exact {
+                return true;
+            }
+        }
+        for pref in [
+            "/etc", "/usr", "/proc", "/sys", "/system", "/library", "/bin", "/sbin",
+            "/var/log", "/var/run", "/var/lib", "/var/cache",
+        ] {
             if norm == pref || norm.starts_with(&format!("{}/", pref)) {
                 return true;
             }
